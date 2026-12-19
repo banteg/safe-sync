@@ -2,7 +2,7 @@
 // backend, no key, no list of contracts kept here. A request names a chain, a contract address and the fields wanted, and
 // nothing else: never calldata, arguments, a Safe transaction hash, a signature or this page's address. A lookup never
 // changes what is signed; a call it can't explain exactly stays shown as its selector and bytes.
-import { decodeFunctionData, encodeFunctionData, getAddress, isAddress, toFunctionSelector, type AbiFunction, type AbiParameter, type Address, type Hex } from 'viem'
+import { decodeAbiParameters, encodeAbiParameters, getAddress, isAddress, toFunctionSelector, type AbiFunction, type AbiParameter, type Address, type Hex } from 'viem'
 
 export const SOURCIFY = 'https://sourcify.dev/server'
 /** Sourcify's own page for a verified contract: its files, compiler settings and match. */
@@ -319,16 +319,23 @@ function selectors(r: Record): Map<string, AbiFunction[]> {
 }
 /** Calldata decoded only if it is exactly what the function encodes for those arguments: no extra, short or odd bytes. */
 export function exact(fn: AbiFunction, data: Hex): readonly unknown[] {
-  const d = decodeFunctionData({ abi: [fn], data })
-  if (encodeFunctionData({ abi: [fn], functionName: fn.name, args: d.args } as any).toLowerCase() !== data.toLowerCase()) throw new Error('Not canonical calldata')
-  return d.args ?? []
+  if (data.slice(0, 10).toLowerCase() !== toFunctionSelector(fn)) throw new Error('Wrong selector')
+  return exactArgs(fn, data)
+}
+// Once the selector has been matched, round-trip every argument byte. Recomputing the same
+// function selector for both decode and encode dominates large reviews.
+function exactArgs(fn: AbiFunction, data: Hex): readonly unknown[] {
+  const payload = `0x${data.slice(10)}` as Hex
+  const args = decodeAbiParameters(fn.inputs, payload)
+  if (encodeAbiParameters(fn.inputs, args).toLowerCase() !== payload.toLowerCase()) throw new Error('Not canonical calldata')
+  return args
 }
 const contract = ({ fns: _, ...c }: Record): Contract => c
 /** One function in a record with this selector, if exactly one, decoding the bytes exactly. */
 function decodeIn(r: Record, sel: string, data: Hex): { fn: AbiFunction; args: readonly unknown[] } | Look {
   const fns = selectors(r).get(sel) ?? []
   if (fns.length !== 1) return { state: 'final', why: `Its verified ABI has ${fns.length} functions with selector ${sel}` }
-  try { return { fn: fns[0], args: exact(fns[0], data) } } catch { return { state: 'final', why: `The bytes aren't exactly what ${fns[0].name} encodes` } }
+  try { return { fn: fns[0], args: exactArgs(fns[0], data) } } catch { return { state: 'final', why: `The bytes aren't exactly what ${fns[0].name} encodes` } }
 }
 const pending = (e: Entry<unknown> | undefined, idle: string, loading: string): Look | undefined =>
   !e ? { state: 'idle', why: idle } : e.state === 'loading' ? { state: 'loading', why: loading }

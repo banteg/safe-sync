@@ -557,23 +557,11 @@ export function packMultiSend(calls: Call[]): Hex {
 
 /** The calls in a multiSend, only if every byte is accounted for exactly as MultiSend reads it: anything else throws. */
 export function unpackMultiSend(data: Hex): (Call & { operation: number })[] {
-  const [packed] = decodeExact(MULTISEND_ABI, data).args as [Hex]
-  const out: (Call & { operation: number })[] = [], n = size(packed)
-  for (let i = 0; i < n;) {
-    if (n - i < 85) throw new Error('Malformed multiSend')
-    const operation = Number(hexToBigInt(slice(packed, i, i + 1))), len = hexToBigInt(slice(packed, i + 53, i + 85))
-    if (operation > 1 || len > BigInt(n - i - 85)) throw new Error('Malformed multiSend')
-    out.push({ operation, to: getAddress(slice(packed, i + 1, i + 21)), value: hexToBigInt(slice(packed, i + 21, i + 53)), data: len ? slice(packed, i + 85, i + 85 + Number(len)) : '0x' })
-    i += 85 + Number(len)
-  }
-  return out
-}
-
-/** Decodes calldata only if it is exactly what the ABI encodes for those arguments: no extra, short or odd bytes. */
-function decodeExact<const A extends readonly AbiFunction[]>(abi: A, data: Hex) {
-  const d = decodeFunctionData({ abi: abi as readonly AbiFunction[], data })
-  if (encodeFunctionData({ abi: abi as readonly AbiFunction[], functionName: d.functionName, args: d.args } as any).toLowerCase() !== data.toLowerCase()) throw new Error('Not canonical calldata')
-  return d
+  // Use the link codec's strict reader. It checks the selector, offset, length and zero padding
+  // as well as every inner operation and boundary, without re-encoding the whole outer call.
+  const calls = data.length % 2 === 0 && data.startsWith('0x') && splitMultiSend(hexToBytes(data))
+  if (!calls) throw new Error('Malformed multiSend')
+  return calls.map(c => ({ operation: c.op, to: getAddress(hex(c.to)), value: c.value, data: hex(c.data) }))
 }
 
 const deployed = new WeakMap<RpcClient, Map<Address, Promise<Address>>>()

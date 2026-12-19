@@ -85,6 +85,16 @@ test("another contract's call decodes to its exact values through the explainer,
     expect(describe(call(bad), knows(fns(ABI)))[0].raw).toBe(bad)
 })
 
+test('verified decoding checks both selector and canonical arguments, including functions with no inputs', () => {
+  const [configureFn, transfer] = fns(ABI)
+  expect(exact(configureFn, configure)).toEqual([SAFE, 372819n])
+  expect(() => exact(transfer, configure)).toThrow() // same argument types, wrong selector
+  expect(() => exact(configureFn, `${configure}00`)).toThrow()
+  const [ping] = fns(parseAbi(['function ping()']))
+  expect(exact(ping, toFunctionSelector(ping))).toEqual([])
+  expect(() => exact(ping, `${toFunctionSelector(ping)}00`)).toThrow()
+})
+
 test("MultiSend's inner calls each go through the explainer, the Safe's own as any other; a MultiSend whose bytes don't split exactly stays whole", () => {
   const inner = [
     { to: VAULT, value: 0n, data: configure }, { to: SAFE, value: 0n, data: swap }, { to: SAFE, value: 0n, data: '0x12345678' as Hex },
@@ -117,4 +127,11 @@ test("MultiSend's inner calls each go through the explainer, the Safe's own as a
   // Extra bytes after the multiSend's own encoding.
   const padded = concat([encodeFunctionData({ abi: ABI, functionName: 'multiSend', args: [one] }), '0x00'])
   expect(describe(call(padded, { to: MULTISEND, operation: 1 }))[0].raw).toBe(padded)
+  const good = packMultiSend([{ to: SAFE, value: 1n, data: '0x' }])
+  expect(unpackMultiSend(good)).toEqual([{ operation: 0, to: SAFE, value: 1n, data: '0x' }])
+  const replace = (at: number, byte: string) => (good.slice(0, 2 + 2 * at) + byte + good.slice(4 + 2 * at)) as Hex
+  for (const bad of [replace(0, 'ff'), replace(35, '21'), replace(67, '56'), replace(size(good) - 1, '01'), good.slice(0, -1) as Hex]) {
+    expect(() => unpackMultiSend(bad)).toThrow()
+    expect(describe(call(bad, { to: MULTISEND, operation: 1 }))[0].raw).toBe(bad)
+  }
 })
