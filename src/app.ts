@@ -1867,8 +1867,8 @@ const addr = (a: string, labels: Record<string, string> = S.batch?.labels ?? {},
 /** An address in a line of calldata: short, in full in its tooltip, copied by clicking it. No icon after each one. */
 const tapAddr = (a: string, labels: Record<string, string>) =>
   html`<button class="tap" aria-label=${`Copy ${short(a)}`} aria-description=${a} data-tip=${a} @click=${copyClick(a, a)}>${short(a)}</button>${labels[a.toLowerCase()] ? html` <span class="label">(${labels[a.toLowerCase()]})</span>` : nothing}`
-/** A chain's round logo, when it's one the app knows. */
-const logo = (id: number) => (LOGO[id] ? html`<img class="logo" src=${LOGO[id]} alt="">` : nothing)
+/** Custom chains keep the same space for an icon as the built-in networks. */
+const logo = (id: number) => LOGO[id] ? html`<img class="logo" src=${LOGO[id]} alt="">` : html`<span class="logo fallback-logo" aria-hidden="true">${icon('chain')}</span>`
 const chainChip = (id: number) => html`<span class="chip" data-tip=${chainName(id)}>${logo(id)}${chainOf(id)?.short ?? id}</span>`
 /** A Safe in Safe{Wallet}, or (no service on the chain, or a batch that keeps off it: `app` false) in the explorer. */
 const safeLink = (tx: { chainId: number; safe: string }, hash?: string, app = true) => {
@@ -2079,9 +2079,10 @@ function reviewView(txs: Tx[], labels: Record<string, string>) {
     return html`<div class="change">
       <div class="calls-head">
         <span class="grow"><b>${plural(n, 'call')}</b>${one ? html` <span class="muted">on</span> ${g.lines[0].target}` : nothing}</span>
-        ${groups.size > 1 ? html`<div class="targets">${[...scopes].map(([safe, chains]) => html`<div class="chips">
-          ${safes.size > 1 ? addr(safe, labels) : nothing}${chains.map(chainChip)}
-        </div>`)}</div>` : nothing}
+        ${groups.size > 1 ? html`<div class="targets">${[...scopes].map(([safe, chains]) => html`
+          ${safes.size > 1 ? html`<span class="target-safe">${addr(safe, labels)}</span>` : nothing}
+          <span class="chips">${chains.map(chainChip)}</span>
+        `)}</div>` : nothing}
       </div>
       <ol class=${n > 1 ? 'calls' : 'calls single'}>${g.lines.map((l, i) => html`<li>
         ${n > 1 ? html`<span class="n" aria-hidden="true">${i + 1}</span>` : nothing}
@@ -2114,7 +2115,10 @@ function titleFor(txs: Tx[]): string {
 }
 
 /** Use familiar network names in controls, and preserve the chain's registered name and ID in details. */
-const displayNames: Record<number, string> = { 1: 'Ethereum', 10: 'Optimism', 56: 'BNB Chain', 42161: 'Arbitrum', 43114: 'Avalanche', 84532: 'Base Sepolia', 747474: 'Katana' }
+const displayNames: Record<number, string> = {
+  1: 'Ethereum', 10: 'Optimism', 56: 'BNB Chain', 250: 'Fantom', 1088: 'Metis', 4663: 'Robinhood',
+  42161: 'Arbitrum', 43114: 'Avalanche', 84532: 'Base Sepolia', 747474: 'Katana', 11155111: 'ETH Sepolia',
+}
 const networkName = (id: number) => displayNames[id] ?? chainName(id).replace(/ Mainnet$/, '')
 
 // A compact map of local chain marks. The orbit animates only while there is a lookup in progress.
@@ -2221,19 +2225,18 @@ function safesBody() {
       : a && !scan && !ok.length ? bad.length ? 'No Safe found on the chains that responded.' : 'No Safe found at this address.'
       : S.pasteError === i ? 'Paste the address directly into the field.' : ''
     return html`<div class="found">
-      <div class="address-line">
-        <div class=${`field safe-input ${hint ? 'invalid' : ''}`}>
-          ${a ? avatar(a) : icon('search')}
-          <span class="address-entry grow"><input data-address=${i} class="mono" spellcheck="false" autocomplete="off" autocapitalize="off" enterkeyhint="go"
-            placeholder="Safe address or link" aria-label=${i ? 'Another Safe address' : 'Safe address'}
-            aria-invalid=${!!hint && S.pasteError !== i} aria-describedby=${hint ? `hint-${i}` : nothing}
-            .value=${live(raw)} @input=${(e: any) => setSafe(i, e.target.value)}
-            @keydown=${(e: KeyboardEvent) => { if (e.key === 'Enter' && !e.isComposing && canContinue()) goTo(2) }}>
-            ${addressText(a)}</span>
-          ${raw ? html`${a ? copyButton(a) : nothing}<button class="ghost icon-btn" aria-label="Clear address" data-tip="Clear address" @click=${() => { setSafe(i, ''); focusAfterRender(`[data-address="${i}"]`) }}>${icon('close')}</button>`
-          : html`<button class="paste" @click=${() => pasteSafe(i)}>${icon('paste')}Paste</button>`}
-        </div>
-        ${i ? html`<button class="ghost icon-btn danger" aria-label="Remove this address" data-tip="Remove this address" @click=${() => removeSafe(i)}>${icon('trash')}</button>` : nothing}
+      <div class=${`field safe-input ${hint ? 'invalid' : ''}`}>
+        ${a ? avatar(a) : icon('search')}
+        <span class="address-entry grow"><input data-address=${i} class="mono" spellcheck="false" autocomplete="off" autocapitalize="off" enterkeyhint="go"
+          placeholder=${i ? 'Address or link' : 'Safe address or link'} aria-label=${i ? 'Another Safe address' : 'Safe address'}
+          aria-invalid=${!!hint && S.pasteError !== i} aria-describedby=${hint ? `hint-${i}` : nothing}
+          .value=${live(raw)} @input=${(e: any) => setSafe(i, e.target.value)}
+          @keydown=${(e: KeyboardEvent) => { if (e.key === 'Enter' && !e.isComposing && canContinue()) goTo(2) }}>
+          ${addressText(a)}</span>
+        ${a ? copyButton(a) : nothing}
+        ${!raw ? html`<button class="paste" @click=${() => pasteSafe(i)}>${icon('paste')}Paste</button>` : nothing}
+        ${i ? html`<button class="ghost icon-btn danger" aria-label="Remove this address" data-tip="Remove this address" @click=${() => removeSafe(i)}>${icon('trash')}</button>`
+        : raw ? html`<button class="ghost icon-btn" aria-label="Clear address" data-tip="Clear address" @click=${() => { setSafe(0, ''); focusAfterRender('[data-address="0"]') }}>${icon('close')}</button>` : nothing}
       </div>
       ${hint ? html`<div id=${`hint-${i}`} class="small bad" role="status">${hint}</div>` : nothing}
       ${scan && !repeat ? html`<div class="scan">
@@ -3314,7 +3317,7 @@ function settingsChain(id: number, custom: boolean) {
   return html`<li>
     <button class="chain-toggle" aria-expanded=${open}
       @click=${() => { S.openChain = open ? null : id; update() }}>
-      ${LOGO[id] ? logo(id) : html`<span class="fallback-logo">${icon('chain')}</span>`}
+      ${logo(id)}
       <span class="grow">${name} ${c ? html`<span class="muted chain-id">${c.short} · ${id}</span>` : nothing}</span>
       ${error ? html`<span class="bad">${icon('alert')}<span class="sr-only">Check URL</span></span>`
       : custom ? html`<span class="badge">${extra ? 'Added' : 'Custom'}</span>` : nothing}
@@ -3379,7 +3382,7 @@ function settingsView() {
       <div class="chain-filters">
         <div class="field grow">${icon(S.enterChainId ? 'chain' : 'search')}
           <input id="chain-search" type="search" inputmode=${S.enterChainId ? 'numeric' : 'search'} autocomplete="off" spellcheck="false"
-            placeholder=${S.enterChainId ? 'New chain ID' : 'Search by name or chain ID'} aria-label=${S.enterChainId ? 'New chain ID' : 'Search chains'}
+            placeholder=${S.enterChainId ? 'New chain ID' : 'Name or chain ID'} aria-label=${S.enterChainId ? 'New chain ID' : 'Search chains'}
             .value=${live(S.chainQuery)} @input=${(e: InputEvent) => { S.chainQuery = (e.target as HTMLInputElement).value; update() }}
             @keydown=${(e: KeyboardEvent) => { if (e.key === 'Enter' && addable) add() }}>
         </div>
