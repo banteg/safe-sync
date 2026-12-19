@@ -3,14 +3,17 @@ import { afterEach, expect, test } from 'bun:test'
 import { decodeFunctionData, encodeFunctionResult, getAddress, toHex, type Hex } from 'viem'
 import { CHAINS } from '../src/chains'
 import { config, findSafe, packMultiSend, prepareTarget, readSafe, SAFE_ABI, safeTxHash, type Call, type Tx } from '../src/safe'
+import * as svc from '../src/service'
 
 const safe = getAddress('0x1234567890abcdef1234567890abcdef12345678')
 const target = getAddress('0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee')
 const chainId = 990017
-const originalFetch = fetch
+const originalFetch = fetch, originalGap = svc.config.gapMs
 afterEach(() => {
   globalThis.fetch = originalFetch
   delete config.rpc[chainId]
+  delete svc.config.service[chainId]
+  svc.config.gapMs = originalGap
 })
 function intercept(handler: (url: URL, init: RequestInit) => Response | Promise<Response>) {
   globalThis.fetch = (async (url: string, init: RequestInit) => handler(new URL(url), init)) as typeof fetch
@@ -109,4 +112,39 @@ test('100 calls to one destination use one code probe, but every call is still i
   expect((await prepareTarget({ chainId, safe }, actions, {})).error).toContain('No contract at')
   expect(probes).toBe(2)
   expect(checks).toHaveLength(2)
+})
+
+test('a single hosted nonce listing finds our unsigned proposal or its absence, without promoting anyone else’s', async () => {
+  svc.config.gapMs = 0
+  const hash = toHex(1, { size: 32 }), ours: svc.ServiceTx = { safe, to: target, value: '0', data: null, operation: 0, nonce: '7',
+    safeTxHash: hash, trusted: false, isExecuted: false, confirmations: [], proposedByDelegate: null }
+  const signed = { ...ours, safeTxHash: toHex(2, { size: 32 }), trusted: true }
+  const noise = { ...ours, safeTxHash: toHex(3, { size: 32 }) }
+  const seen: URL[] = []
+  let results = [ours, noise, signed], next: string | null = null
+  intercept((url, init) => {
+    seen.push(url)
+    expect(new Headers(init.headers).has('content-type')).toBe(false)
+    if (url.pathname.endsWith('/' + hash + '/')) return Response.json(ours)
+    return Response.json(url.searchParams.has('trusted') ? { results, next } : { results: [signed], next: null })
+  })
+  expect(await svc.atNonce(130, safe, 7, hash)).toEqual([ours, signed])
+  expect(seen).toHaveLength(1)
+  expect(seen[0].searchParams.get('trusted')).toBe('false')
+  results = []
+  expect(await svc.atNonce(130, safe, 7, hash)).toEqual([])
+  expect(seen).toHaveLength(2)
+  // More pages of unsigned proposals must never hide a signed one. Switch back to trusted + hash.
+  results = [noise]; next = 'https://elsewhere.invalid/'
+  expect(await svc.atNonce(130, safe, 7, hash)).toEqual([signed, ours])
+  expect(seen).toHaveLength(5)
+  expect(seen.every(u => u.host === 'api.safe.global')).toBe(true)
+  expect(await svc.atNonce(130, safe, 7)).toEqual([signed])
+  expect(seen[5].searchParams.has('trusted')).toBe(false)
+
+  svc.config.service[chainId] = 'https://community.invalid/api/'
+  expect(await svc.atNonce(chainId, safe, 7, hash)).toEqual([signed, ours])
+  expect(seen.slice(6).map(u => [u.host, u.searchParams.has('trusted')])).toEqual([
+    ['community.invalid', false], ['community.invalid', false],
+  ])
 })

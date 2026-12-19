@@ -21,7 +21,8 @@ function slot(host: string, gap: number): Promise<void> {
   const p = paces.get(host) ?? { last: 0, queue: Promise.resolve() }
   paces.set(host, p)
   const next = p.queue.then(async () => {
-    await sleep(Math.max(0, p.last + gap - Date.now()))
+    const delay = p.last + gap - Date.now()
+    if (delay > 0) await sleep(delay)
     p.last = Date.now()
   })
   p.queue = next
@@ -33,10 +34,13 @@ async function api(chainId: number, path: string, body?: unknown, method = body 
   if (!base) throw new Error('No Safe Transaction Service for this chain')
   const host = new URL(base).host, keyed = !!config.apiKey && host === 'api.safe.global'
   for (let attempt = 0; ; attempt++) {
+    if (!config.allowed()) throw new Error('The Safe service is off for this batch')
     await slot(host, keyed ? config.gapMs * 0.4 : config.gapMs)
     // Asked again on every attempt, after the wait: a retry never goes out once the page has moved to such a batch.
     if (!config.allowed()) throw new Error('The Safe service is off for this batch')
-    const headers: Record<string, string> = { 'content-type': 'application/json' }
+    // A JSON content type on a bodyless GET needlessly turns a public read into a CORS preflight too.
+    const headers: Record<string, string> = {}
+    if (body) headers['content-type'] = 'application/json'
     if (keyed) headers.authorization = `Bearer ${config.apiKey}`
     const res = await fetch(`${base}/api${path}`, { method, headers, body: body ? JSON.stringify(body) : undefined })
     if ((res.status === 429 || res.status >= 500) && attempt < 4) {
@@ -53,13 +57,17 @@ async function fail(res: Response): Promise<never> {
   throw new Error(`Safe service ${res.status}: ${t.slice(0, 300)}`)
 }
 
+async function readPage<T>(chainId: number, path: string, offset: number): Promise<{ results: T[]; next: string | null }> {
+  const res = await api(chainId, `${path}&offset=${offset}`)
+  if (!res.ok) await fail(res)
+  return res.json()
+}
+
 /** Read every page without trusting a service-supplied URL as a new request destination. */
 async function list<T>(chainId: number, path: string): Promise<T[]> {
   const results: T[] = []
   for (let offset = 0; ; ) {
-    const res = await api(chainId, `${path}&offset=${offset}`)
-    if (!res.ok) await fail(res)
-    const page: { results: T[]; next: string | null } = await res.json()
+    const page = await readPage<T>(chainId, path, offset)
     results.push(...page.results)
     if (!page.next) return results
     if (!page.results.length) throw new Error('Safe service returned an empty page with more results')
@@ -76,9 +84,26 @@ export async function getTx(chainId: number, hash: Hex): Promise<ServiceTx | nul
   return res.json()
 }
 
-/** Trusted transactions at one nonce. Look up our own unsigned proposal by hash, keeping unsigned spam out. */
-export async function atNonce(chainId: number, safe: Address, nonce: number): Promise<ServiceTx[]> {
-  return list<ServiceTx>(chainId, `/v2/safes/${safe}/multisig-transactions/?nonce=${nonce}&limit=20`)
+/** Trusted transactions at this nonce, plus our exact proposal if requested, even if unsigned. */
+export async function atNonce(chainId: number, safe: Address, nonce: number, include?: Hex): Promise<ServiceTx[]> {
+  const path = `/v2/safes/${safe}/multisig-transactions/?nonce=${nonce}&limit=20`
+  const base = serviceUrl(chainId), hash = include?.toLowerCase()
+  const ours = (t: ServiceTx) => t.safeTxHash.toLowerCase() === hash
+  // Safe's v2 trusted=false removes the default filter. One complete page answers both questions,
+  // including when nothing has been proposed yet. Never page through unsigned noise to find signatures.
+  if (include && base && new URL(base).host === 'api.safe.global') {
+    const page = await readPage<ServiceTx>(chainId, `${path}&trusted=false`, 0)
+    if (page.next === null && page.results.every(t => typeof t.trusted === 'boolean')) {
+      return page.results.filter(t => t.trusted || t.isExecuted || ours(t))
+    }
+  }
+  // Community services can differ in their filters. Keep the trusted listing and direct lookup there.
+  const trusted = await list<ServiceTx>(chainId, path)
+  if (include && !trusted.some(ours)) {
+    const tx = await getTx(chainId, include)
+    if (tx && ours(tx)) trusted.push(tx)
+  }
+  return trusted
 }
 
 /**

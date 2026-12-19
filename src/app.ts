@@ -992,12 +992,12 @@ async function loadRow(r: Row) {
   findDelegations()
 }
 
-/** Read trusted transactions at this nonce, with a hash lookup if ours is absent or still unsigned. */
+/** Read trusted transactions at this nonce and our own proposal, even when still unsigned. */
 async function readService(r: Row) {
   if (r.mode !== 'service') return
   try {
-    const all = await svc.atNonce(r.tx.chainId, r.tx.safe, r.tx.nonce)
-    const t = all.find(x => x.safeTxHash.toLowerCase() === r.hash.toLowerCase()) ?? await svc.getTx(r.tx.chainId, r.hash)
+    const all = await svc.atNonce(r.tx.chainId, r.tx.safe, r.tx.nonce, r.hash)
+    const t = all.find(x => x.safeTxHash.toLowerCase() === r.hash.toLowerCase())
     // Anyone can post an unsigned proposal, so only a trusted (or executed) competitor counts.
     r.others = all.filter(x => x !== t && (x.trusted || x.isExecuted)).map(x => ({ safeTxHash: x.safeTxHash, isExecuted: x.isExecuted }))
     r.proposed = !!t; r.trusted = t?.trusted; r.svcExecuted = !!t?.isExecuted && t.isSuccessful !== false; r.svcExecTx = (r.svcExecuted && t?.transactionHash) || undefined; r.readAt = Date.now(); r.svc = 'ok'
