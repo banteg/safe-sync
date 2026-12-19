@@ -206,7 +206,13 @@ CHROME=/path/to/chrome bun test   # also drives the built app itself in headless
 bun run build         # dist/safe-sync.html and its sha256
 bun run dev           # build and serve on http://localhost:5173
 bun run screenshots   # retake the screenshots above (needs Chrome)
+bun scripts/benchmark.ts 5  # time signed links on 14 local chains (needs anvil and CHROME)
 ```
+
+The benchmark opens a fresh Chrome context for each run. It measures navigation until all 14
+signature counts and the verified call summary are in the DOM, then the time to toggle the signature
+field through layout. It uses local Safe contracts and a local ABI fixture. Compare medians on the
+same machine with the same browser.
 
 `src/safe.ts` is the core: finding Safes, owner sync, hashing, simulation and the link format.
 `src/service.ts` is the Safe service client, `src/sharing.ts` the signed links and on-chain approvals,
