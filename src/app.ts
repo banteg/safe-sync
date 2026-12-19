@@ -1877,13 +1877,23 @@ const SELECTOR_TIP = "Not decoded: no verified ABI explains these exact bytes. C
 /** Decode with the verified ABI available for this chain and target. */
 const stepsOf = (tx: Omit<Tx, 'nonce'>) => describe(tx, (to, data) => verified.explain(tx.chainId, to, data))
 const targetOf = (s: Step, tx: Tx): Address => s.target === 'self' ? tx.safe : s.target
-/** Look up the calls being shown, including expanded details for a draft that failed preflight. */
-function reviewSteps(tx: Tx) {
-  const list = stepsOf(tx)
+// A transaction's payload is fixed once it reaches Review. A nonce change creates a new tx.
+// Wallet, signature and network progress mustn't unpack every MultiSend and re-decode every ABI.
+const reviews = new WeakMap<Tx, { list: Step[]; key: string; current: () => boolean }>()
+function reviewOf(tx: Tx) {
+  const previous = reviews.get(tx)
+  if (previous?.current()) return previous
+  const { explain, current } = verified.observe(tx.chainId)
+  const list = describe(tx, explain), requested = new Set<string>()
   for (const s of list) {
-    if (s.look?.state === 'idle') verified.want(tx.chainId, targetOf(s, tx), s.data, true)
+    if (s.look?.state !== 'idle') continue
+    const to = targetOf(s, tx), key = to + s.data.slice(0, 10)
+    if (!requested.has(key)) verified.want(tx.chainId, to, s.data, true)
+    requested.add(key)
   }
-  return list
+  const result = { list, key: JSON.stringify(list.map(s => callKey(s, tx.safe))), current }
+  reviews.set(tx, result)
+  return result
 }
 const retryLookup = (s: Step, tx: Tx) => verified.lookup(tx.chainId, targetOf(s, tx), s.data, true, true)
 const decoding = (s: Step) => s.look?.state === 'idle' || s.look?.state === 'loading'
@@ -1959,7 +1969,7 @@ function argView(p: AbiParameter, v: unknown, c: ArgCtx): unknown {
 }
 /** Every decoded field, for the technical view: exact values, where an ABI came from, and the bytes of anything not decoded. */
 function steps(tx: Tx, labels: Record<string, string>, retryInDetails = false) {
-  const list = reviewSteps(tx)
+  const { list } = reviewOf(tx)
   const c: ArgCtx = { safe: tx.safe, labels, full: true }
   return html`<ol class="steps">${list.map((s, n) => html`<li>
     ${s.raw ? html`${decoding(s) ? busyLine('Decoding…') : html`<b class="bad" data-tip=${SELECTOR_TIP}>Not decoded</b>`} <span class="muted">selector</span> <span class="mono">${s.raw.slice(0, 10)}</span>` : html`<span class="fn">${s.fn}</span>`}
@@ -1980,12 +1990,15 @@ const actionsView = (tx: Tx, labels: Record<string, string>, retryInDetails: boo
   ${tx.operation === 1 ? html`<div class="muted small">The Safe delegates to ${argView({ type: 'address' }, tx.to, { safe: tx.safe, labels, full: true })}</div>` : nothing}
 </div>`
 
-/** One call as one line: its function with the arguments its calldata holds, or its selector when no verified ABI reads it. */
-function callSummary(s: Step, labels: Record<string, string>, safe: Address) {
+function callKey(s: Step, safe: Address) {
   const from = s.from && [s.from.called.address, s.from.called.match, s.from.impl?.address, s.from.impl?.match]
   // Identical calldata can show an address as “this Safe” for just one signer. Compare the displayed arguments too.
   const args = JSON.stringify(s.args, (_, v) => typeof v === 'bigint' ? v.toString() : typeof v === 'string' && eq(v, safe) ? 'self' : v)
-  const key = JSON.stringify([s.target, s.op, String(s.value), s.data, s.fn, args, from, s.look?.state, s.look?.why])
+  return [s.target, s.op, String(s.value), s.data, s.fn, args, from, s.look?.state, s.look?.why]
+}
+
+/** Build templates only for the visible lines of each distinct group. */
+function callSummary(s: Step, labels: Record<string, string>, safe: Address) {
   const value = s.value ? html` <span class="muted">with</span> ${s.value.toString()} wei` : nothing
   const c: ArgCtx = { safe, labels }
   const call = s.raw
@@ -1994,7 +2007,7 @@ function callSummary(s: Step, labels: Record<string, string>, safe: Address) {
       <span class="muted">selector</span> ${s.raw.slice(0, 10)}<span class="muted">, ${(s.raw.length - 2) / 2} bytes</span>${copyButton(s.raw, 'Copy bytes')}`
     : html`${s.op === 1 ? html`<b class="bad">Delegatecall</b> ` : nothing}<span class="fn">${s.fn}</span>${s.args.length || s.from ? html`(${s.args.map((x, i) => html`${i ? ', ' : ''}<span class="muted">${x.name}</span> ${argView(x.param, x.value, c)}`)})` : nothing}`
   return {
-    key, step: s, call: html`${call}${value}${s.from ? verifiedMark(s.from) : nothing}`,
+    step: s, call: html`${call}${value}${s.from ? verifiedMark(s.from) : nothing}`,
     // The same call as the bytes it is, for whoever checks it against another source.
     bytes: html`${s.op === 1 ? html`<b class="bad">Delegatecall</b> ` : nothing}<span class="wrap">${s.data}</span>${copyButton(s.data, 'Copy calldata')}${value}`,
     target: s.target === 'self' ? html`this Safe` : tapAddr(s.target, labels),
@@ -2011,13 +2024,16 @@ const CALLS_FOLD = 8, CALLS_SHOWN = 5
  * they're made on is said once, above them, when they share it. Each transaction also has its exact details.
  */
 function reviewView(txs: Tx[], labels: Record<string, string>) {
-  const groups = new Map<string, { txs: Tx[]; lines: ReturnType<typeof callSummary>[] }>()
+  const groups = new Map<string, { txs: Tx[]; list: Step[]; lines: ReturnType<typeof callSummary>[] }>()
   for (const tx of txs) {
-    const list = reviewSteps(tx)
-    const lines = list.map(s => callSummary(s, labels, tx.safe)), key = JSON.stringify(lines.map(l => l.key))
+    const { list, key } = reviewOf(tx)
     const group = groups.get(key)
     if (group) group.txs.push(tx)
-    else groups.set(key, { txs: [tx], lines })
+    else {
+      const whole = list.length <= CALLS_FOLD || S.allCalls.has(groups.size)
+      const visible = whole ? list : list.slice(0, CALLS_SHOWN)
+      groups.set(key, { txs: [tx], list, lines: visible.map(s => callSummary(s, labels, tx.safe)) })
+    }
   }
   const retry = (s: Step, group: Tx[]) => {
     for (const tx of group) void retryLookup(s, tx)
@@ -2025,8 +2041,8 @@ function reviewView(txs: Tx[], labels: Record<string, string>) {
   const view = (raw: boolean, label: string) => html`<button class=${S.raw === raw ? 'seg on' : 'seg'} aria-pressed=${S.raw === raw} @click=${() => { S.raw = raw; update() }}>${label}</button>`
   const safes = new Set(txs.map(tx => tx.safe))
   const groupViews = [...groups.values()].map((g, gi) => {
-    const n = g.lines.length, one = g.lines.every(l => l.step.target === g.lines[0].step.target)
-    const whole = n <= CALLS_FOLD || S.allCalls.has(gi), shown = whole ? g.lines : g.lines.slice(0, CALLS_SHOWN)
+    const n = g.list.length, one = n > 0 && g.list.every(s => s.target === g.list[0].target)
+    const whole = n === g.lines.length
     const scopes = new Map<string, number[]>()
     for (const { safe, chainId } of g.txs) {
       if (!scopes.has(safe)) scopes.set(safe, [])
@@ -2039,7 +2055,7 @@ function reviewView(txs: Tx[], labels: Record<string, string>) {
           ${safes.size > 1 ? addr(safe, labels) : nothing}${chains.map(chainChip)}
         </div>`)}</div>` : nothing}
       </div>
-      <ol class=${n > 1 ? 'calls' : 'calls single'}>${shown.map((l, i) => html`<li>
+      <ol class=${n > 1 ? 'calls' : 'calls single'}>${g.lines.map((l, i) => html`<li>
         ${n > 1 ? html`<span class="n" aria-hidden="true">${i + 1}</span>` : nothing}
         <div class="call">
           <div>${S.raw ? l.bytes : l.call}

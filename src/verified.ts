@@ -303,16 +303,34 @@ const pending = (e: Entry<unknown> | undefined, idle: string, loading: string): 
   !e ? { state: 'idle', why: idle } : e.state === 'loading' ? { state: 'loading', why: loading }
   : e.state === 'error' ? { state: 'error', why: e.why } : e.state === 'missing' ? { state: 'final', why: e.why } : undefined
 
+// A review can reuse decoded calls while every record they consulted is still the same and fresh. Track
+// misses and pending reads too, so their answers invalidate only the transactions that needed them.
+type Dependencies = { abis: Map<string, Entry<Record> | undefined>; routes: Map<string, Entry<Route> | undefined> }
+export function observe(chainId: number) {
+  const seen: Dependencies = { abis: new Map(), routes: new Map() }, generation = review
+  return {
+    explain: (to: Address, data: Hex) => explain(chainId, to, data, seen),
+    current() {
+      if (generation !== review) return false
+      for (const [k, a] of seen.abis) if (a !== abis.get(k) || (a && !fresh(a))) return false
+      for (const [k, r] of seen.routes) if (r !== routes.get(k) || (r && !fresh(r)) || (r?.state === 'ok' && !currentRoute(r.v))) return false
+      return true
+    },
+  }
+}
+
 /** What a call to `to` on `chainId` does, by its verified ABI as known here now; reads nothing, starts nothing. */
-export function explain(chainId: number, to: Address, data: Hex): Explained {
+export function explain(chainId: number, to: Address, data: Hex, seen?: Dependencies): Explained {
   const k = keyOf(chainId, to), sel = data.slice(0, 10).toLowerCase()
   if (data.length < 10) return { state: 'final', why: 'Too short for a function call' }
   const a = abis.get(k), not = pending(fresh(a) ? a : undefined, 'Not looked up on Sourcify yet', 'Looking up its verified ABI on Sourcify')
+  seen?.abis.set(k, a)
   if (not) return not
   const called = (a as { v: Record }).v
   if (selectors(called).has(sel)) { const d = decodeIn(called, sel, data); return 'fn' in d ? { ...d, from: { called: contract(called) } } : d }
   // The contract has no such function: a proxy passes the call on to its implementation.
   const r = routes.get(k)
+  seen?.routes.set(k, r)
   if (r?.state === 'ok' && !currentRoute(r.v)) return { state: 'idle', why: `Proxy resolution was last checked at ${new Date(r.v.at).toISOString()}. Refresh the implementation for this review.` }
   const notRoute = pending(fresh(r) ? r : undefined, `Verified, without a function ${sel}: whether it's a proxy isn't looked up yet`, 'Looking up its proxy implementation on Sourcify')
   if (notRoute) return notRoute
@@ -320,6 +338,7 @@ export function explain(chainId: number, to: Address, data: Hex): Explained {
   if (!impls.length) return { state: 'final', why: `Its verified ABI has no function with selector ${sel}, and Sourcify doesn't resolve it as a proxy` }
   if (impls.length > 1) return { state: 'final', why: `A proxy Sourcify resolves to ${impls.length} implementations: not decoded` }
   const ik = keyOf(chainId, impls[0].address), i = abis.get(ik)
+  seen?.abis.set(ik, i)
   const notImpl = pending(fresh(i) ? i : undefined, "Its proxy implementation's ABI isn't looked up yet", "Looking up its implementation's verified ABI on Sourcify")
   if (notImpl) return notImpl.state === 'final' ? { ...notImpl, why: `Its implementation ${impls[0].address}: ${notImpl.why}` } : notImpl
   const impl = (i as { v: Record }).v

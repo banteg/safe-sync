@@ -56,6 +56,36 @@ test('a request names the chain, the contract and the fields: nothing of the cal
   expect(asked).toHaveLength(1)
 })
 
+test('a decoded review depends only on the records it consulted, including misses, retries and expiry', async () => {
+  const data = configure(7n)
+  function watch() {
+    const view = verified.observe(CHAIN)
+    expect(view.explain(VAULT, data)).toEqual(verified.explain(CHAIN, VAULT, data))
+    expect(view.current()).toBe(true)
+    return view.current
+  }
+  const idle = watch()
+  answer = () => ({ status: 404 })
+  await verified.lookup(CHAIN, VAULT, data, true)
+  expect(idle()).toBe(false)
+  const missing = watch()
+  clock += 10 * 60_000
+  expect(missing()).toBe(false)
+  answer = () => ({ status: 500 })
+  await verified.lookup(CHAIN, VAULT, data, true)
+  const failed = watch()
+  answer = () => ({ body: record(VAULT, { abi: ABI }) })
+  await verified.lookup(CHAIN, VAULT, data, true, true)
+  expect(failed()).toBe(false)
+  const decoded = watch()
+  answer = () => ({ status: 404 })
+  await verified.lookup(1, VAULT, data, true)
+  await verified.lookup(CHAIN, PROXY, data, true)
+  expect(decoded()).toBe(true)
+  clock += 7 * 86_400_000
+  expect(decoded()).toBe(false)
+})
+
 test('twenty calls to one contract cost one request, at once or later; nothing goes out unless allowed', async () => {
   await Promise.all([verified.lookup(CHAIN, VAULT, configure(1n), false), verified.lookup(CHAIN, VAULT, configure(2n), false)])
   expect(asked).toHaveLength(0)
@@ -127,11 +157,19 @@ test('a proxy without the function: its one implementation, resolved on request,
   // The mapping is as of when it was read: kept minutes, then read again (the ABIs, once).
   await verified.lookup(CHAIN, PROXY, data, true)
   expect(asked).toHaveLength(3)
+  const beforeExpiry = verified.observe(CHAIN)
+  expect(beforeExpiry.explain(PROXY, data)).toEqual(e)
+  expect(beforeExpiry.current()).toBe(true)
   clock += 11 * 60_000
+  expect(beforeExpiry.current()).toBe(false)
   await verified.lookup(CHAIN, PROXY, data, true)
   expect(fields().slice(3)).toEqual([`${PROXY.slice(0, 6)} proxyResolution`])
   expect(asked[3].init.cache).toBe('no-cache')
+  const beforeReview = verified.observe(CHAIN)
+  beforeReview.explain(PROXY, data)
+  expect(beforeReview.current()).toBe(true)
   verified.beginReview()
+  expect(beforeReview.current()).toBe(false)
   await verified.lookup(CHAIN, PROXY, data, false)
   expect(verified.explain(CHAIN, PROXY, data)).toMatchObject({ state: 'idle' })
   expect(asked).toHaveLength(4)
@@ -139,8 +177,11 @@ test('a proxy without the function: its one implementation, resolved on request,
   expect(fields().slice(4)).toEqual([`${PROXY.slice(0, 6)} proxyResolution`])
   expect('fn' in verified.explain(CHAIN, PROXY, data)).toBe(true)
   // Asked for again (Load verified details), it's read again at once; now it resolves to two: not decoded.
+  const beforeRefresh = verified.observe(CHAIN)
+  beforeRefresh.explain(PROXY, data)
   impls = [{ address: IMPL, name: 'A' }, { address: VAULT, name: 'B' }]
   await verified.lookup(CHAIN, PROXY, data, true, true)
+  expect(beforeRefresh.current()).toBe(false)
   expect(verified.explain(CHAIN, PROXY, data)).toEqual({ state: 'final', why: 'A proxy Sourcify resolves to 2 implementations: not decoded' })
   impls = []
   await verified.lookup(CHAIN, PROXY, data, true, true)
