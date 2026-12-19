@@ -115,7 +115,7 @@ const networks = () => [...new Set([...builtIn, ...Object.keys(config.rpc).map(N
 const S = {
   mode: 'compose' as 'compose' | 'batch' | 'proposers', stage: 1 as Stage,
   d: asDraft(store.get<Partial<Draft>>('safesync:draft', {})),
-  found: [] as Pick[], looking: new Map<string, { count: number; total: number }>(),
+  found: [] as Pick[], looking: new Map<string, { count: number; total: number; controller: AbortController }>(),
   previousTarget: null as PickTarget | null, pasteError: -1, ownerCheck: false,
   appearance: store.get<Appearance>('safesync:appearance', 'system'), showKey: false, resetting: false,
   walletError: '', connecting: false,
@@ -159,8 +159,17 @@ dark.addEventListener('change', applyAppearance)
 const focusAfterRender = (selector: string) => queueMicrotask(() => document.querySelector<HTMLElement>(selector)?.focus({ preventScroll: true }))
 let screen = ''
 let queued = false
-verified.events.changed = () => update()
+// Network results arrive in bursts. Draw them together before the next paint. A direct interaction
+// still renders in the next microtask, before any queued focus, and includes pending progress.
+let frame = 0, timer = 0
+function updateProgress() {
+  if (queued || frame) return
+  frame = requestAnimationFrame(update)
+  timer = window.setTimeout(update, 100) // animation frames can pause in a background tab
+}
+verified.events.changed = updateProgress
 const update = () => {
+  if (frame) { cancelAnimationFrame(frame); clearTimeout(timer); frame = 0 }
   if (queued) return
   queued = true
   queueMicrotask(() => {
@@ -169,7 +178,8 @@ const update = () => {
     const next = S.settingsOpen ? 'settings' : S.mode === 'compose' ? String(S.stage) : S.mode
     const heading = document.querySelector<HTMLElement>('main h1')
     const title = next === 'batch' && !S.loadError ? 'Signing batch' : heading?.textContent?.trim()
-    document.title = title ? `${title} · Safe Sync` : 'Safe Sync'
+    const pageTitle = title ? `${title} · Safe Sync` : 'Safe Sync'
+    if (document.title !== pageTitle) document.title = pageTitle
     if (screen && next !== screen) {
       if (screen === 'settings') document.querySelector<HTMLElement>('header [aria-label="Settings"]')?.focus({ preventScroll: true })
       else {
@@ -288,14 +298,14 @@ function edited() {
 // Keep its progress separate from the results. Partial responses must never choose the reference Safe.
 async function lookup(a: Address) {
   if (S.looking.has(a)) return
-  const ids = networks(), progress = { count: 0, total: ids.length }
+  const ids = networks(), progress = { count: 0, total: ids.length, controller: new AbortController() }
   S.looking.set(a, progress)
   S.found = S.found.filter(f => f.safe !== a)
   edited()
   const res = await findSafe(a, 8000, ids, () => {
     progress.count++
-    if (S.looking.get(a) === progress) update()
-  })
+    if (S.looking.get(a) === progress) updateProgress()
+  }, progress.controller.signal)
   if (S.looking.get(a) !== progress) return
   S.looking.delete(a)
   if (S.d.safes.some(x => addressIn(x) === a)) S.found.push(...res.map(f => ({ ...f, selected: !!f.state && !S.d.excluded.includes(keyOf(f)) })))
@@ -328,8 +338,14 @@ function selectChains(list: Pick[], on: boolean) {
   startTarget(); edited()
 }
 
+function cancelSearches() {
+  for (const progress of S.looking.values()) progress.controller.abort()
+  S.looking.clear()
+}
+
 function forgetSafe(a: string) {
   S.found = S.found.filter(f => f.safe !== a)
+  S.looking.get(a)?.controller.abort()
   S.looking.delete(a)
   S.d.excluded = S.d.excluded.filter(k => !k.endsWith(`:${a}`))
   for (const k of Object.keys(S.d.nonces)) if (k.endsWith(`:${a}`)) delete S.d.nonces[k]
@@ -694,7 +710,7 @@ async function prepareOne(x: Target, i: number, my: number, actions: Action[], n
   })
   if (my !== run) return
   p.queue = queue; p.same = !!p.tx && queue.some(q => q.nonce === p.tx!.nonce && q.safeTxHash.toLowerCase() === p.hash)
-  S.prepared[i] = p; update()
+  S.prepared[i] = p; updateProgress()
 }
 
 function retryPrepare(i: number) {
@@ -945,7 +961,7 @@ async function loadRow(r: Row) {
     // Without the service there's nothing else to go on: what an earlier read said counts for nothing now.
     if (r.mode !== 'service') r.owners = r.threshold = r.chainNonce = undefined
   }
-  update()
+  updateProgress()
   if (r.mode === 'onchain') {
     // Without the approvals the count means nothing: the row can't be read, rather than show none and invite approving again.
     if (r.owners) await readApprovals(r).catch(e => { r.error = `Couldn't read approvals: ${msg(e)}`; r.owners = r.threshold = r.chainNonce = undefined })
@@ -966,11 +982,11 @@ async function loadRow(r: Row) {
   else { r.svc = 'none'; await verify(r) }
   // The nonce is used and the service doesn't say by this transaction: the Safe's own events do (a service can lag).
   if (r.chainNonce !== undefined && r.chainNonce > r.tx.nonce && !r.svcExecuted && !r.execOk) {
-    r.checkingExec = true; update()
+    r.checkingExec = true; updateProgress()
     r.executedAs = (await executedAt(r.tx.chainId, r.tx.safe, r.tx.nonce, (S.batch?.created ?? 0) - 86_400_000).catch(() => undefined)) ?? null
     r.checkingExec = false
   }
-  saveSigs(r); update()
+  saveSigs(r); updateProgress()
   // Outbox: anything signed here that the service doesn't have yet is (re)uploaded.
   if (r.svc === 'ok' && needsWork(r)) for (const s of Object.values(r.sigs)) if (!s.posted) post(r, s)
   findDelegations()
@@ -1774,7 +1790,7 @@ function refresh() {
 function edit() {
   if (!S.batch) return
   opened++; stop()
-  S.d = draftOf(S.batch); S.looking.clear(); S.previousTarget = null; S.ownerCheck = false
+  S.d = draftOf(S.batch); cancelSearches(); S.previousTarget = null; S.ownerCheck = false
   history.pushState({ stage: 2 }, '', location.pathname + location.search)
   S.mode = 'compose'; S.stage = 2; S.found = []; S.lines = ''; S.sourceNote = ''; edited()
   lookupAll().then(resume)
@@ -2441,7 +2457,7 @@ function leaveProposers(stage: 1 | 2, mode?: Draft['mode']) {
   const out = new Set(S.d.excluded.map(lower))
   const same = S.pSafes.every(f => mine.has(lower(f.safe)) && !out.has(lower(keyOf(f))))
   const changed = !same || (mode && mode !== S.d.mode)
-  if (!same) { S.looking.clear(); S.previousTarget = null; S.ownerCheck = false; S.d = asDraft({ ...onlyOn(S.pSafes), mode: S.d.mode, signing: S.d.signing }); S.found = []; S.lines = ''; S.sourceNote = '' }
+  if (!same) { cancelSearches(); S.previousTarget = null; S.ownerCheck = false; S.d = asDraft({ ...onlyOn(S.pSafes), mode: S.d.mode, signing: S.d.signing }); S.found = []; S.lines = ''; S.sourceNote = '' }
   if (mode) S.d.mode = mode
   S.errors = []
   if (changed) edited()
@@ -3190,7 +3206,7 @@ function settingsClosed(refreshData = true) {
     if (S.mode === 'batch') refresh()
     else if (S.mode === 'proposers') loadProposers(true)
     else {
-      S.looking.clear()
+      cancelSearches()
       lookupAll().then(resume)
     }
   }

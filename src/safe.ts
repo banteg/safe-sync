@@ -1,11 +1,12 @@
 // Core logic: parse the proposer's input, build one Safe transaction per target,
 // hash/simulate/sign/execute it. No UI and no network state beyond RPC reads.
 import {
-  bytesToHex, concat, createPublicClient, decodeAbiParameters, decodeFunctionData, encodeFunctionData, encodePacked,
+  bytesToHex, concat, createClient, decodeAbiParameters, decodeFunctionData, encodeFunctionData, encodePacked,
   getAddress, hashDomain, hashMessage, hashStruct, hashTypedData, fallback, hexToBigInt, hexToBytes, http, isAddress, keccak256,
   parseAbi, parseAbiItem, parseEther, recoverAddress, size, slice, toHex,
-  type AbiFunction, type AbiParameter, type Address, type Hex, type PublicClient,
+  type AbiFunction, type AbiParameter, type Address, type Hex, type PublicActions, type Transport,
 } from 'viem'
+import { call, estimateGas, getBalance, getBlock, getBlockNumber, getCode, getEnsAddress, getGasPrice, getTransaction, readContract, waitForTransactionReceipt } from 'viem/actions'
 import { mainnet } from 'viem/chains'
 import { normalize } from 'viem/ens'
 import { CHAINS, type Chain } from './chains'
@@ -77,9 +78,11 @@ export function settingsFrom(raw: any): Settings {
 }
 
 const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '')
+const byId = new Map(CHAINS.map(c => [c.id, c]))
 export function chainOf(key: string | number): Chain | undefined {
   const k = String(key).toLowerCase()
-  const c = CHAINS.find(c => String(c.id) === k || c.short.toLowerCase() === k || slug(c.name) === slug(k) || slug(c.name.split(' ')[0]) === slug(k))
+  const c = typeof key === 'number' ? byId.get(key)
+    : CHAINS.find(c => String(c.id) === k || c.short.toLowerCase() === k || slug(c.name) === slug(k) || slug(c.name.split(' ')[0]) === slug(k))
   const id = c?.id ?? (/^\d+$/.test(k) ? Number(k) : undefined)
   if (id === undefined) return undefined
   const rpcs = config.rpc[id] ? [config.rpc[id]] : c?.rpcs
@@ -88,15 +91,37 @@ export function chainOf(key: string | number): Chain | undefined {
 }
 export const chainName = (id: number) => chainOf(id)?.name ?? `Chain ${id}`
 
-const clients = new Map<string, PublicClient>()
-export function client(chainId: number): PublicClient {
+// Include only the actions Safe Sync uses in the single-file browser build.
+type Reads = Pick<PublicActions, 'call' | 'estimateGas' | 'getBalance' | 'getBlock' | 'getBlockNumber' | 'getCode' |
+  'getEnsAddress' | 'getGasPrice' | 'getTransaction' | 'readContract' | 'waitForTransactionReceipt'>
+function rpcClient(chainId: number, transport: Transport) {
+  return createClient({ chain: chainId === 1 ? mainnet : undefined, transport }).extend((c): Reads => ({
+    call: args => call(c, args),
+    estimateGas: args => estimateGas(c, args),
+    getBalance: args => getBalance(c, args),
+    getBlock: args => getBlock(c, args),
+    getBlockNumber: args => getBlockNumber(c, args),
+    getCode: args => getCode(c, args),
+    getEnsAddress: args => getEnsAddress(c, args),
+    getGasPrice: () => getGasPrice(c),
+    getTransaction: args => getTransaction(c, args),
+    readContract: args => readContract(c, args),
+    waitForTransactionReceipt: args => waitForTransactionReceipt(c, args),
+  }))
+}
+type RpcClient = ReturnType<typeof rpcClient>
+const clients = new Map<number, { urls: string; client: RpcClient }>()
+export function client(chainId: number): RpcClient {
   const c = chainOf(chainId)
   if (!c) throw new Error(`No RPC for chain ${chainId}; add one in Settings`)
-  const key = `${chainId}|${c.rpcs}`
+  const urls = c.rpcs.join('\n'), cached = clients.get(chainId)
+  if (cached?.urls === urls) return cached.client
   // No JSON-RPC batching: free RPCs cap or mangle batches, and HTTP/2 makes single calls cheap.
-  const transports = c.rpcs.map(u => http(u, { retryCount: 1, timeout: 15_000 }))
-  if (!clients.has(key)) clients.set(key, createPublicClient({ chain: chainId === 1 ? mainnet : undefined, transport: fallback(transports) }) as PublicClient)
-  return clients.get(key)!
+  // Retry the set once. Retrying each transport as well multiplies waits before the fallback can help.
+  const transports = c.rpcs.map(u => http(u, { retryCount: 0, timeout: 15_000 }))
+  const rpc = rpcClient(chainId, fallback(transports, { retryCount: 1 }))
+  clients.set(chainId, { urls, client: rpc })
+  return rpc
 }
 
 // ---------------------------------------------------------------- parsing
@@ -335,16 +360,24 @@ export function staleness(blockTime: number, now = Date.now()): string | undefin
 }
 export const isStale = (error?: string) => !!error?.startsWith('No block for ')
 
-/** A Safe as its chain has it now: a chain that has stopped making blocks is an error, not a Safe. */
-export async function readSafe(chainId: number, safe: Address): Promise<SafeState> {
-  const c = client(chainId)
-  const read = (functionName: any) => c.readContract({ address: safe, abi: SAFE_ABI, functionName }) as Promise<any>
+async function checkCode(c: RpcClient, safe: Address) {
   const code = await c.getCode({ address: safe })
   if (!code || code === '0x') throw new Error('No contract at this address')
+}
+
+async function readState(c: RpcClient, safe: Address): Promise<SafeState> {
+  const read = (functionName: any) => c.readContract({ address: safe, abi: SAFE_ABI, functionName }) as Promise<any>
   const [version, owners, threshold, nonce, head] = await Promise.all([read('VERSION'), read('getOwners'), read('getThreshold'), read('nonce'), c.getBlock()])
   const stale = staleness(Number(head.timestamp) * 1000)
   if (stale) throw new Error(stale)
   return { version, owners, threshold: Number(threshold), nonce: Number(nonce) }
+}
+
+/** For a known target, do all the checks together. No state is reused between reads. */
+export async function readSafe(chainId: number, safe: Address): Promise<SafeState> {
+  const c = client(chainId)
+  const [, state] = await Promise.all([checkCode(c, safe), readState(c, safe)])
+  return state
 }
 
 // Each execTransaction emits one of these and uses the next nonce. txHash is the safeTxHash: indexed in some Safe
@@ -402,15 +435,42 @@ export async function executedAt(chainId: number, safe: Address, nonce: number, 
 
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
 
-const withTimeout = <T>(p: Promise<T>, ms: number) => Promise.race([p, new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timed out')), ms))])
+// Most networks have no contract here. Only read state after a positive code probe, on the same
+// endpoint. Give the fallback time within the scan budget and actually stop outstanding requests.
+async function discover(chainId: number, safe: Address, timeoutMs: number, signal?: AbortSignal): Promise<SafeState> {
+  const chain = chainOf(chainId)
+  if (!chain) throw new Error(`No RPC for chain ${chainId}; add one in Settings`)
+  const end = performance.now() + timeoutMs
+  for (const [i, url] of chain.rpcs.entries()) {
+    if (signal?.aborted) throw new Error('Cancelled')
+    const controller = new AbortController(), abort = () => controller.abort()
+    signal?.addEventListener('abort', abort)
+    const remaining = chain.rpcs.length - i
+    const timer = setTimeout(abort, Math.max(0, (end - performance.now()) / remaining))
+    try {
+      const c = rpcClient(chainId, http(url, { retryCount: 0, timeout: 0, fetchOptions: { signal: controller.signal } }))
+      await checkCode(c, safe)
+      return await readState(c, safe)
+    } catch (e) {
+      if (signal?.aborted) throw new Error('Cancelled')
+      if (!controller.signal.aborted && (remaining === 1 || notHere(e) || isStale(msg(e)))) throw e
+    } finally {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', abort)
+      abort()
+    }
+  }
+  throw new Error('timed out')
+}
 
 export type Found = { chainId: number; safe: Address; state?: SafeState; error?: string }
 
 /** Looks for a Safe at `safe` on every chain with an RPC. Chains without it are left out; unreachable ones come back with an error. */
-export async function findSafe(safe: Address, timeoutMs = 8000, chainIds?: number[], onChecked?: () => void): Promise<Found[]> {
+export async function findSafe(safe: Address, timeoutMs = 8000, chainIds?: number[], onChecked?: () => void, signal?: AbortSignal): Promise<Found[]> {
   const ids = chainIds ?? [...new Set([...CHAINS.map(c => c.id), ...Object.keys(config.rpc).map(Number)])]
   const found = await Promise.all(ids.map(async (chainId): Promise<Found | null> => {
-    try { return { chainId, safe, state: await withTimeout(readSafe(chainId, safe), timeoutMs) } } catch (e) { return notHere(e) ? null : { chainId, safe, error: msg(e) } }
+    try { return { chainId, safe, state: await discover(chainId, safe, timeoutMs, signal) } }
+    catch (e) { return signal?.aborted || notHere(e) ? null : { chainId, safe, error: msg(e) } }
     finally { onChecked?.() }
   }))
   return found.filter((f): f is Found => !!f)
@@ -516,18 +576,36 @@ function decodeExact<const A extends readonly AbiFunction[]>(abi: A, data: Hex) 
   return d
 }
 
-const deployed = new Map<string, Promise<Address>>()
-/** First candidate with code on the chain, probed in order and cached per chain. */
-function firstDeployed(chainId: number, candidates: Address[]): Promise<Address> {
-  const key = `${chainId}|${candidates[0]}`
-  if (!deployed.has(key)) deployed.set(key, (async () => {
+const deployed = new WeakMap<RpcClient, Map<Address, Promise<Address>>>()
+/** First candidate with code. A change of RPC starts with fresh library probes. */
+function firstDeployed(c: RpcClient, candidates: Address[]): Promise<Address> {
+  let libraries = deployed.get(c)
+  if (!libraries) deployed.set(c, libraries = new Map())
+  const key = candidates[0]
+  if (!libraries.has(key)) libraries.set(key, (async () => {
     for (const a of candidates) {
-      const code = await client(chainId).getCode({ address: a })
+      const code = await c.getCode({ address: a })
       if (code && code !== '0x') return a
     }
     throw new Error('No canonical Safe library deployed on this chain')
-  })().catch(e => { deployed.delete(key); throw e }))
-  return deployed.get(key)!
+  })().catch(e => { libraries.delete(key); throw e }))
+  return libraries.get(key)!
+}
+
+/** Check each distinct external contract once per preparation, never once per transfer. Keep a
+ * large import from issuing hundreds of simultaneous requests to the same RPC. */
+async function checkTargets(c: RpcClient, safe: Address, calls: Call[]) {
+  const targets = [...new Set(calls.filter(x => x.data !== '0x' && !same(x.to, safe)).map(x => x.to))]
+  const missing = new Set<Address>()
+  let next = 0
+  await Promise.all(Array.from({ length: Math.min(4, targets.length) }, async () => {
+    while (next < targets.length) {
+      const address = targets[next++]
+      const code = await c.getCode({ address })
+      if (!code || code === '0x') missing.add(address)
+    }
+  }))
+  if (missing.size) throw new Error(`No contract at ${targets.filter(a => missing.has(a)).map(a => short(a)).join(', ')} on this chain`)
 }
 
 export type Prepared = Target & { state?: SafeState; tx?: Tx; hash?: Hex; owners?: Address[]; threshold?: number; notes: string[]; sim?: Sim; error?: string; skip?: string }
@@ -545,14 +623,16 @@ export async function prepareTarget(t: Target, actions: Action[], names: Record<
     const b = buildCalls(actions, t.safe, state, names)
     p.notes.push(...b.notes); p.owners = b.owners; p.threshold = b.threshold
     if (!b.calls.length) { p.skip = 'Already in sync'; return p }
-    const missing = (await Promise.all(b.calls.filter(c => !same(c.to, t.safe) && c.data !== '0x').map(async c => ((await client(t.chainId).getCode({ address: c.to })) ?? '0x') === '0x' ? c.to : null))).filter(Boolean)
-    if (missing.length) throw new Error(`No contract at ${missing.map(a => short(a!)).join(', ')} on this chain`)
-    const env = b.calls.length === 1
-      ? { to: b.calls[0].to, value: b.calls[0].value, data: b.calls[0].data, operation: 0 as const }
-      : { to: await firstDeployed(t.chainId, MULTISEND_CALL_ONLY), value: 0n, data: packMultiSend(b.calls), operation: 1 as const }
-    const tx: Tx = { chainId: t.chainId, safe: t.safe, nonce: state.nonce, to: env.to, value: env.value.toString(), data: env.data, operation: env.operation }
+    const c = client(t.chainId)
+    const [, multi, accessor] = await Promise.all([
+      checkTargets(c, t.safe, b.calls),
+      b.calls.length > 1 ? firstDeployed(c, MULTISEND_CALL_ONLY) : undefined,
+      firstDeployed(c, SIMULATE_TX_ACCESSOR).catch(unavailable),
+    ])
+    const payload = multi ? { to: multi, value: 0n, data: packMultiSend(b.calls) } : b.calls[0]
+    const tx: Tx = { chainId: t.chainId, safe: t.safe, nonce: state.nonce, to: payload.to, value: payload.value.toString(), data: payload.data, operation: multi ? 1 : 0 }
     if (nonceFor) tx.nonce = await nonceFor(tx)
-    const [onchain, sim] = await Promise.all([onchainHash(tx), simulate(tx)])
+    const [onchain, sim] = await Promise.all([onchainHash(tx), typeof accessor === 'string' ? simulateWith(c, tx, accessor) : accessor])
     p.tx = tx; p.hash = safeTxHash(tx); p.sim = sim
     if (onchain !== p.hash) throw new Error(`Hash mismatch: local ${p.hash}, on-chain ${onchain}`)
     if (!sim.ok && sim.definite) throw new Error(`Simulation reverted: ${sim.error}`)
@@ -564,17 +644,22 @@ export async function onchainHash(tx: Tx): Promise<Hex> {
   return client(tx.chainId).readContract({ address: tx.safe, abi: SAFE_ABI, functionName: 'getTransactionHash', args: [tx.to, BigInt(tx.value), tx.data, tx.operation, 0n, 0n, 0n, ZERO, ZERO, BigInt(tx.nonce)] })
 }
 
-/** Runs the payload from the Safe's own context via simulateAndRevert (no signatures, no state overrides). */
+const unavailable = (e: unknown): Sim => ({ ok: false, error: `Could not simulate (${short(msg(e), 80)})`, definite: false })
 export async function simulate(tx: Tx): Promise<Sim> {
   const c = client(tx.chainId)
+  const accessor = await firstDeployed(c, SIMULATE_TX_ACCESSOR).catch(unavailable)
+  return typeof accessor === 'string' ? simulateWith(c, tx, accessor) : accessor
+}
+
+/** Runs the payload from the Safe's own context via simulateAndRevert (no signatures, no state overrides). */
+async function simulateWith(c: RpcClient, tx: Tx, accessor: Address): Promise<Sim> {
   try {
-    const accessor = await firstDeployed(tx.chainId, SIMULATE_TX_ACCESSOR)
     const inner = encodeFunctionData({ abi: ACCESSOR_ABI, functionName: 'simulate', args: [tx.to, BigInt(tx.value), tx.data, tx.operation] })
     await c.call({ to: tx.safe, data: encodeFunctionData({ abi: SAFE_ABI, functionName: 'simulateAndRevert', args: [accessor, inner] }) })
     return { ok: false, error: 'simulateAndRevert did not revert', definite: false }
   } catch (e) {
     const d = revertData(e)
-    if (!d || size(d) < 64 + 96) return { ok: false, error: `Could not simulate (${short(msg(e), 80)})`, definite: false }
+    if (!d || size(d) < 64 + 96) return unavailable(e)
     const [estimate, success, ret] = decodeAbiParameters([{ type: 'uint256' }, { type: 'bool' }, { type: 'bytes' }], slice(d, 64))
     return success ? { ok: true, gas: estimate } : { ok: false, error: revertReason(ret), definite: true }
   }
