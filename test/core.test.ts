@@ -155,6 +155,10 @@ test('batch link round-trips and stores identical payloads once', async () => {
   expect(new Set(txs.map(payloadKey)).size).toBe(1)
   // One more Safe is one more address and its chain and nonce, not the calls again.
   expect((await encodeBatch({ ...batch, txs: [...txs, { ...other, chainId: 250 }] })).length - s.length).toBeLessThan(12)
+  // Reusing a Safe and its calldata must not conflate different targets, values or operations.
+  const mixed: Batch = { ...batch, txs: [...txs, { ...other, value: '1' }, { ...other, value: '1', operation: 0 },
+    { ...other, value: '1', operation: 0, to: ORIGINAL }, { ...EXAMPLE, nonce: 21 }, { ...other, data: '0xff' }] }
+  expect(await decodeBatch(await encodeBatch(mixed))).toEqual(mixed)
   await expect(decodeBatch(s.slice(0, -10))).rejects.toThrow()
 })
 

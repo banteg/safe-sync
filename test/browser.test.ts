@@ -328,6 +328,9 @@ test.skipIf(!enabled)('an ordinary link with the same transactions as a link bat
   expect(await racer.js(`return Object.keys(localStorage).filter(k => k.startsWith('safesync:sig:') && localStorage.getItem(k) !== '{}')`)).toEqual([])
   expect(sb.service.requests.length).toBeGreaterThan(0) // an ordinary link does read the service
   expect(sb.service.requests.filter(r => !/^(GET|OPTIONS) /.test(r))).toEqual([]) // reads and their CORS preflights only
+  // This test opened two service batches. Later link-only tests must work even in a filtered run.
+  await leave(signedHere)
+  await leave(racer)
 }, 120_000)
 
 /** Closes what a page was doing (a Safe service batch reads the service), and forgets the requests it made. */

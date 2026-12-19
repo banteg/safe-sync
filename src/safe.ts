@@ -777,26 +777,37 @@ async function deflate(bytes: Uint8Array): Promise<string> {
 /** JSON → deflate → base64url: how versions 1 and 2 were written, and signatures once were. */
 export const pack = (json: string): Promise<string> => deflate(new TextEncoder().encode(json))
 
-export function base64url(bytes: Uint8Array): string {
+export function base64url(bytes: Uint8Array & { toBase64?: (options: { alphabet: 'base64url'; omitPadding: boolean }) => string }): string {
+  if (bytes.toBase64) return bytes.toBase64({ alphabet: 'base64url', omitPadding: true })
   let bin = ''
   for (const b of bytes) bin += String.fromCharCode(b)
   return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+}
+/** For already alphabet-checked input. Avoid an intermediate array of one-character strings. */
+export function base64Bytes(s: string): Uint8Array {
+  const bin = atob(s.replace(/-/g, '+').replace(/_/g, '/')), bytes = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+  return bytes
 }
 /** The reverse of pack. */
 export const unpack = async (s: string): Promise<string> => new TextDecoder().decode(await inflate(s))
 /** The reverse of deflate, refusing to inflate past MAX_LINK. */
 async function inflate(s: string): Promise<Uint8Array> {
   if (s.length > MAX_LINK || !/^[A-Za-z0-9_-]*$/.test(s)) throw new Error('Not a Safe Sync link')
-  const bin = Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0))
-  const reader = new Blob([bin]).stream().pipeThrough(new DecompressionStream('deflate-raw')).getReader()
+  const reader = new Blob([base64Bytes(s) as BlobPart]).stream().pipeThrough(new DecompressionStream('deflate-raw')).getReader()
   const parts: Uint8Array[] = []
-  for (let total = 0; ;) {
+  let total = 0
+  for (;;) {
     const { done, value } = await reader.read()
     if (done) break
     if ((total += value.length) > MAX_LINK) { await reader.cancel(); throw new Error('Too long') }
     parts.push(value)
   }
-  return new Uint8Array(await new Blob(parts as BlobPart[]).arrayBuffer())
+  if (parts.length === 1) return parts[0]
+  const bytes = new Uint8Array(total)
+  let offset = 0
+  for (const p of parts) { bytes.set(p, offset); offset += p.length }
+  return bytes
 }
 
 // Version 3, in order (whole numbers are varints, 7 bits a byte, low bits first; text carries its length in bytes):
@@ -850,7 +861,8 @@ function reader(b: Uint8Array) {
   }
   return r
 }
-const big = (b: Uint8Array) => (b.length ? hexToBigInt(bytesToHex(b)) : 0n)
+const hex = (b: Uint8Array & { toHex?: () => string }): Hex => b.toHex ? `0x${b.toHex()}` : bytesToHex(b)
+const big = (b: Uint8Array) => (b.length ? hexToBigInt(hex(b)) : 0n)
 const word = (v: bigint) => hexToBytes(toHex(v, { size: 32 }))
 const sameBytes = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((x, i) => x === b[i])
 /** Room left for calldata being rebuilt: checked before anything that size is made. */
@@ -959,7 +971,7 @@ function payloadBytes(p: Payload): Uint8Array {
 }
 
 export async function encodeBatch(b: Batch): Promise<string> {
-  const w = writer(), payloads: Uint8Array[] = [], keys: string[] = []
+  const w = writer(), payloads: Uint8Array[] = [], keys = new Map<string, number>()
   w.u8(3); w.u8(SIGNINGS.indexOf(signingOf(b)))
   w.text(b.title); w.int(b.created)
   const labels = Object.entries(b.labels)
@@ -969,7 +981,13 @@ export async function encodeBatch(b: Batch): Promise<string> {
     w.bytes(hexToBytes(a)); w.text(name)
   }
   w.text(b.src == null ? '' : JSON.stringify(b.src))
+  // The same Safe often performs the same calls on many chains. Compare the exact fields first
+  // so repeated rows need no hex conversion or scan for the Safe's address.
+  const last = new Map<Address, { tx: Tx; safe: Uint8Array; i: number }>()
   const rows = b.txs.map(tx => {
+    const prev = last.get(tx.safe)
+    if (prev && prev.tx.data === tx.data && prev.tx.to === tx.to && prev.tx.value === tx.value && prev.tx.operation === tx.operation)
+      return { tx, safe: prev.safe, i: prev.i }
     const safe = hexToBytes(tx.safe), data = hexToBytes(tx.data), at: number[] = []
     // The Safe's own address, wherever it is in the calldata, stays out of the payload: every Safe shares one.
     scan: for (let i = 0; i + 20 <= data.length; i++) {
@@ -977,10 +995,12 @@ export async function encodeBatch(b: Batch): Promise<string> {
       at.push(i); data.fill(0, i, i + 20); i += 19
     }
     const p: Payload = { self: same(tx.to, tx.safe), to: hexToBytes(tx.to), value: BigInt(tx.value), op: tx.operation, data, at }
-    const key = [p.self ? 'self' : tx.to.toLowerCase(), p.value, p.op, bytesToHex(data), at].join(' ')
-    let i = keys.indexOf(key)
-    if (i < 0) i = keys.push(key) - 1, payloads.push(payloadBytes(p))
-    return { tx, safe, i }
+    const key = [p.self ? 'self' : tx.to.toLowerCase(), p.value, p.op, hex(data), at].join(' ')
+    let i = keys.get(key)
+    if (i === undefined) { i = payloads.length; keys.set(key, i); payloads.push(payloadBytes(p)) }
+    const row = { tx, safe, i }
+    last.set(tx.safe, row)
+    return row
   })
   w.int(payloads.length); payloads.forEach(w.bytes)
   w.int(rows.length)
@@ -997,15 +1017,21 @@ function readBatch(bytes: Uint8Array): Batch {
   const title = r.text(), created = r.int(), labels: Record<string, string> = {}
   for (let n = r.int(); n > 0; n--) { const a = bytesToHex(r.take(20)); labels[a] = r.text() }
   const src = r.text(), payloads: Payload[] = [], txs: Tx[] = []
-  const room = { left: MAX_DATA }, rebuilt = { left: MAX_DATA }
+  const room = { left: MAX_DATA }, rebuilt = { left: MAX_DATA }, restored = new Map<string, Hex>()
   for (let n = r.int(); n > 0; n--) payloads.push(getPayload(r, room))
   for (let n = r.int(); n > 0; n--) {
-    const chainId = r.int(), own = r.take(20), nonce = r.int(), p = payloads[r.int()]
+    const chainId = r.int(), own = r.take(20), nonce = r.int(), index = r.int(), p = payloads[index]
     if (!p) throw new Error('Bad payload')
+    // Charge every row its full length even if its immutable calldata can be shared.
     spend(rebuilt, p.data.length)
-    const safe = getAddress(bytesToHex(own)), data = p.data.slice()
-    for (const o of p.at) data.set(own, o)
-    txs.push({ chainId, safe, nonce, to: p.self ? safe : getAddress(bytesToHex(p.to)), value: p.value.toString(), data: bytesToHex(data), operation: p.op })
+    const safe = getAddress(bytesToHex(own)), key = p.at.length ? index + ':' + safe : String(index)
+    let data = restored.get(key)
+    if (data === undefined) {
+      const bytes = p.at.length ? p.data.slice() : p.data
+      for (const o of p.at) bytes.set(own, o)
+      restored.set(key, data = hex(bytes))
+    }
+    txs.push({ chainId, safe, nonce, to: p.self ? safe : getAddress(bytesToHex(p.to)), value: p.value.toString(), data, operation: p.op })
   }
   if (!r.end()) throw new Error('Not a Safe Sync link')
   return { title, created, labels, src: src ? JSON.parse(src) : null, txs, ...(mode === 'service' ? {} : { signing: mode }) }

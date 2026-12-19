@@ -2,7 +2,7 @@
 //   link:    each signer's EIP-712 signature travels after the link's #, and anyone merges the links they get.
 //   onchain: each owner calls approveHash on the Safe, and the Safe's own approvedHashes is the count.
 import { bytesToHex, concat, encodeFunctionData, hexToBytes, pad, parseAbi, type Address, type Hex } from 'viem'
-import { base64url, batchId, batchKey, client, decodeBatch, MAX_LINK, safeTxHash, sigOwner, unpack, type Batch } from './safe'
+import { base64Bytes, base64url, batchId, batchKey, client, decodeBatch, MAX_LINK, safeTxHash, sigOwner, unpack, type Batch } from './safe'
 
 // ---------------------------------------------------------------- signatures in links
 
@@ -20,7 +20,7 @@ export type Proof = { i: number; owner: Address; sig: Hex }
 
 function unb64(s: string): Uint8Array {
   if (!/^[A-Za-z0-9_-]*$/.test(s)) throw new Error('Not readable')
-  const bytes = Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0))
+  const bytes = base64Bytes(s)
   if (base64url(bytes) !== s) throw new Error('Not readable') // only the one spelling each byte string has
   return bytes
 }
@@ -41,8 +41,8 @@ async function decodeSigs(s: string): Promise<{ k: Hex; s: [number, Hex][] }> {
   if (bytes[0] !== MAGIC) return decodeOldSigs(s)
   const n = (bytes[1] << 8) | bytes[2]
   if (bytes.length < HEAD || n > MAX_SIGS || bytes.length !== HEAD + ENTRY * n) throw new Error('Not readable')
-  const sigs = Array.from({ length: n }, (_, j): [number, Hex] => { const at = HEAD + ENTRY * j; return [(bytes[at] << 8) | bytes[at + 1], bytesToHex(bytes.slice(at + 2, at + ENTRY))] })
-  return { k: bytesToHex(bytes.slice(3, HEAD)), s: sigs }
+  const sigs = Array.from({ length: n }, (_, j): [number, Hex] => { const at = HEAD + ENTRY * j; return [(bytes[at] << 8) | bytes[at + 1], bytesToHex(bytes.subarray(at + 2, at + ENTRY))] })
+  return { k: bytesToHex(bytes.subarray(3, HEAD)), s: sigs }
 }
 /** Signed links made before the format above: compressed JSON. Still read, never written. */
 async function decodeOldSigs(s: string): Promise<{ k: Hex; s: [number, Hex][] }> {

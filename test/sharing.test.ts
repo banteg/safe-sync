@@ -95,6 +95,13 @@ test('what a link or a paste may hold is bounded', async () => {
   await expect(unpack(bomb)).rejects.toThrow('Too long')
   await expect(unpack('A'.repeat(MAX_LINK + 1))).rejects.toThrow('Not a Safe Sync link')
   await expect(unpack('not+base64/url')).rejects.toThrow('Not a Safe Sync link')
+  // A short v3 link can reference identical data in many rows. The 4 MiB limit counts them all.
+  const row: Tx = { ...tx(1), data: `0x${'ab'.repeat(64 * 1024)}` }
+  const full = { ...base, txs: Array.from({ length: 64 }, (_, nonce) => ({ ...row, nonce })) }
+  const bytes = linkBytes(await encodeBatch(full)), rowLength = 1 + 20 + 1 + 1 // one-byte chain id, nonce and payload index
+  expect(bytes[bytes.length - 64 * rowLength - 1]).toBe(64)
+  bytes[bytes.length - 64 * rowLength - 1]++
+  await expect(decodeBatch(asLink(new Uint8Array([...bytes, ...bytes.slice(-rowLength)])))).rejects.toThrow('Too long')
   expect(() => findSigned(Array.from({ length: MAX_ITEMS + 1 }, () => `${BUNDLE}AAAA`).join('\n'))).toThrow(`At most ${MAX_ITEMS}`)
   expect(() => findSigned('x'.repeat(MAX_LINK * 4 + 1))).toThrow('too much')
   // Raw signatures, however many, are one item among the links.
