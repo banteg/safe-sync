@@ -297,12 +297,12 @@ function edited() {
 }
 
 // Keep its progress separate from the results. Partial responses must never choose the reference Safe.
-async function lookup(a: Address) {
+async function lookup(a: Address, grouped = false) {
   if (S.looking.has(a)) return
   const ids = networks(), progress = { count: 0, total: ids.length, controller: new AbortController() }
   S.looking.set(a, progress)
   S.found = S.found.filter(f => f.safe !== a)
-  edited()
+  if (!grouped) edited()
   const res = await findSafe(a, 8000, ids, () => {
     progress.count++
     if (S.looking.get(a) === progress) updateProgress()
@@ -310,7 +310,8 @@ async function lookup(a: Address) {
   if (S.looking.get(a) !== progress) return
   S.looking.delete(a)
   if (S.d.safes.some(x => addressIn(x) === a)) S.found.push(...res.map(f => ({ ...f, selected: !!f.state && !S.d.excluded.includes(keyOf(f)) })))
-  startTarget(); edited()
+  if (S.looking.size) updateProgress()
+  else { startTarget(); edited() }
 }
 
 /** The first time Safes are found, their owners become the editable target (the list most of them share). */
@@ -375,7 +376,11 @@ function removeSafe(i: number) {
   focusAfterRender(`[data-address="${Math.min(i, S.d.safes.length - 1)}"]`)
 }
 
-const lookupAll = () => Promise.all([...new Set(S.d.safes.map(addressIn).filter((a): a is Address => !!a))].map(lookup))
+function lookupAll() {
+  const addresses = new Set(S.d.safes.map(addressIn).filter((a): a is Address => !!a && !S.looking.has(a)))
+  if (addresses.size) edited() // invalidate the old preparation and save the draft once for the group
+  return Promise.all([...addresses].map(a => lookup(a, true)))
+}
 
 async function retry(p: Pick) {
   if (!p.error) return
@@ -384,22 +389,20 @@ async function retry(p: Pick) {
   if (S.found.includes(p)) { startTarget(); edited(); resume() }
 }
 
+const isSelected = (f: Pick) => f.selected && !!f.state
 /** Selected Safes, in the order their addresses were entered (lookups finish in any order). */
-const selected = () => {
-  const order = (f: Pick) => S.d.safes.findIndex(x => addressIn(x) === f.safe)
-  return S.found.filter(f => f.selected && f.state).sort((a, b) => order(a) - order(b))
+function selected() {
+  const order = new Map<Address, number>()
+  S.d.safes.forEach((s, i) => { const a = addressIn(s); if (a && !order.has(a)) order.set(a, i) })
+  return S.found.filter(isSelected).sort((a, b) => (order.get(a.safe) ?? -1) - (order.get(b.safe) ?? -1))
 }
 
 /** The owner list most of the selected Safes share, in the order of the first one that has it. */
 function baseOwners() {
-  const sel = selected(), key = (o: Address[]) => o.map(a => a.toLowerCase()).sort().join()
-  const counts = new Map<string, number>()
-  for (const f of sel) counts.set(key(f.state!.owners), (counts.get(key(f.state!.owners)) ?? 0) + 1)
-  const top = [...counts.entries()].sort((a, b) => b[1] - a[1])[0]
-  const first = sel.find(f => top && key(f.state!.owners) === top[0])
-  const thresholds = sel.filter(f => f === first || (top && key(f.state!.owners) === top[0])).map(f => f.state!.threshold)
-  const threshold = thresholds.sort((a, b) => thresholds.filter(x => x === b).length - thresholds.filter(x => x === a).length)[0] ?? 1
-  return { from: sel.find(f => top && key(f.state!.owners) === top[0] && f.state!.threshold === threshold) }
+  const sel = selected(), keys = sel.map(f => f.state!.owners.map(a => a.toLowerCase()).sort().join())
+  const top = mostCommon(keys), matches = sel.filter((_, i) => keys[i] === top)
+  const threshold = mostCommon(matches.map(f => f.state!.threshold))
+  return { from: matches.find(f => f.state!.threshold === threshold) }
 }
 
 /** The owner list every Safe should end up with, straight from the stored target. */
@@ -2039,7 +2042,14 @@ function callSummary(s: Step, labels: Record<string, string>, safe: Address) {
   }
 }
 
-const mostCommon = (xs: string[]) => [...xs.reduce((m, x) => m.set(x, (m.get(x) ?? 0) + 1), new Map<string, number>())].sort((a, b) => b[1] - a[1])[0]?.[0]
+/** Ties go to the first value encountered, including when selecting a reference Safe. */
+function mostCommon<T>(xs: T[]): T | undefined {
+  const counts = new Map<T, number>()
+  for (const x of xs) counts.set(x, (counts.get(x) ?? 0) + 1)
+  let best: T | undefined, count = 0
+  for (const [x, n] of counts) if (n > count) { best = x; count = n }
+  return best
+}
 
 /** More calls than CALLS_FOLD, and a review shows the first CALLS_SHOWN: the rest are a click away, and what's below stays in reach. */
 const CALLS_FOLD = 8, CALLS_SHOWN = 5
@@ -2202,22 +2212,32 @@ function unavailableChains(list: Pick[]) {
   </details>`
 }
 
-const repeated = (i: number) => {
-  const a = addressIn(S.d.safes[i])
-  return a && S.d.safes.slice(0, i).some(s => addressIn(s) === a)
-}
-const invalidSafe = (s: string, i: number) => !!s.trim() && (!addressIn(s) || repeated(i))
 const searching = () => !!S.looking.size || S.found.some(f => !f.state && !f.error)
-const canContinue = () => selected().length > 0 && !searching() && !S.d.safes.some(invalidSafe)
+function canContinue() {
+  if (searching() || !S.found.some(isSelected)) return false
+  const seen = new Set<Address>()
+  for (const s of S.d.safes) if (s.trim()) {
+    const a = addressIn(s)
+    if (!a || seen.has(a)) return false
+    seen.add(a)
+  }
+  return true
+}
 
 // Keep the actual input (and its full clipboard value). At rest long addresses wrap, including the last digits.
 const addressText = (value?: string) => value && isAddress(value) ? html`<span aria-hidden="true" class="mono readout">${value.slice(0, 21)}<wbr>${value.slice(21)}</span>` : nothing
 
 function safesBody() {
   const reference = S.found.find(f => keyOf(f) === S.d.startedFrom && f.state) ?? baseOwners().from
+  const seen = new Set<Address>(), found = new Map<Address, Pick[]>()
+  for (const f of S.found) {
+    if (!found.has(f.safe)) found.set(f.safe, [])
+    found.get(f.safe)!.push(f)
+  }
   const block = (raw: string, i: number) => {
-    const a = addressIn(raw), list = S.found.filter(f => f.safe === a), ok = list.filter(f => f.state), bad = list.filter(f => !f.state)
-    const scan = a && S.looking.get(a), repeat = repeated(i)
+    const a = addressIn(raw), list = a && found.get(a) || [], ok = list.filter(f => f.state), bad = list.filter(f => !f.state)
+    const scan = a && S.looking.get(a), repeat = a && seen.has(a)
+    if (a) seen.add(a)
     const hint = repeat ? 'This address is already listed.' : raw.trim() && !a ? 'Enter a complete 0x address or Safe link.'
       : a && !scan && !ok.length ? bad.length ? 'No Safe found on the chains that responded.' : 'No Safe found at this address.'
       : S.pasteError === i ? 'Paste the address directly into the field.' : ''
@@ -2467,7 +2487,7 @@ const errorList = () => (S.errors.length ? html`<div class="errors" role="alert"
 
 const initial = () => S.d.safes.length === 1 && !S.found.some(f => f.state)
 function safeStage() {
-  const n = selected().length, welcome = initial()
+  const n = S.found.filter(isSelected).length, welcome = initial()
   return html`<section class=${`card discovery ${welcome ? 'welcome' : ''} ${S.looking.size ? 'scanning' : ''}`}>
     ${welcome ? html`<div class="intro">
       ${networkMap}
@@ -2579,12 +2599,12 @@ function choicesView() {
     return html`<span class="choice-text">${first} <span>${rest.join(' ')}</span></span>`
   }
   const mode = (m: Draft['mode'], label: string) => html`<button class=${on(!proposers && S.d.mode === m)} aria-pressed=${!proposers && S.d.mode === m} @click=${() => pick(m)}>${icon(m === 'owners' ? 'owners' : 'braces')}${words(label)}</button>`
-  const link = proposersLink(selected())
+  const scope = proposers ? S.pSafes : selected()
+  const link = proposers ? '' : proposersLink(scope)
   const toProposers = (e: MouseEvent) => {
     if (e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return // a new tab or window opens the link as it is
     e.preventDefault(); history.pushState({ proposers: true }, '', link); route()
   }
-  const scope = proposers ? S.pSafes : selected()
   return html`<div class="title-row">
     <h1 tabindex="-1">Configure action</h1>
     <span class="scope" data-tip=${scope.map(f => networkName(f.chainId)).join(', ')}>
@@ -2610,7 +2630,7 @@ function changeStage() {
     ${S.d.mode === 'owners' ? ownersEditor() : replicateEditor()}
     ${errorList()}
     ${footer(1, S.looking.size ? waitButton('Checking Safes…') : S.d.mode === 'replicate' && S.loadingSource ? waitButton('Loading the transaction…')
-      : html`<button class="primary" ?disabled=${S.d.mode === 'replicate' && !S.lines} @click=${() => goTo(3)}>Review ${plural(selected().length, 'Safe')}${icon('submit')}</button>`)}
+      : html`<button class="primary" ?disabled=${S.d.mode === 'replicate' && !S.lines} @click=${() => goTo(3)}>Review ${plural(S.found.filter(isSelected).length, 'Safe')}${icon('submit')}</button>`)}
   </section>`
 }
 

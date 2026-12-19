@@ -155,6 +155,39 @@ ui('Discovery distinguishes a threshold-only change, supports bulk selection and
   expect(await p.js('return document.activeElement.dataset.swap')).toBe('0')
 }, 30_000)
 
+ui('discovery saves the group together and picks the first entered Safe on a tie, even if it finishes last', async () => {
+  const p = await load(), first = ACCOUNTS[2].address
+  const safes = [first, sb.team, ACCOUNTS[3].address]
+  await p.js(`localStorage.setItem('safesync:draft', JSON.stringify({ safes: ${JSON.stringify(safes)}, signing: 'service' }))`)
+  // Give all three addresses the sandbox Safe's state. Hold the first until the others are on screen.
+  await p.cdp('Page.addScriptToEvaluateOnNewDocument', { source: `
+    const send = window.fetch, save = Storage.prototype.setItem
+    const waiting = new Promise(resolve => window.releaseFirst = resolve)
+    window.draftWrites = 0
+    Storage.prototype.setItem = function(k, v) { if (k === 'safesync:draft') window.draftWrites++; return save.call(this, k, v) }
+    window.fetch = async (url, init) => {
+      if (!init?.body) return send(url, init)
+      const request = JSON.parse(init.body)
+      if (request.method === 'eth_getCode') {
+        if (request.params[0].toLowerCase() === '${first.toLowerCase()}') await waiting
+        request.params[0] = '${sb.team}'
+      } else if (request.method === 'eth_call') request.params[0].to = '${sb.team}'
+      return send(url, { ...init, body: JSON.stringify(request) })
+    }` })
+  await p.go(app)
+  await p.until("document.querySelectorAll('.network.on').length === 6", 'the other two Safes')
+  expect(await p.js("return JSON.parse(localStorage.getItem('safesync:draft')).startedFrom")).toBe('')
+  await p.js('window.releaseFirst()')
+  await p.until(p.button('Continue with 9 Safes'), 'all three Safes')
+  const saved = await p.js("return JSON.parse(localStorage.getItem('safesync:draft'))")
+  expect(saved.startedFrom).toBe(`${SIMPLE_CHAIN_IDS[0]}:${first}`)
+  expect(saved.threshold).toBe(2)
+  expect(await p.js('return window.draftWrites')).toBeLessThanOrEqual(2)
+  await p.type('[data-address="2"]', 'eth:' + first.toLowerCase())
+  expect(await p.text()).toContain('This address is already listed.')
+  expect(await p.js("return document.querySelector('.footer .primary').disabled")).toBe(true)
+}, 30_000)
+
 ui('Settings remembers appearance, conceals the key and reveals a failed endpoint even after filtering', async () => {
   const p = await load()
   await resize(p, 360)
