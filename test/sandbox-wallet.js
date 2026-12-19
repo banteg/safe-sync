@@ -64,29 +64,44 @@
   box.className = 'sandbox-wallet'
   box.innerHTML = `<style>
     .sandbox-wallet {
-      font: 500 13px var(--sans, system-ui); position: fixed; bottom: 0; left: 0; right: 0; z-index: 99;
+      font: 500 12px var(--mono, monospace); letter-spacing: -.02em; position: fixed; bottom: 0; left: 0; right: 0; z-index: 99;
       background: #fff1d2; color: #623f08; border-top: 1px solid #edcd89;
-      display: flex; align-items: center; justify-content: center; gap: 16px; flex-wrap: wrap;
-      padding: 7px 12px max(7px, env(safe-area-inset-bottom));
+      display: flex; align-items: center; justify-content: center; gap: 14px;
+      padding: 4px 12px max(4px, env(safe-area-inset-bottom));
     }
-    .sandbox-wallet label { display: flex; align-items: center; gap: 7px; cursor: pointer; }
-    .sandbox-wallet select { font-size: 13px; color: inherit; background: #fffaf0; border-color: #e0c07e; padding: 6px; width: auto; max-width: 40vw; }
-    .sandbox-wallet input { margin: 0; width: 16px; height: 16px; accent-color: #9e5a01; }
+    .sandbox-wallet label { flex: none; display: flex; align-items: center; gap: 7px; cursor: pointer; }
+    .sandbox-picker { display: grid; position: relative; max-width: 44vw; }
+    .sandbox-picker select, .sandbox-picker span {
+      font: inherit; color: inherit; background: #fffaf0; border: 1px solid #e0c07e; border-radius: var(--control);
+      padding: 5px 7px; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; width: 100%;
+    }
+    .sandbox-picker span { display: none; }
+    .sandbox-wallet input { flex: none; margin: 0; width: 16px; height: 16px; accent-color: #9e5a01; }
     @media (max-width: 610px) {
-      .sandbox-wallet { gap: 8px; padding-inline: 6px; font-size: 12px; flex-wrap: nowrap; }
-      .sandbox-wallet span { display: none; }
-      .sandbox-wallet select { font-size: 12px; }
+      .sandbox-wallet { gap: 8px; padding-inline: 6px; }
+      .sandbox-wallet b span, .sandbox-wallet label span { display: none; }
       .sandbox-wallet label { gap: 4px; white-space: nowrap; }
+      .sandbox-picker { flex: 0 1 160px; min-width: 0; max-width: none; overflow: hidden; }
+      .sandbox-picker:focus-within { outline: 2px solid currentColor; outline-offset: 1px; }
+      .sandbox-picker select { position: absolute; inset: 0; height: 100%; opacity: 0; font-size: 16px; }
+      .sandbox-picker span { display: block; padding: 8px 20px 8px 7px; }
+      .sandbox-picker::after {
+        content: ''; position: absolute; right: 9px; top: calc(50% - 4px); width: 5px; height: 5px; pointer-events: none;
+        border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg);
+      }
     }
-    @media (max-width: 370px) { .sandbox-wallet select { max-width: 35vw; } }
     [data-theme="dark"] .sandbox-wallet { background: #312616; color: #ffd18c; border-color: #634e2c; }
-    [data-theme="dark"] .sandbox-wallet select { background: #47351c; border-color: #73562a; }
-  </style><b>Sandbox<span> wallet</span></b><select aria-label="Sandbox account"></select>
+    [data-theme="dark"] .sandbox-picker :is(select, span) { background: #47351c; border-color: #73562a; }
+  </style><b>Sandbox<span> wallet</span></b>
+    <div class="sandbox-picker"><select aria-label="Sandbox account"></select><span aria-hidden="true"></span></div>
     <label><input type="checkbox" aria-label="Reject next request">Reject next<span>request</span></label>`
   const select = box.querySelector('select')
   for (const a of cfg.accounts) select.add(new Option(`${a.label} · ${a.address.slice(0, 6)}…${a.address.slice(-4)}`, a.address))
   select.value = account
-  select.onchange = () => { account = select.value; emit('accountsChanged', [account.toLowerCase()]) }
+  // On narrow screens show the role only. The native chooser always lists the addresses too.
+  const showRole = () => { box.querySelector('.sandbox-picker span').textContent = cfg.accounts[select.selectedIndex]?.label ?? '' }
+  showRole()
+  select.onchange = () => { account = select.value; showRole(); emit('accountsChanged', [account.toLowerCase()]) }
   box.querySelector('input').onchange = e => (rejectNext = e.target.checked)
   // Outside <body>, which the app renders into, with room below the page so it never covers the app's buttons.
   addEventListener('DOMContentLoaded', () => {

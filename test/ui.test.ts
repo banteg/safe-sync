@@ -4,6 +4,7 @@ import { createWalletClient, http, publicActions } from 'viem'
 import { build } from '../scripts/build'
 import { decodeBatch, execData, normalizeSig, parseActions, prepareTarget, safeTxHash, walletTypedData, type Tx } from '../src/safe'
 import * as service from '../src/service'
+import { fileText } from '../src/sharing'
 import { startChrome, type Page } from './chrome'
 import { ACCOUNTS, SIMPLE_CHAIN_IDS, startSandbox, type Sandbox } from './sandbox'
 
@@ -224,10 +225,15 @@ ui('Review and signing keep columns aligned, and blocked clipboard access leaves
   await checkTable(p, false)
   await resize(p, 320)
   const href = await p.js("return document.querySelector('.share-review a').href")
-  await p.js("scrollTo(0, document.body.scrollHeight); navigator.clipboard.writeText = async () => { throw new DOMException('blocked') }")
+  await click(p, '.transactions .disclose')
+  await p.js("scrollTo(0, 0); navigator.clipboard.writeText = async () => { throw new DOMException('blocked') }")
   await p.click('Copy signing link')
   await p.until(`document.activeElement.matches('input[aria-label="Signing link"]')`, 'manual copy')
   expect(await p.js('const el = document.activeElement; return el.value.slice(el.selectionStart, el.selectionEnd)')).toBe(href)
+  expect(await p.js(`
+    const rect = document.activeElement.getBoundingClientRect()
+    return rect.top >= 0 && rect.bottom <= document.querySelector('.footer').getBoundingClientRect().top
+  `)).toBe(true)
   await click(p, '.share-review a')
   await p.until("document.querySelectorAll('.transactions .count').length === 3", 'all signature counts')
   expect(await p.js('return [location.href, scrollY]')).toEqual([href, 0])
@@ -264,4 +270,82 @@ ui('The queue stays aligned and selecting a replacement updates the exact link R
   await p.js("const s = document.activeElement; s.selectedIndex = 0; s.dispatchEvent(new Event('change'))")
   expect(await nonce()).toBe(1)
   expect(await p.js("return document.documentElement.scrollWidth")).toBe(320)
+}, 30_000)
+
+ui('Extra Safes have one removal action and fully readable addresses at phone widths', async () => {
+  const p = await load()
+  await p.cdp('Emulation.setTouchEmulationEnabled', { enabled: true })
+  await resize(p, 320)
+  await p.click('Another address')
+  expect(await p.js('return document.activeElement.dataset.address')).toBe('1')
+  await p.type('[data-address="1"]', sb.team)
+  await p.js('document.activeElement.blur(); await document.fonts.ready')
+  expect(await p.text()).toContain('This address is already listed.')
+  expect(await p.js("return document.querySelectorAll('[aria-label=\"Clear address\"]').length")).toBe(1)
+  for (const width of [320, 340, 390, 460, 461, 720, 1024]) {
+    await resize(p, width)
+    expect(await p.js(`
+      const fields = [...document.querySelectorAll('.safe-input .readout')]
+      return fields.length === 2 && fields.every(el => el.scrollWidth <= el.clientWidth + 1 &&
+        el.offsetHeight <= Math.ceil(parseFloat(getComputedStyle(el).lineHeight) * 2) + 8)
+    `)).toBe(true)
+  }
+  await p.click('Remove this address')
+  expect(await p.js('return document.activeElement.dataset.address')).toBe('0')
+  expect(await p.js("return document.querySelectorAll('.safe-input').length")).toBe(1)
+  expect(await p.text()).not.toContain('This address is already listed.')
+}, 30_000)
+
+// Supply a File to the next native picker without opening an OS dialog in headless Chrome.
+async function pickFile(p: Page, label: string, text: string, json = false) {
+  const type = json ? 'application/json' : 'text/plain'
+  await p.js(`
+    const click = HTMLInputElement.prototype.click
+    HTMLInputElement.prototype.click = function () {
+      if (this.type !== 'file') return click.call(this)
+      HTMLInputElement.prototype.click = click
+      window.pickerType = this.accept
+      const data = new DataTransfer()
+      data.items.add(new File([${JSON.stringify(text)}], '${json ? 'builder.json' : 'safe-sync.txt'}', { type: '${type}' }))
+      this.files = data.files
+      this.dispatchEvent(new Event('change'))
+    }
+  `)
+  await p.click(label)
+  expect(await p.js('return window.pickerType')).toContain(type)
+}
+
+ui('The compact file controls import a payload, reopen a batch and add signatures without replacing it', async () => {
+  const p = await load()
+  await resize(p, 320)
+  await p.click('Continue with 3 Safes')
+  await p.click('Build transaction')
+  const source = JSON.stringify({ transactions: [{ to: sb.team, value: '0', data: '0x' }] })
+  await pickFile(p, 'Import JSON', source, true)
+  await p.until("document.querySelector('.payload [role=status]')", 'the builder file', 4000)
+  expect(await p.js("return document.querySelector('.payload textarea').value")).toBe(source)
+  await p.click('Review 3 Safes')
+  await p.until("document.querySelector('.share-review a')", 'the batch', 5000)
+  const original = await p.js("return document.querySelector('.share-review a').href")
+  await click(p, '.share-review a')
+  await p.until("document.querySelector('.fingerprint')", 'the signing page')
+  const fingerprint = await p.js("return document.querySelector('.fingerprint').textContent")
+  await p.click('Connect wallet')
+  await p.until(p.button('Sign 3'), 'the three local calls', 5000)
+  await p.click('Sign 3')
+  await p.until("document.body.innerText.includes('Signed all 3')", 'a signature on every Safe', 5000)
+  // The lower threshold on the final Safe puts Execute next to only that count.
+  await p.until(p.button('Execute'), 'the single ready row', 5000)
+  await checkTable(p, true)
+  await p.click('Copy link')
+  const signed = await p.copied()
+  const recipient = await load()
+  await resize(recipient, 320)
+  await pickFile(recipient, 'Import batch', fileText(original))
+  await recipient.until("document.querySelectorAll('.transactions .count').length === 3", 'the imported batch', 5000)
+  await recipient.click('Add signatures')
+  await pickFile(recipient, 'Import signatures from a batch file', fileText(signed))
+  await recipient.until("document.querySelector('.signer') && !document.querySelector('.signature-input')", 'the signer added', 5000)
+  expect(await recipient.js("return document.querySelector('.fingerprint').textContent")).toBe(fingerprint)
+  expect(await recipient.js("return document.documentElement.scrollWidth")).toBe(320)
 }, 30_000)

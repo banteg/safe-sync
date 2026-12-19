@@ -143,7 +143,6 @@ span.choice-label, .field-name { display: inline-flex; align-items: center; font
 .reference { display: grid; grid-template-columns: minmax(0, 1fr) 140px; gap: 12px; align-items: start; }
 .reference > div, .reference label { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; }
 .reference-select { padding: 6px 32px 6px 10px; min-height: 35px; }
-.reference-select select { position: absolute; inset: 0; height: 100%; padding: 0; opacity: 0; }
 .reference-choice { display: flex; align-items: center; gap: 8px; flex: 1; font-weight: 520; color: var(--fg); }
 .reference-choice .logo { width: 18px; height: 18px; }
 .reference-choice .grow { display: flex; gap: 1px 12px; align-items: baseline; flex-wrap: wrap; }
@@ -202,7 +201,7 @@ span.choice-label, .field-name { display: inline-flex; align-items: center; font
   .reference .check { display: flex; align-items: center; justify-content: space-between; }
   .reference .check .select { width: 130px; }
   .reference-choice .grow { flex-direction: column; }
-  .reference select { padding-block: 6px; }
+  .reference .check select { padding-block: 6px; }
   .title-row .logos { display: none; }
   .owner .danger > span { display: none; }
   .owner .actions button { min-height: 34px; padding: 5px 7px; }

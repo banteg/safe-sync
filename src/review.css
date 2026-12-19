@@ -104,7 +104,6 @@
 .queue .out { text-decoration: line-through; }
 .pick-nonce { position: relative; display: inline-block; border: 1px solid var(--edge); border-radius: var(--control); padding: 3px 24px 3px 8px; font-family: var(--mono); }
 .pick-nonce::after { content: ''; position: absolute; right: 9px; top: calc(50% - 4px); width: 5px; height: 5px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); pointer-events: none; }
-.pick-nonce select { position: absolute; inset: 0; height: 100%; opacity: 0; cursor: pointer; padding: 0; }
 .pick-nonce:hover { border-color: var(--accent); }
 .pick-nonce:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
 .pick-nonce.warn { background: var(--caution); border-color: var(--warn); }

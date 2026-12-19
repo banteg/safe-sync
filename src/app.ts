@@ -156,7 +156,8 @@ function applyAppearance() {
 applyAppearance()
 dark.addEventListener('change', applyAppearance)
 
-const focusAfterRender = (selector: string) => queueMicrotask(() => document.querySelector<HTMLElement>(selector)?.focus({ preventScroll: true }))
+// A sticky action can reveal a field well outside the viewport. Let the browser bring focus into view.
+const focusAfterRender = (selector: string) => queueMicrotask(() => document.querySelector<HTMLElement>(selector)?.focus())
 let screen = ''
 let queued = false
 // Network results arrive in bursts. Draw them together before the next paint. A direct interaction
@@ -2145,7 +2146,7 @@ async function pasteSafe(i: number) {
 function addSafe() {
   const i = S.d.safes.push('') - 1
   edited()
-  queueMicrotask(() => document.querySelector<HTMLInputElement>(`[data-address="${i}"]`)?.focus())
+  focusAfterRender(`[data-address="${i}"]`)
 }
 
 /** The comparison is against a Safe as read, before edits to the draft's target. */
