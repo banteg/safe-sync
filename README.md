@@ -1,41 +1,39 @@
 # Safe Sync
 
-Synchronize Safe owners on every chain. **https://safe-sync.wavey.info**
+[Safe Sync](https://safe-sync.wavey.info) manages owners, signing thresholds, proposers and transactions
+across chains. Paste a Safe address once to see where it exists and which networks differ.
 
-A Safe on many chains drifts over time: its owners and threshold stop matching. Fixing it by hand means
-a different transaction for every chain, and every signer clicking through each one.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/0-welcome-dark.png">
+  <img src="docs/0-welcome-light.png" width="700" alt="Find your Safe with an address, a Safe link or a saved batch">
+</picture>
 
-Safe Sync does it for you:
+Choose a target owner list and threshold. Safe Sync builds only the calls each Safe needs, simulates
+each transaction on its chain and checks the hash against the Safe contract. You can also repeat a
+Transaction Builder batch or manage who can propose transactions.
 
-- **Diffs the owners.** It reads every chain and compares each Safe's owners and threshold with one
-  target.
-- **Plans the calldata.** Each Safe gets exactly the calls it's missing: swaps, adds, removes, a
-  threshold change. Every transaction is simulated on its chain and its hash checked against the Safe
-  contract.
-- **Keeps clicks to a minimum.** The proposer goes through three screens and shares one link. Signers
-  open it, connect and click **Sign N**, then confirm one wallet prompt per Safe, with no clicking
-  through Safe{Wallet} chain by chain.
-
-It's a stateless web app: the signing link carries the transactions, and each chain's Safe Transaction
-Service tracks signatures and status. Or, if you'd rather keep the batch off the Safe service, signatures
-travel in links or approvals go on-chain (see [Without the Safe service](#without-the-safe-service)).
+Share one link with the signers. They can review the calls before connecting a wallet, then confirm
+one wallet prompt per Safe. By default the Safe Transaction Service tracks signatures and status.
+You can also [collect approvals by link or on-chain](#without-the-safe-service).
 
 ### 1. See the drift
 
-Paste the Safe's address. Safe Sync finds it on every chain and marks the odd ones out in amber. Click
-a chain to leave it out, then choose **Continue**. If someone sent you a batch as a file, drop it anywhere
-on the page: it opens like its link, with the signatures it holds.
+Each chain shows the signatures required and total owners. A **5/9** Safe needs five of its nine
+owners to sign. Amber marks a different owner list or threshold. Expand the comparison to see who is
+missing, who is extra, or how the threshold differs. Select the chains to include and choose **Continue**.
+
+Use **Import batch** to open a saved link from a text file, or drop the file anywhere on the page.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/1-drift-dark.png">
-  <img src="docs/1-drift-light.png" width="700" alt="The Safe found on 14 chains; bnb, mantle, base and linea are amber, and base's tooltip reads: different owners">
+  <img src="docs/1-drift-light.png" width="700" alt="Of 14 chains, four have different owners and Arbitrum has a lower threshold">
 </picture>
 
 ### 2. Set the target
 
-On **Action**, **Manage owners** starts with the most common owner and threshold setup. Swap, add or
-remove owners to set the target. Choose how to collect approvals here, through the Safe service or one
-of the [two ways without it](#without-the-safe-service).
+On **Action**, **Manage owners** starts with the most common owner list and its most common threshold.
+To start from another chain, choose a **Reference Safe**. You can undo this choice before your next edit.
+Swap, add or remove owners, set the threshold and choose how to collect approvals.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/2-target-dark.png">
@@ -44,11 +42,12 @@ of the [two ways without it](#without-the-safe-service).
 
 ### 3. Review each chain's fix
 
-Each Safe is compared with the target on its own and gets only the calls it's missing. Here base was
-half rotated, bnb had dropped a signer without adding the new one, mantle had an extra owner and arb1
-a lower threshold. Linea already matches, so it's skipped. In this sandbox screenshot, local ABI fixtures
-stand in for Sourcify. Review shows the selected approval method and the function and arguments for
-each group of calls. Use **Back** to edit the draft.
+Base was halfway through the rotation, BNB Chain had dropped a signer, Mantle had an extra owner,
+and Arbitrum required fewer signatures. Linea already matched, so the batch includes 13 transactions.
+
+Review groups identical calls and lists the simulation result and nonce for each Safe. Switch between
+**Decoded** and **Raw** or expand a row for its exact details. Use **Back** to make changes.
+These screenshots use local ABI fixtures for the sandbox contracts.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/3-review-dark.png">
@@ -57,63 +56,59 @@ each group of calls. Use **Back** to edit the draft.
 
 ### 4. Sign it in one sitting
 
-Copy the signing link and send it to the other signers. Each one checks the fingerprint next to the
-title with whoever sent it, connects a wallet and clicks **Sign 13**. Signatures go to the Safe
-Transaction Service, so Safe{Wallet} shows them too.
+Choose **Copy signing link** to share the batch with other signers. To open the same batch yourself,
+choose **Propose now**, **Sign now** or **Approve now**, depending on the signature method.
+
+Each signer checks the fingerprint with the sender, connects a wallet and chooses **Sign 13**.
+With **Safe API**, signatures also appear in Safe{Wallet}.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/4-sign-dark.png">
-  <img src="docs/4-sign-light.png" width="700" alt="The signing link: Sign 13, and every Safe at 3 of 5 signatures">
+  <img src="docs/4-sign-light.png" width="700" alt="Sign 13 transactions. Each Safe has three signatures, with a threshold of four or five">
 </picture>
 
 ### 5. Execute, and every chain matches
 
-Once a Safe has enough signatures, anyone can execute it: **Execute** on its row, or **Queue all
-executions**. Its count stays on the row, in green. The wallet confirms them one at a time, and a chain
-where it's short of gas is left out. Once every Safe has executed, the batch shows one green check and a
-link to each executing transaction, found from the Safe's own events even when the batch ran elsewhere.
-Open the Safe again afterwards and the amber is gone: the same owners and threshold everywhere.
+Once a Safe has enough signatures, anyone can choose **Execute** on its row or **Queue all executions**.
+The wallet confirms them one at a time and skips networks where the account lacks gas. Once every Safe
+has executed, the batch shows a green check and links to the executing transactions.
+
+Open the Safe again to confirm that all chains now share the same owners and threshold.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/5-synced-dark.png">
-  <img src="docs/5-synced-light.png" width="700" alt="The same Safe on 14 chains, none amber; base's tooltip reads: Base, 5-of-9">
+  <img src="docs/5-synced-light.png" width="700" alt="All 14 chains now match, with five of nine signatures required">
 </picture>
 
 ### Proposers on every chain too
 
-Proposers (Safe{Wallet} delegates) propose transactions without being owners. On **Action**, choose
-**Manage proposers** as the type to read the selected Safes’ proposers from the Safe service. Mark one to add
-where it's missing, or to remove, or type a new one, then make every change in one go: a signature per
-proposer, no transaction, nothing to execute.
+Proposers can submit transactions without being owners. Choose **Manage proposers** on **Action**
+to see who has access. Add a proposer where they're missing, remove them or enter a new address.
+Each change needs an owner's signature for that proposer, with no transaction to execute.
 
-The changes go in the page's link. If you're not an owner, send it to one: they open it, connect, and
-click once.
+The page link includes the proposed changes, so you can send it to an owner for approval.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/6-proposers-dark.png">
-  <img src="docs/6-proposers-light.png" width="700" alt="Proposers of the Safe on 14 chains: a keeper bot marked for adding to the 3 Safes it is missing from, a new proposer for all 14, and Add 2 proposers">
+  <img src="docs/6-proposers-light.png" width="700" alt="Adding a keeper bot to the three Safes that lack it and a new proposer to all 14">
 </picture>
 
 ### Without the Safe service
 
-**Action** has two rows of choices: the **Type** of batch (**Manage owners**, **Manage proposers** or
-**Build transaction**) and its **Signature collection**. **Safe API** (the Safe service) is the default;
-**Private via URL** and **Approve on-chain** collect approvals independently of it. Proposers live in the
-Safe service, so that's the only way to change them.
+Choose **Private via URL** or **Approve on-chain** under **Signature collection** to keep approvals
+off the Safe service. Managing proposers always uses the service.
 
-- **Private via URL.** Three steps for each signer, across the page with each one's button beneath it: connect,
-  sign, then share the link with **Copy link** (the link icon). The link holds the batch and every signature
-  this browser has seen, and signing sends nothing anywhere, so a signature exists only in that browser until
-  its link is sent. The last step stays marked until the link is copied, a visit later too, and leaving the
-  page first asks. Send it in a private chat if the batch is to stay private.
+- **Private via URL.** Connect, sign and choose **Copy link**. The link holds the batch and every
+  signature this browser has collected. Send it to the other signers. Your signature stays in this
+  browser until you share it. The share step remains highlighted until you copy or save it.
 
   Once every Safe has the signatures it needs, the steps are connect and **Execute**, which runs each
   Safe in turn, with the link's icons beside them. Which steps to show waits until the Safes are read,
   since a link holding signatures may or may not be complete.
 
-  The addresses that have signed so far head the list of Safes, each Safe's row has its own count, and
-  **Add signatures** (the + beside the addresses) takes a link or raw signature someone sent you: the app
-  checks it, merges what's new and says what it did (**✓ 1 signature added**, nothing new, or why not). Opening a signed link does the same: the browser keeps every
+  The signers appear above the list, and each Safe's row shows its count. Use **Add signatures** (+)
+  to paste a link or raw signature, or import signatures from a batch file. Safe Sync checks them and
+  merges any new ones. Opening a signed link does the same. The browser keeps every
   signature it has seen for a transaction, so opening each signer's link in turn is enough to execute. A link
   or signature for another batch is refused, and a link holding another transaction for a nonce this batch
   uses, a replacement, is named as that. You can do this without a wallet, in any order. **Copy signature**
@@ -177,16 +172,18 @@ downloads source files on demand. Safe state and simulations use the configured 
   and how many owners have signed it; replacing one takes its nonce and leaves the rest of the queue.
 - **A stopped chain isn't signed for.** A chain with no block for six hours, or an RPC stuck on an old
   one, shows as stopped rather than as the Safe it last held.
-- **Build transaction** takes Safe{Wallet} Transaction Builder JSON and repeats its calls on each
-  selected Safe (the ⓘ beside **Payload** shows the format, and how to make a file). A call given both as `data` and as
+- **Build transaction** repeats a Safe{Wallet} Transaction Builder batch on each selected Safe.
+  Choose **Import JSON**, drop a JSON file into the editor or paste it into **Payload**.
+  The info button beside **Payload** opens the format guide. A call given both as `data` and as
   `contractMethod` with its values is refused unless the two match. With **Safe API** selected, you can
   also paste a Safe{Wallet} transaction link.
 - **Proposers** can propose a link's transactions; their signature doesn't count toward the threshold.
   Like Safe{Wallet}, Safe Sync lists the ones named for that Safe, not the ones an owner named for all of
   its Safes.
 - **No Safe service on a chain?** Signers copy their signatures to the executor by hand.
-- **Settings** (the gear): your own RPC or Safe service for any chain, and an optional Safe API key.
-  They stay in your browser.
+- **Settings** lets you follow the system theme or choose light or dark. Search chains by name or ID,
+  override an RPC or Safe service, add a chain by ID, or enter an optional Safe API key. Preferences
+  and overrides are saved in this browser. Changes to endpoints are checked before they're saved.
 - **Not supported:** Safe before 1.3.0, contract owners (EIP-1271), WalletConnect, non-zero gas or
   refund fields.
 
@@ -197,8 +194,8 @@ bun install
 bun run sandbox
 ```
 
-The sandbox runs 14 local chains, a mock Safe service and a sandbox wallet that signs as any test
-account. Nothing it signs or executes reaches a real network or Safe service. `bun run sandbox:simple` is a 2-of-2 Safe on
+The sandbox searches its 14 local chains and uses a mock Safe service and test wallet.
+Nothing it signs or executes reaches a real network or Safe service. `bun run sandbox:simple` is a 2-of-2 Safe on
 local-only chains, for trying your own wallet (remove those networks from it afterwards).
 
 ## Develop

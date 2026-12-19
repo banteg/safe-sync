@@ -2106,10 +2106,10 @@ function pickedChains(ok: Pick[], reference?: Pick) {
     </div>
     <div class="chips network-grid">${items.map(({ f, diff }) => {
       const state = f.state!, title = `${chainName(f.chainId)}, ${fmt([state.threshold, state.owners.length])}${diff ? ', different ' + diff.reason : ''}`
-      return html`<button class=${`pick network ${f.selected ? 'on' : ''} ${diff ? 'drift' : ''}`} aria-pressed=${f.selected}
+      return html`<button class=${`pick network ${f.selected ? 'on' : ''} ${diff ? 'drift' : ''}`} aria-pressed=${f.selected} aria-description=${`${state.threshold} signatures required from ${state.owners.length} owners`}
         data-tip=${title} @click=${() => selectChains([f], !f.selected)}>
         ${logo(f.chainId)}<span class="network-text"><span>${networkName(f.chainId)}</span>
-          <span class="network-count">${state.threshold} of ${state.owners.length} ${diff ? html`${icon('alert')}<span class="sr-only">Different ${diff.reason}</span>` : nothing}</span>
+          <span class="network-count"><span>${state.threshold}/${state.owners.length}</span> ${diff ? html`${icon('alert')}<span class="sr-only">Different ${diff.reason}</span>` : nothing}</span>
         </span><span class="tick">${f.selected ? icon('check') : nothing}</span>
       </button>`
     })}</div>
@@ -2119,9 +2119,9 @@ function pickedChains(ok: Pick[], reference?: Pick) {
         <div class="compare-base">Reference ${chainChip(reference.chainId)} ${addr(reference.safe, {})} <span>${reference.state!.threshold} of ${reference.state!.owners.length}</span></div>
         ${items.map(({ f, diff }) => !diff ? nothing : html`<div class="delta">${chainChip(f.chainId)}
           <div>
-            ${diff.threshold ? html`<div>Threshold <b>${f.state!.threshold}</b> <span class="muted">instead of ${reference.state!.threshold}</span></div>` : nothing}
-            ${diff.missing.length ? html`<div>Missing ${diff.missing.map(a => addr(a, {}))}</div>` : nothing}
-            ${diff.extra.length ? html`<div>Only here ${diff.extra.map(a => addr(a, {}))}</div>` : nothing}
+            ${diff.threshold ? html`<div>Threshold <span><b>${f.state!.threshold}</b> <span class="muted">instead of ${reference.state!.threshold}</span></span></div>` : nothing}
+            ${diff.missing.length ? html`<div>Missing <span class="chips">${diff.missing.map(a => addr(a, {}))}</span></div>` : nothing}
+            ${diff.extra.length ? html`<div>Only here <span class="chips">${diff.extra.map(a => addr(a, {}))}</span></div>` : nothing}
           </div></div>`)}
       </div>
     </details>` : ok.length > 1 && reference ? html`<div class="matched">${icon('check')} Owners and threshold match</div>` : nothing}
@@ -2416,7 +2416,7 @@ function safeStage() {
       <h1 tabindex="-1">Select Safes</h1>
       <div class="row discovery-tools">
         <button class="ghost icon-btn" aria-label="Import batch" data-tip="Import batch" @click=${() => chooseFile('batch')}>${icon('upload')}</button>
-        <button class="ghost text-btn" ?disabled=${searching()} @click=${lookupAll}>${icon('refresh')}Rescan</button>
+        <button class="ghost text-btn" ?disabled=${searching()} data-tip="Rescan" aria-label="Rescan" @click=${lookupAll}>${icon('refresh')}<span>Rescan</span></button>
       </div>
     </div>`}
     ${safesBody()}
@@ -2512,7 +2512,12 @@ function choicesView() {
     restoreSource()
   }
   const on = (yes: boolean) => (yes ? 'seg on' : 'seg')
-  const mode = (m: Draft['mode'], label: string) => html`<button class=${on(!proposers && S.d.mode === m)} aria-pressed=${!proposers && S.d.mode === m} @click=${() => pick(m)}>${icon(m === 'owners' ? 'owners' : 'braces')}<span>${label}</span></button>`
+  // Keep the icon and both lines on the same baselines in every column, including the link.
+  const words = (label: string) => {
+    const [first, ...rest] = label.split(' ')
+    return html`<span class="choice-text">${first} <span>${rest.join(' ')}</span></span>`
+  }
+  const mode = (m: Draft['mode'], label: string) => html`<button class=${on(!proposers && S.d.mode === m)} aria-pressed=${!proposers && S.d.mode === m} @click=${() => pick(m)}>${icon(m === 'owners' ? 'owners' : 'braces')}${words(label)}</button>`
   const link = proposersLink(selected())
   const toProposers = (e: MouseEvent) => {
     if (e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return // a new tab or window opens the link as it is
@@ -2529,12 +2534,12 @@ function choicesView() {
   <div class="choices">
     <span class="choice-label">Type</span>
     <span class="segs" role="group" aria-label="Type">${mode('owners', 'Manage owners')}${proposers
-      ? html`<button class="seg on" aria-pressed="true">${icon('proposers')}<span>Manage proposers</span></button>`
-      : html`<a class="button seg" href=${link} @click=${toProposers}>${icon('proposers')}<span>Manage proposers</span></a>`}${mode('replicate', 'Build transaction')}</span>
+      ? html`<button class="seg on" aria-pressed="true">${icon('proposers')}${words('Manage proposers')}</button>`
+      : html`<a class="button seg" href=${link} @click=${toProposers}>${icon('proposers')}${words('Manage proposers')}</a>`}${mode('replicate', 'Build transaction')}</span>
     <span class="choice-label">Signature collection${proposers ? info(PROPOSERS_TIP) : nothing}</span>
     <span class="segs signing" role="group" aria-label="Signature collection" data-tip=${proposers ? PROPOSERS_TIP : nothing}>${SIGNINGS.map(m => proposers
-      ? html`<button class=${on(m === 'service')} aria-pressed=${m === 'service'} ?disabled=${m !== 'service'}>${how(m)}<span>${SIGNING_TEXT[m].label}</span></button>`
-      : html`<button class=${on(S.d.signing === m)} aria-pressed=${S.d.signing === m} data-tip=${SIGNING_TEXT[m].about} @click=${() => set(m)}>${how(m)}<span>${SIGNING_TEXT[m].label}</span></button>`)}</span>
+      ? html`<button class=${on(m === 'service')} aria-pressed=${m === 'service'} ?disabled=${m !== 'service'}>${how(m)}${words(SIGNING_TEXT[m].label)}</button>`
+      : html`<button class=${on(S.d.signing === m)} aria-pressed=${S.d.signing === m} data-tip=${SIGNING_TEXT[m].about} @click=${() => set(m)}>${how(m)}${words(SIGNING_TEXT[m].label)}</button>`)}</span>
   </div>`
 }
 
@@ -2863,7 +2868,8 @@ function signersHead() {
         @paste=${receivePaste}
         @input=${signatureInput}
         @keydown=${(e: KeyboardEvent) => { if (e.key === 'Escape') addSignatures(); else if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); void pasteSigned() } }}></textarea>
-      ${S.pasted.trim() ? html`<button class="ghost submit-sigs" aria-label="Add" data-tip="Add" @click=${pasteSigned}>${icon('submit')}</button>` : nothing}
+      ${S.pasted.trim() ? html`<button class="ghost submit-sigs" aria-label="Add" data-tip="Add" @click=${pasteSigned}>${icon('submit')}</button>`
+      : html`<button class="ghost icon-btn" aria-label="Import signatures from a batch file" data-tip="Import signatures from a batch file" @click=${() => chooseFile('signatures')}>${icon('upload')}</button>`}
     </div>` : nothing}
     <div class="sync-status small" role="status">${S.merging ? busyLine('Syncing…') : html`${S.mergeAdded ? html`<span class="merge-note good">✓ ${plural(S.mergeAdded, 'signature')} added</span>` : nothing}${S.mergeNote ? html`<span class=${S.mergeError ? 'merge-note bad' : 'merge-note'}>${S.mergeNote}</span>` : nothing}`}</div>
   </div>`
@@ -2929,7 +2935,7 @@ function progressView() {
     share: !yours.length || remaining ? 'todo' : owed() ? 'now' : 'done',
     signing: !S.account || undecided ? html`<button disabled>Sign</button>`
       : S.signing ? html`<b>${working} ${Math.min(done + 1, yours.length)} of ${yours.length}</b><button @click=${() => stop()}>Pause</button>`
-      : remaining ? html`<button class="glint" @click=${signAll} ?disabled=${busy}>${icon('signature')}${S.waiting ? 'Waiting for wallet…' : action}</button>${done ? html`<span class="muted small">${progress.replace(/^./, c => c.toUpperCase())}</span>` : nothing}`
+      : remaining ? html`<button class="glint" @click=${signAll} ?disabled=${busy}>${icon('signature')}${S.waiting ? 'Waiting for wallet…' : action}</button>${done ? html`<span class="muted small">You ${progress}</span>` : nothing}`
       : html`<span class="done-msg">${finished}</span>`,
     under: !S.account ? nothing : S.signing ? html`${bar}${signingNow}` : remaining || yours.length ? bar : nothing,
   }
@@ -2954,7 +2960,7 @@ function progressView() {
       ${bar}
       ${signingNow}`
     : remaining ? html`<div class="row">
-        <strong class="grow" role="status">${progress.replace(/^./, c => c.toUpperCase())}</strong>
+        <strong class="grow" role="status">You ${progress}</strong>
         <button class="glint" @click=${onchain ? approveAll : signAll} ?disabled=${busy}>${icon('signature')}${S.waiting ? 'Waiting for wallet…' : action}</button>
       </div>${bar}`
     : yours.length ? html`<div class="row">

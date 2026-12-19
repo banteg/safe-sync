@@ -12,11 +12,14 @@ export async function build(): Promise<string> {
   const js = (await out.outputs[0].text()).replaceAll('</script', '<\\/script')
   // Keep typography and the app mark in the same verifiable file. No runtime font or CDN requests.
   const src = (name: string) => Bun.file(`${root}src/${name}`)
-  const geist = `${root}node_modules/@fontsource-variable/geist`
-  const font = await Bun.file(`${geist}/files/geist-latin-wght-normal.woff2`).bytes()
-  const license = await Bun.file(`${geist}/LICENSE`).text()
+  const font = async (name: string) => {
+    const dir = `${root}node_modules/@fontsource-variable/${name}`
+    const data = await Bun.file(`${dir}/files/${name}-latin-wght-normal.woff2`).bytes()
+    return { woff: Buffer.from(data).toString('base64'), license: await Bun.file(`${dir}/LICENSE`).text() }
+  }
+  const [sans, mono] = await Promise.all([font('geist'), font('geist-mono')])
   const styles = await Promise.all(['style', 'compose', 'review', 'settings'].map(name => src(`${name}.css`).text()))
-  const css = `/* ${license} */\n` + styles.join('\n').replace('/*FONT*/', Buffer.from(font).toString('base64'))
+  const css = `/* ${sans.license}\n${mono.license} */\n` + styles.join('\n').replace('/*FONT*/', sans.woff).replace('/*MONO*/', mono.woff)
   const mark = Buffer.from(await src('mark.svg').bytes()).toString('base64')
   return (await src('index.html').text()).replace('/*MARK*/', mark).replace('/*CSS*/', () => css).replace('/*JS*/', () => js)
 }

@@ -21,18 +21,18 @@
 .add-chain { justify-self: start; }
 .settings-list { list-style: none; padding: 0; margin: 0; }
 .settings-list li + li { border-top: 1px solid var(--line); }
-.settings-list li:has(.chain-fields) { background: var(--soft); border-radius: 12px; }
+.settings-list li:has(.chain-fields) { background: var(--soft); border-radius: 8px; }
 .chain-toggle {
   width: 100%; min-height: 56px; text-align: left; padding: 8px 12px; gap: 13px;
   background: transparent; border: none; box-shadow: none;
 }
 .chain-toggle:active:enabled { transform: none; }
-.chain-toggle .grow { display: flex; align-items: baseline; gap: 12px; }
+.chain-toggle .grow { display: grid; grid-template-columns: 184px minmax(0, 1fr); align-items: baseline; gap: 12px; }
 .chain-toggle .logo, .fallback-logo { width: 24px; height: 24px; }
 .fallback-logo { display: grid; place-items: center; border-radius: 50%; background: var(--chip); color: var(--muted); }
 .chain-toggle > .icon { color: var(--muted); transition: transform .2s; }
 .chain-toggle[aria-expanded=true] > .icon { transform: rotate(90deg); }
-.chain-id { font-size: 12.5px; font-weight: 440; }
+.chain-id { font: 440 12px/1.4 var(--mono); }
 .chain-fields { padding: 2px 16px 16px 49px; display: grid; gap: 12px; }
 .chain-fields .text-btn { justify-self: start; margin-left: -8px; }
 .endpoint { display: grid; gap: 5px; font-size: 13px; }
@@ -47,7 +47,7 @@
   .setting .field, .setting .segs { width: 100%; }
   .setting .seg { padding-inline: 4px; gap: 5px; font-size: 13px; }
   .chain-toggle { padding-inline: 7px; gap: 10px; }
-  .chain-toggle .grow { flex-direction: column; gap: 2px; }
+  .chain-toggle .grow { display: flex; flex-direction: column; gap: 2px; }
   .chain-fields { padding: 6px 10px 12px; }
   .chain-filters { flex-wrap: wrap; }
   .chain-filters .grow { flex-basis: 220px; }
