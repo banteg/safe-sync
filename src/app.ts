@@ -9,7 +9,7 @@ import { icon, avatar } from './icons'
 import {
   batchId, batchKey, chainName, chainOf, client, config, decodeBatch, decodeLink, delegateHash, delegateTypedData, describe, domainHash, encodeBatch, execData,
   executedAt, executionOutcome, type Executed, findSafe, isStale, linesFromTx, linesFromTxBuilder, messageHash, msg, normalizeSig, onchainHash, parseActions, parseProposersPath, pickNonce, prepareTarget,
-  type ProposerChanges, proposersPath, readSafe, resolveNames, revertData, revertReason, SAFE_ABI, safeTxHash, settingsFrom, short, sigOwner, SIGNINGS, signingOf, totpNow, txBuilderFrom,
+  type ProposerChanges, proposersPath, readSafe, replacementNonce, resolveNames, revertData, revertReason, SAFE_ABI, safeTxHash, settingsFrom, short, sigOwner, SIGNINGS, signingOf, totpNow, txBuilderFrom,
   walletTypedData, ZERO,
   type Action, type Batch, type Found, type NonceChoice, type Prepared, type Queued, type Signing, type Step, type Target, type Tx,
 } from './safe'
@@ -721,14 +721,13 @@ function retryPrepare(i: number) {
 
 /** Something other than this transaction is queued, so the proposer picks: go after it, or replace one of them. */
 const queuedAhead = (p: Prep) => !!p.tx && !p.error && !p.same && !!p.queue?.length
-/** The queued transactions this one competes with: the ones at the nonce it took. */
-const replaces = (p: Prep) => (p.queue ?? []).filter(q => q.nonce === p.tx!.nonce)
 
 /** Redoes only this Safe: its nonce, hash and on-chain hash check. The link is made again afterwards. */
 async function chooseNonce(p: Prep, choice: NonceChoice) {
+  if (!queuedAhead(p)) return
   if (choice === 'after') delete S.d.nonces[keyOf(p)]; else S.d.nonces[keyOf(p)] = choice
   store.set('safesync:draft', S.d)
-  const nonce = pickNonce({ ...p.tx!, nonce: p.state!.nonce }, p.queue ?? [], choice).nonce
+  const nonce = replacementNonce(p.state!.nonce, p.queue!, choice)
   if (nonce === p.tx!.nonce) return update()
   const tx = { ...p.tx!, nonce }, hash = safeTxHash(tx)
   p.tx = tx; p.hash = hash; p.checking = true; clearLink(); update()
@@ -2107,7 +2106,8 @@ function reviewView(txs: Tx[], labels: Record<string, string>) {
 /** Use a shared function name or call count only when it describes every transaction in the batch. */
 function titleFor(txs: Tx[]): string {
   const actions = new Set(txs.map(tx => {
-    const calls = stepsOf(tx)
+    const cached = reviews.get(tx)
+    const calls = cached?.current() ? cached.list : stepsOf(tx)
     return calls.length === 1 && !calls[0].raw ? `Call ${calls[0].fn}` : plural(calls.length, 'call')
   }))
   return actions.size === 1 ? `${[...actions][0]} on ${plural(txs.length, 'Safe')}` : `Transactions on ${plural(txs.length, 'Safe')}`
@@ -2616,29 +2616,47 @@ function changeStage() {
 
 /** A queued transaction as the Safe would run it. */
 const queuedTx = (p: Prep, q: Queued) => ({ chainId: p.chainId, safe: p.safe, to: q.to ?? p.safe, value: q.value ?? '0', data: q.data ?? '0x', operation: (q.operation === 1 ? 1 : 0) as 0 | 1 })
-/** A queued transaction uses the same function name or call count as the review. */
-function queuedText(p: Prep, q: Queued): string {
-  if (!q.to) return 'a transaction'
-  const tx = queuedTx(p, q), calls = stepsOf(tx)
-  if (eq(tx.to, p.safe) && tx.data === '0x' && !BigInt(tx.value)) return 'rejection' // what Safe{Wallet} queues to cancel a nonce
-  return calls.length === 1 ? calls[0].fn : plural(calls.length, 'call')
+// The menu, queue row and Keep/Replace controls share one ordered list. A retry replaces the whole
+// preparation, including its owners and queue. An ABI arriving can change an existing label.
+type QueueItem = { q: Queued; text: string; signed: number }
+const queues = new WeakMap<Prep, { items: QueueItem[]; byNonce: Map<number, QueueItem[]>; current: () => boolean }>()
+function queueDetails(p: Prep) {
+  const cached = queues.get(p)
+  if (cached?.current()) return cached
+  const { explain, current } = verified.observe(p.chainId)
+  const owners = new Set(p.state!.owners.map(o => o.toLowerCase()))
+  const byNonce = new Map<number, QueueItem[]>()
+  function label(q: Queued) {
+    if (!q.to) return 'a transaction'
+    const tx = queuedTx(p, q)
+    if (eq(tx.to, p.safe) && tx.data === '0x' && !BigInt(tx.value)) return 'rejection'
+    const calls = describe(tx, explain)
+    return calls.length === 1 ? calls[0].fn : plural(calls.length, 'call')
+  }
+  const items = [...p.queue!].sort((a, b) => a.nonce - b.nonce).map(q => {
+    const item = { q, text: label(q), signed: (q.signers ?? []).filter(s => owners.has(s.toLowerCase())).length }
+    if (!byNonce.has(q.nonce)) byNonce.set(q.nonce, [])
+    byNonce.get(q.nonce)!.push(item)
+    return item
+  })
+  const result = { items, byNonce, current }
+  queues.set(p, result)
+  return result
 }
-/** How many of the Safe's owners have signed a queued transaction: at the threshold, anyone can execute it. */
-const signedBy = (p: Prep, q: Queued) => (q.signers ?? []).filter(s => p.state!.owners.some(o => eq(o, s))).length
 
 /**
  * After the queue (the default) or in place of one queued transaction: the proposer's call, per Safe. The row shows only
  * the nonce (amber when replacing); the select laid invisibly over it lists every choice with what it replaces.
  */
 function nonceSelect(p: Prep) {
-  const after = pickNonce({ ...p.tx!, nonce: p.state!.nonce }, p.queue!, 'after').nonce, out = replaces(p)
-  const nonces = [...new Set(p.queue!.map(q => q.nonce))].sort((a, b) => a - b)
-  const said = (qs: Queued[]) => qs.map(q => `${queuedText(p, q)} (${signedBy(p, q)}/${p.state!.threshold})`).join(' and ')
+  const { byNonce } = queueDetails(p), out = byNonce.get(p.tx!.nonce) ?? []
+  const after = replacementNonce(p.state!.nonce, p.queue!, 'after')
+  const said = (qs: QueueItem[]) => qs.map(x => `${x.text} (${x.signed}/${p.state!.threshold})`).join(' and ')
   return html`<span class=${`pick-nonce ${out.length ? 'warn' : ''}`} data-tip=${out.length ? `Replaces ${said(out)} at nonce ${p.tx!.nonce}` : 'After what\'s queued, or replace one of them'} @click=${(e: Event) => e.stopPropagation()}>
     nonce ${p.tx!.nonce}
     <select aria-label=${`Nonce on ${chainName(p.chainId)}`} @change=${(e: any) => chooseNonce(p, e.target.value)}>
       <option value="after" .selected=${!out.length}>Nonce ${after}: after the queue</option>
-      ${nonces.map(n => { const qs = p.queue!.filter(q => q.nonce === n); return html`<option value=${qs[0].safeTxHash} .selected=${n === p.tx!.nonce}>Nonce ${n}: replace ${said(qs)}</option>` })}
+      ${[...byNonce].map(([n, qs]) => html`<option value=${qs[0].q.safeTxHash} .selected=${n === p.tx!.nonce}>Nonce ${n}: replace ${said(qs)}</option>`)}
     </select>
   </span>`
 }
@@ -2649,8 +2667,8 @@ function nonceSelect(p: Prep) {
  */
 function queueView(p: Prep) {
   const t = p.state!.threshold
-  return html`<span class="queue">${[...p.queue!].sort((a, b) => a.nonce - b.nonce).map(q => {
-    const n = signedBy(p, q), out = q.nonce === p.tx!.nonce, text = queuedText(p, q)
+  return html`<span class="queue">${queueDetails(p).items.map(({ q, text, signed: n }) => {
+    const out = q.nonce === p.tx!.nonce
     const tip = `Queued at nonce ${q.nonce}: ${text}, ${n} of ${t} signatures.${out ? ` This transaction replaces it${n >= t ? ', but anyone can execute it first' : ''}.` : n >= t ? ' Anyone can execute it.' : ''}`
     const url = safeLink(p, q.safeTxHash)
     const detail = html`<span class="mono">${q.nonce}</span> ${text} <span class=${`mono ${n >= t ? 'warn' : ''}`}>${n}/${t}</span>`
@@ -2663,9 +2681,11 @@ function queueView(p: Prep) {
 function queueBar(flagged: Prep[]) {
   const kinds = new Map<string, Map<Prep, Queued[]>>() // what it does → each Safe's queued transactions that do it, in nonce order
   for (const p of flagged) {
-    for (const q of [...p.queue!].sort((a, b) => a.nonce - b.nonce)) {
-      const text = queuedText(p, q), safes = kinds.get(text) ?? new Map<Prep, Queued[]>()
-      kinds.set(text, safes.set(p, [...(safes.get(p) ?? []), q]))
+    for (const { q, text } of queueDetails(p).items) {
+      const safes = kinds.get(text) ?? new Map<Prep, Queued[]>()
+      if (!safes.has(p)) safes.set(p, [])
+      safes.get(p)!.push(q)
+      kinds.set(text, safes)
     }
   }
   return [...kinds].map(([text, safes]) => {

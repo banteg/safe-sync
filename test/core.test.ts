@@ -296,6 +296,9 @@ test('the nonce never replaces a queued transaction unless chosen, and then only
   const mine = { nonce: 6, safeTxHash: safeTxHash({ ...tx, nonce: 6 }).toUpperCase().replace('0X', '0x') as Hex }
   expect(pickNonce(tx, [other(5), mine, other(7)], 'after')).toEqual({ nonce: 6, same: true })
   expect(pickNonce(tx, [other(5), mine], other(5).safeTxHash)).toEqual({ nonce: 6, same: true })
+  // Competing transactions can share a nonce, even on different pages. Check every hash there.
+  expect(pickNonce(tx, [other(6), other(8), mine], other(8).safeTxHash)).toEqual({ nonce: 6, same: true })
+  expect(pickNonce(tx, [other(8), other(3), other(5)], other(3).safeTxHash)).toEqual({ nonce: 9 })
 })
 
 test('a chain with no block for hours is an error, not a Safe: its RPC still answers, with an old snapshot', async () => {

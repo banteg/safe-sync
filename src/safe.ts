@@ -1093,11 +1093,25 @@ export type NonceChoice = 'after' | Hex
  * rest of the queue where it is. A choice that's no longer queued is 'after'.
  */
 export function pickNonce(tx: Tx, queue: Queued[], choice: NonceChoice): { nonce: number; same?: true } {
-  const pending = queue.filter(q => q.nonce >= tx.nonce)
-  const same = pending.find(q => q.safeTxHash.toLowerCase() === safeTxHash({ ...tx, nonce: q.nonce }))
-  if (same) return { nonce: same.nonce, same: true }
-  const replaced = pending.find(q => q.safeTxHash.toLowerCase() === choice.toLowerCase())
-  return { nonce: replaced ? replaced.nonce : pending.length ? Math.max(...pending.map(q => q.nonce)) + 1 : tx.nonce }
+  const candidates = new Map<number, Hex>()
+  for (const q of queue) {
+    if (!(q.nonce >= tx.nonce)) continue
+    let hash = candidates.get(q.nonce)
+    if (!hash) candidates.set(q.nonce, hash = safeTxHash({ ...tx, nonce: q.nonce }))
+    if (q.safeTxHash.toLowerCase() === hash) return { nonce: q.nonce, same: true }
+  }
+  return { nonce: replacementNonce(tx.nonce, queue, choice) }
+}
+
+/** Once pickNonce has ruled out an exact match, changing a choice doesn't change that payload or queue. */
+export function replacementNonce(current: number, queue: Queued[], choice: NonceChoice): number {
+  const wanted = choice.toLowerCase()
+  let after = current
+  for (const q of queue) if (q.nonce >= current) {
+    if (choice !== 'after' && q.safeTxHash.toLowerCase() === wanted) return q.nonce
+    after = Math.max(after, q.nonce + 1)
+  }
+  return after
 }
 
 /** Grouping key: identical payloads up to the Safe's own address. */
