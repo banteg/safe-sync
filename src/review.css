@@ -79,15 +79,24 @@
 .transactions .ico-cell { padding-inline: 8px 5px; }
 .chain-name { display: inline-flex; align-items: center; gap: 9px; font-weight: 550; vertical-align: middle; }
 .chain-name .logo { width: 22px; height: 22px; }
-.safe-cell { display: flex; align-items: center; flex-wrap: wrap; gap: 3px 14px; }
+.safe-cell { display: flex; align-items: center; gap: 3px 10px; }
 .safe-cell .addr { flex-wrap: wrap; }
+@media (min-width: 921px) {
+  .safe-cell .addr { flex: 0 0 124px; }
+}
+@media (max-width: 920px) {
+  .safe-cell { flex-direction: column; align-items: start; }
+}
 .safe-cell .label { max-width: 100%; }
-.nonce, .pick-nonce { font: 460 12px/1.48 var(--mono); white-space: nowrap; }
+.nonce, .pick-nonce { font: 460 12px/1.48 var(--mono); min-width: 0; max-width: 100%; }
 .retry { min-height: 26px; padding: 0 5px; }
 .queue-bar { padding: 10px 14px; border: 1px solid var(--line); border-radius: var(--control); font-size: 13px; }
 .queue-bar .grow { flex: 1 1 210px; }
-.queue { display: inline-flex; gap: 5px 12px; flex-wrap: wrap; }
-.queue a { color: var(--muted); text-decoration: none; }
+.queue { display: grid; gap: 4px; }
+.queue a { display: flex; align-items: baseline; gap: 7px; padding: 5px 8px; border-radius: 5px; color: var(--muted); background: var(--soft); text-decoration: none; }
+.queue a .mono { flex: none; font-size: 12px; }
+.queue a .mono:last-child { margin-left: auto; }
+.queue a .mono:first-child::before { content: "#"; }
 .queue a:hover { color: var(--fg); text-decoration: underline; }
 .queue a.out { text-decoration: line-through; }
 .pick-nonce { position: relative; display: inline-block; border: 1px solid var(--edge); border-radius: 7px; padding: 3px 24px 3px 8px; font-family: var(--mono); }
@@ -184,7 +193,6 @@ a.count:hover { color: var(--accent); background: var(--active); }
 @media (max-width: 860px) {
   .transactions th:nth-child(2) { width: 24%; }
   .transactions th:nth-child(3) { width: 28%; }
-  .safe-cell { flex-direction: column; align-items: start; }
   .flow { gap: 14px; }
   .flow .connect { font-size: 13px; padding-inline: 10px; }
   .calls-head .targets { flex-basis: 100%; }
@@ -192,22 +200,35 @@ a.count:hover { color: var(--accent); background: var(--active); }
 @media (max-width: 680px) {
   /* Each row reflows into a compact two-line record. No horizontal scroll, even when the hashes are open. */
   .transactions, .transactions tbody, .transactions td, .transactions tr.details { display: block; }
+  .transactions { --actions: 34px; --state-size: min(44vw, 100vw - 210px); }
+  .checklist .transactions { --actions: 72px; }
   .transactions thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-  .transactions tr:not(.details) { display: grid; grid-template-columns: 20px minmax(0, 1fr) auto; grid-template-areas: 'status chain actions' '. safe state'; align-items: center; gap: 3px 9px; padding: 10px 0; }
+  .transactions tr:not(.details) {
+    display: grid; grid-template-columns: 20px minmax(0, 1fr) auto var(--actions);
+    grid-template-areas: 'status chain nonce actions' '. meta meta meta';
+    align-items: center; gap: 3px 9px; padding: 10px 0;
+  }
   .transactions tr td, .transactions tr .ico-cell { padding: 0; }
   .transactions tr .ico-cell { grid-area: status; }
   .transactions tr td:nth-child(2) { grid-area: chain; }
-  .transactions tr td:nth-child(3) { grid-area: safe; }
-  .transactions tr td:nth-child(4) { grid-area: state; text-align: right; max-width: 34vw; }
+  .transactions tr:not(.details) td:nth-child(3), .transactions .safe-cell { display: contents; }
+  /* The second line has its own split. A wider nonce or extra refresh button mustn't push Copy below the address. */
+  .transactions .safe-cell .addr { grid-area: meta; justify-self: start; max-width: calc(100% - var(--state-size) - 6px); }
+  .transactions .safe-cell :is(.nonce, .pick-nonce) { grid-area: nonce; justify-self: end; max-width: 34vw; }
+  .transactions tr td:nth-child(4) { grid-area: meta; justify-self: end; text-align: right; max-width: var(--state-size); }
   .transactions tr .row-actions { grid-area: actions; }
   .transactions tr .row-actions:empty { display: none; }
   .transactions tr .chain-name { gap: 6px; }
   .transactions tr .chain-name .logo { width: 19px; height: 19px; }
-  .transactions tr .safe-cell { flex-flow: row wrap; gap: 2px 8px; }
+  .transactions tr .grow-cell:has(.count) {
+    display: flex; flex-flow: row-reverse wrap; align-items: center; gap: 5px;
+  }
+  .transactions tr .grow-cell .aside, .transactions tr .grow-cell button.exec { margin: 0; }
+  .transactions tr:has(.queue, .grow-cell .bad, .grow-cell > div) {
+    grid-template-areas: 'status chain nonce actions' '. meta meta meta' '. state state state';
+  }
+  .transactions tr td.grow-cell:has(.queue, .bad, div) { grid-area: state; max-width: 100%; justify-self: stretch; text-align: left; }
   .transactions .details td { padding: 14px 10px; }
-  .transactions .queue { justify-content: flex-end; }
-  .transactions button.exec { margin-block: 3px; }
-  .transactions .aside { margin-left: 4px; }
   .kv { gap: 5px 10px; }
   .change { padding: 12px; gap: 7px; }
   .call, .call .tap { font-size: 12.5px; }
@@ -254,7 +275,7 @@ a.count:hover { color: var(--accent); background: var(--active); }
   .flow-step.share-step { grid-template-columns: auto auto; }
   .signature-copy .tool.glint span { display: none; }
   .signature-copy .tool.glint { padding-inline: 8px; }
-  .transactions tr:not(.details) { gap: 4px; grid-template-columns: 18px minmax(0, 1fr) auto; }
+  .transactions tr:not(.details) { gap: 4px; grid-template-columns: 18px minmax(0, 1fr) auto var(--actions); }
   .transactions tr .addr .mono { font-size: 12px; }
   .transactions tr td:nth-child(4) { font-size: 12.5px; }
 }

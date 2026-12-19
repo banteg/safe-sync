@@ -41,7 +41,10 @@ async function load() {
 }
 const click = (p: Page, selector: string) => p.js(`document.querySelector(${JSON.stringify(selector)}).click()`)
 const keys = async (p: Page, key: string, code: number) => {
-  for (const type of ['keyDown', 'keyUp']) await p.cdp('Input.dispatchKeyEvent', { type, key, code: key, windowsVirtualKeyCode: code })
+  for (const type of ['keyDown', 'keyUp']) {
+    const text = type === 'keyDown' && key === 'Enter' ? '\r' : undefined
+    await p.cdp('Input.dispatchKeyEvent', { type, key, code: key, text, windowsVirtualKeyCode: code })
+  }
 }
 const resize = (p: Page, width: number) => p.cdp('Emulation.setDeviceMetricsOverride', { width, height: 800, deviceScaleFactor: 1, mobile: false })
 
@@ -115,4 +118,116 @@ ui('Discovery distinguishes a threshold-only change, supports bulk selection and
   expect(await p.text()).toContain('Already in the owner list.')
   await keys(p, 'Escape', 27)
   expect(await p.js('return document.activeElement.dataset.swap')).toBe('0')
+}, 30_000)
+
+ui('Settings remembers appearance, conceals the key and reveals a failed endpoint even after filtering', async () => {
+  const p = await load()
+  await resize(p, 360)
+  await p.click('Settings')
+  await p.click('Dark')
+  expect(await p.js('return document.documentElement.dataset.theme')).toBe('dark')
+  await p.type('#safe-key', 'local-fixture')
+  expect(await p.js("return document.querySelector('#safe-key').type")).toBe('password')
+  await p.click('Show API key')
+  expect(await p.js("return document.querySelector('#safe-key').type")).toBe('text')
+  await click(p, '.chain-toggle')
+  const field = `rpc-${SIMPLE_CHAIN_IDS[0]}`
+  await p.js(`document.getElementById('${field}').focus()`)
+  await p.type(`#${field}`, sb.rpc[SIMPLE_CHAIN_IDS[1]])
+  await keys(p, 'Enter', 13)
+  await p.until("document.querySelector('.endpoint-status .bad')", 'wrong network refused')
+  await p.type('#chain-search', String(SIMPLE_CHAIN_IDS[2]))
+  expect(await p.js("return document.querySelectorAll('.chain-toggle').length")).toBe(1)
+  await p.click('Close settings')
+  await p.until(`document.activeElement.id === '${field}'`, 'failed field focused again')
+  await p.click('Discard')
+  expect(await p.js(`return document.getElementById('${field}').value`)).toBe(sb.rpc[SIMPLE_CHAIN_IDS[0]])
+  await p.js("document.querySelector('#chain-search').focus()")
+  await p.type('#chain-search', String(SIMPLE_CHAIN_IDS[0]))
+  await keys(p, 'Escape', 27)
+  expect(await p.js("return document.querySelector('#chain-search').value")).toBe('')
+  await keys(p, 'Escape', 27)
+  await p.until(`document.activeElement.getAttribute('aria-label') === 'Settings'`, 'focus back on the gear')
+  await p.go(app)
+  expect(await p.js('return document.documentElement.dataset.theme')).toBe('dark')
+  await p.click('Settings')
+  expect(await p.js("return document.querySelector('#safe-key').type")).toBe('password')
+  await p.click('System')
+  await p.cdp('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'light' }] })
+  await p.until("document.documentElement.dataset.theme === 'light'", 'the current system theme')
+}, 30_000)
+
+ui('The guide and wallet menu work by keyboard and restore focus on dismissal', async () => {
+  const p = await load()
+  await p.click('Continue with 3 Safes')
+  await p.click('Build transaction')
+  await p.js("document.querySelector('.payload-label .info').focus()")
+  await keys(p, 'Tab', 9)
+  expect(await p.js("return document.activeElement.matches('.tip a')")).toBe(true)
+  await keys(p, 'Escape', 27)
+  expect(await p.js("return document.activeElement.matches('.payload-label .info') && !document.querySelector('.tip.on')")).toBe(true)
+  await p.click('Connect wallet')
+  await p.until("document.querySelector('header .account')", 'connected wallet')
+  await click(p, 'header .account')
+  expect(await p.js("return document.activeElement.matches('[role=menuitem].copy-account')")).toBe(true)
+  await keys(p, 'Enter', 13)
+  expect(await p.js('return window.__copied?.toLowerCase()')).toBe(ACCOUNTS[1].address.toLowerCase())
+  await keys(p, 'ArrowDown', 40)
+  expect(await p.js('return document.activeElement.textContent.trim()')).toBe('Disconnect')
+  await keys(p, 'Home', 36)
+  expect(await p.js("return document.activeElement.matches('.copy-account')")).toBe(true)
+  await keys(p, 'Escape', 27)
+  expect(await p.js("return document.activeElement.matches('header .account') && !document.querySelector('.menu')")).toBe(true)
+}, 30_000)
+
+async function checkTable(p: Page, signing: boolean) {
+  for (const width of [320, 375, 390, 680, 681, 861, 920, 921, 1280]) {
+    await resize(p, width)
+    const issues = await p.js(`
+      await document.fonts.ready
+      const rows = [...document.querySelectorAll('table.transactions tbody tr:not(.details)')]
+      const issues = []
+      const bounds = (row, selector) => row.querySelector(selector).getBoundingClientRect()
+      const middle = r => r.y + r.height / 2
+      const align = (selector, edge) => {
+        const positions = rows.map(row => bounds(row, selector)[edge])
+        if (Math.max(...positions) - Math.min(...positions) > 1) issues.push(selector + ' not aligned')
+      }
+      if (rows.length !== 3) issues.push('missing rows')
+      const mobile = innerWidth <= 680
+      align('.chain-name', 'left')
+      align('.safe-cell .addr .mono', 'left')
+      align('.nonce, .pick-nonce', mobile ? 'right' : 'left')
+      align('.disclose', 'right')
+      if (${signing}) align('.count', mobile ? 'right' : 'left')
+      for (const row of rows) {
+        const address = bounds(row, '.safe-cell .addr .mono'), copy = bounds(row, '.safe-cell .copy')
+        if (Math.abs(middle(address) - middle(copy)) > 1) issues.push('copy wrapped')
+        if (mobile && Math.abs(middle(bounds(row, '.chain-name')) - middle(bounds(row, '.nonce, .pick-nonce'))) > 1) issues.push('nonce wrapped')
+        if (copy.right > bounds(row, '.grow-cell').left) issues.push('status overlaps copy')
+      }
+      if (document.documentElement.scrollWidth > innerWidth) issues.push('page overflows')
+      return issues
+    `)
+    expect({ width, issues }).toEqual({ width, issues: [] })
+  }
+}
+
+ui('Review and signing keep columns aligned, and blocked clipboard access leaves the same link selected', async () => {
+  const p = await load()
+  await p.cdp('Emulation.setTouchEmulationEnabled', { enabled: true })
+  await p.click('Continue with 3 Safes')
+  await p.click('Review 3 Safes')
+  await p.until("document.querySelector('.share-review a')", 'the signing link')
+  await checkTable(p, false)
+  await resize(p, 320)
+  const href = await p.js("return document.querySelector('.share-review a').href")
+  await p.js("scrollTo(0, document.body.scrollHeight); navigator.clipboard.writeText = async () => { throw new DOMException('blocked') }")
+  await p.click('Copy signing link')
+  await p.until(`document.activeElement.matches('input[aria-label="Signing link"]')`, 'manual copy')
+  expect(await p.js('const el = document.activeElement; return el.value.slice(el.selectionStart, el.selectionEnd)')).toBe(href)
+  await click(p, '.share-review a')
+  await p.until("document.querySelectorAll('.transactions .count').length === 3", 'all signature counts')
+  expect(await p.js('return [location.href, scrollY]')).toEqual([href, 0])
+  await checkTable(p, true)
 }, 30_000)

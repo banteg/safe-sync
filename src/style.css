@@ -275,9 +275,13 @@ button:disabled:has(.spin) { opacity: .8; cursor: progress; }
   position: absolute; top: calc(100% + 8px); right: 0; z-index: 20; width: min(252px, calc(100vw - 36px)); padding: 6px;
   display: grid; gap: 4px; background: var(--card); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--float); overflow-wrap: anywhere;
 }
-.menu > .row, .menu > .muted { padding: 10px; }
-.menu > .row { border-bottom: 1px solid var(--line); }
+.menu > .muted { padding: 10px; }
 .menu > button { justify-content: flex-start; text-align: left; }
+.menu > button :is(img, .avatar) { width: 21px; height: 21px; flex-shrink: 0; }
+.menu .copy-account .icon { margin-left: auto; }
+.copy-account:not(.ok) .icon:last-child, .copy-account.ok .icon:not(:last-child) { display: none; }
+.copy-account.ok .icon { color: var(--good); }
+.copy-account.failed .icon { color: var(--bad); }
 .wallet.in-card .menu { left: 0; right: auto; }
 .wallet-error {
   position: fixed; top: 12px; left: 50%; transform: translateX(-50%); z-index: 25;

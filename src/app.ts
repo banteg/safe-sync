@@ -3316,20 +3316,24 @@ function settingsView() {
   </section>`
 }
 
-/** Wallets announce themselves through the browser. Keep focus inside the open menu until selection, Escape or Tab. */
-const walletMenu = () => html`<div class="menu" role="menu" aria-label="Wallet">${S.account
-  ? html`<div class="row">${avatar(S.account)}${addr(S.account, {})}</div><button class="ghost danger" role="menuitem" @click=${disconnect}>${icon('disconnect')}Disconnect</button>`
-  : S.wallets.length ? S.wallets.map(w => html`<button class="ghost" role="menuitem" @click=${() => connect(w)}><img src=${w.info.icon} alt="">${w.info.name}</button>`)
-  : html`<div class="muted small" role="status">No browser wallet found</div>`}</div>`
+function walletMenu() {
+  const a = S.account
+  if (!a && !S.wallets.length) return html`<div class="menu" role="status"><div class="muted small">No browser wallet found</div></div>`
+  return html`<div class="menu" role="menu" aria-label="Wallet">${a
+    ? html`<button class="ghost copy-account" role="menuitem" aria-label=${`Copy address ${short(a)}`} aria-description=${a}
+        data-tip=${a} @click=${copyClick(a, a)}>${avatar(a)}<span class="mono">${short(a)}</span>${icon('copy')}${icon('check')}</button>
+      <button class="ghost danger" role="menuitem" @click=${disconnect}>${icon('disconnect')}Disconnect</button>`
+    : S.wallets.map(w => html`<button class="ghost" role="menuitem" @click=${() => connect(w)}><img src=${w.info.icon} alt="">${w.info.name}</button>`)}</div>`
+}
 
 /** The same trigger in the header and at the point of signing. */
 function walletButton(at: MenuAt = 'header') {
-  const open = S.walletMenu === at
+  const open = S.walletMenu === at, choose = S.wallets.length > 1
   return html`<span class=${at === 'card' ? 'wallet in-card' : 'wallet'} data-wallet=${at}>
     ${S.account
       ? html`<button class="account" aria-haspopup="menu" aria-expanded=${open} @click=${() => toggleWallet(at)}>
           ${avatar(S.account)}<span class="mono">${short(S.account)}</span>${icon('down')}</button>`
-      : html`<button class=${at === 'header' ? 'connect' : 'glint connect'} aria-haspopup="menu" aria-expanded=${open} ?disabled=${S.connecting}
+      : html`<button class=${at === 'header' ? 'connect' : 'glint connect'} aria-haspopup=${choose ? 'menu' : nothing} aria-expanded=${choose || open ? open : nothing} ?disabled=${S.connecting}
           @click=${() => connect(undefined, at)}>${S.connecting ? html`<i class="spin"></i>Connecting…` : html`${icon('wallet')}Connect wallet`}</button>`}
     ${open ? walletMenu() : nothing}
   </span>`
