@@ -179,6 +179,23 @@ const scheduler = (globalThis as { scheduler?: { yield?: () => Promise<void> } }
 const breathe = () => scheduler?.yield?.() ?? new Promise<void>(r => setTimeout(r, 0))
 const SLICE_MS = 12
 
+// A later link can carry every proof from the previous links. Only recovery over this exact
+// hash and signature is reusable. Ownership is live and must be checked on every merge.
+const recovered = new WeakMap<Batch, Map<string, Address>>()
+async function recoverProof(batch: Batch | undefined, hash: Hex, sig: Hex) {
+  let cache = batch && recovered.get(batch)
+  const key = hash + ':' + sig
+  const known = cache?.get(key)
+  if (known) return known
+  const who = await sigOwner(hash, sig).catch(() => undefined)
+  if (batch && who) {
+    if (!cache) recovered.set(batch, cache = new Map())
+    if (cache.size >= MAX_SIGS) cache.delete(cache.keys().next().value!)
+    cache.set(key, who)
+  }
+  return who
+}
+
 /**
  * Raw signatures, bound to rows: those with a safeTxHash to every row with it; those without, by recovery, to the rows
  * of the one safeTxHash over which they recover to a current owner. A bare signature is matched only when every
@@ -235,7 +252,7 @@ async function bindRaw(b: Batch, raw: readonly RawSig[], owners?: readonly (read
     const hit: Hex[] = []
     for (const [h, rows] of rowsOf) {
       if (performance.now() - start >= SLICE_MS) { await breathe(); start = performance.now() }
-      const who = (await sigOwner(h, r.sig).catch(() => undefined))?.toLowerCase()
+      const who = (await recoverProof(b, h, r.sig))?.toLowerCase()
       if (who && rows.some(i => sets[i]?.has(who))) hit.push(h)
     }
     if (hit.length === 1) give(rowsOf.get(hit[0])!, r.sig)
@@ -319,13 +336,13 @@ export type Merge = { added: Proof[]; duplicate: number; notOwner: number; inval
  * reads and the signer is an owner. An owner who signed one row twice keeps one signature, the lower in hex, so every
  * browser keeps the same one. `held` is changed in place.
  */
-export async function mergeSigs(hashes: Hex[], owners: (readonly Address[] | undefined)[], held: Held[], sigs: [number, Hex][]): Promise<Merge> {
+export async function mergeSigs(hashes: Hex[], owners: (readonly Address[] | undefined)[], held: Held[], sigs: [number, Hex][], batch?: Batch): Promise<Merge> {
   const m: Merge = { added: [], duplicate: 0, notOwner: 0, invalid: 0, pending: 0 }
   let start = performance.now()
   for (const [i, raw] of sigs) {
     if (performance.now() - start >= SLICE_MS) { await breathe(); start = performance.now() }
     const sig = raw.toLowerCase() as Hex
-    const owner = i < hashes.length && /^0x[0-9a-f]{130}$/.test(sig) ? await sigOwner(hashes[i], sig).catch(() => undefined) : undefined
+    const owner = Number.isInteger(i) && i >= 0 && i < hashes.length && /^0x[0-9a-f]{130}$/.test(sig) ? await recoverProof(batch, hashes[i], sig) : undefined
     if (!owner) { m.invalid++; continue }
     const key = owner.toLowerCase()
     if (owners[i] && !owners[i]!.some(o => o.toLowerCase() === key)) { m.notOwner++; continue }

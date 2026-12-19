@@ -113,6 +113,25 @@ test('what a link or a paste may hold is bounded', async () => {
   await expect(signaturesFor(link, { sigs: many })).rejects.toThrow('not readable')
 })
 
+test('overlapping links reuse only exact recoveries and always recheck ownership', async () => {
+  const b: Batch = { ...base, signing: 'link' }, hashes = b.txs.map(safeTxHash)
+  const sig = await sign(b.txs[0], A0), held: Held[] = b.txs.map(() => new Map())
+  const owners = [[A0.address], [A0.address]]
+  const merge = (i: number, proof = sig) => mergeSigs(hashes, owners, held, [[i, proof]], b)
+  expect((await merge(0)).added).toEqual([{ i: 0, owner: A0.address, sig }])
+  expect((await merge(0)).duplicate).toBe(1)
+  expect((await merge(1)).notOwner).toBe(1)
+  expect((await merge(0, await sign(b.txs[0], OUTSIDER))).notOwner).toBe(1)
+  expect((await merge(0, (sig.slice(0, -2) + '01') as Hex)).invalid).toBe(1)
+  owners[0] = [A1.address]
+  expect(keepOwners(owners[0], held[0])).toBe(1)
+  expect((await merge(0)).notOwner).toBe(1)
+  expect(held[0].size).toBe(0)
+  owners[0] = [A0.address]
+  hashes[0] = safeTxHash({ ...b.txs[0], nonce: 1 })
+  expect((await merge(0)).notOwner).toBe(1)
+})
+
 test('the same batch and signatures make the same link in any order; a signer who signed twice keeps one signature, the same everywhere', async () => {
   const b: Batch = { ...base, signing: 'link' }, hashes = b.txs.map(safeTxHash), owners = [[A0.address, A1.address], [A0.address, A1.address]]
   const proof = async (i: number, who: Account, how = sign): Promise<[number, Hex]> => [i, await how(b.txs[i], who)]

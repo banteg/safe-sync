@@ -1169,11 +1169,7 @@ function mergeInto(collect: (b: Batch, rows: Row[]) => Promise<{ lists: [number,
     const { lists, problems } = await collect(b, rows)
     if (!here()) return false
     const held: Held[] = rows.map(r => new Map(Object.entries(r.sigs).map(([k, x]) => [k, { owner: x.owner, sig: x.sig }])))
-    const total: Merge = { added: [], duplicate: 0, notOwner: 0, invalid: 0, pending: 0 }
-    for (const sigs of lists) {
-      const m = await mergeSigs(rows.map(r => r.hash), rows.map(r => r.owners), held, sigs)
-      total.added.push(...m.added); total.duplicate += m.duplicate; total.notOwner += m.notOwner; total.invalid += m.invalid; total.pending += m.pending
-    }
+    const total = await mergeSigs(rows.map(r => r.hash), rows.map(r => r.owners), held, lists.length === 1 ? lists[0] : lists.flat(), b)
     if (!here()) return false
     // A Safe may finish reading while signatures are being recovered. Its latest known owners decide what stays.
     rows.forEach((r, i) => { if (r.owners) keepOwners(r.owners, held[i]) })
