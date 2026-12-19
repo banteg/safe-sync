@@ -2607,7 +2607,10 @@ function queueView(p: Prep) {
   return html`<span class="queue">${[...p.queue!].sort((a, b) => a.nonce - b.nonce).map(q => {
     const n = signedBy(p, q), out = q.nonce === p.tx!.nonce, text = queuedText(p, q)
     const tip = `Queued at nonce ${q.nonce}: ${text}, ${n} of ${t} signatures.${out ? ` This transaction replaces it${n >= t ? ', but anyone can execute it first' : ''}.` : n >= t ? ' Anyone can execute it.' : ''}`
-    return html`<a class=${out ? 'out' : ''} href=${safeLink(p, q.safeTxHash)!} target="_blank" rel="noopener" data-tip=${tip} @click=${(e: Event) => e.stopPropagation()}><span class="mono">${q.nonce}</span> ${text} <span class=${`mono ${n >= t ? 'warn' : ''}`}>${n}/${t}</span></a>`
+    const url = safeLink(p, q.safeTxHash)
+    const detail = html`<span class="mono">${q.nonce}</span> ${text} <span class=${`mono ${n >= t ? 'warn' : ''}`}>${n}/${t}</span>`
+    return url ? html`<a class=${out ? 'out' : ''} href=${url} target="_blank" rel="noopener" data-tip=${tip} @click=${(e: Event) => e.stopPropagation()}>${detail}</a>`
+      : html`<span class=${out ? 'out' : ''} data-tip=${tip}>${detail}</span>`
   })}</span>`
 }
 

@@ -2,7 +2,8 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test'
 import { createWalletClient, http, publicActions } from 'viem'
 import { build } from '../scripts/build'
-import { execData, normalizeSig, parseActions, prepareTarget, walletTypedData } from '../src/safe'
+import { decodeBatch, execData, normalizeSig, parseActions, prepareTarget, safeTxHash, walletTypedData, type Tx } from '../src/safe'
+import * as service from '../src/service'
 import { startChrome, type Page } from './chrome'
 import { ACCOUNTS, SIMPLE_CHAIN_IDS, startSandbox, type Sandbox } from './sandbox'
 
@@ -204,7 +205,8 @@ async function checkTable(p: Page, signing: boolean) {
         const address = bounds(row, '.safe-cell .addr .mono'), copy = bounds(row, '.safe-cell .copy')
         if (Math.abs(middle(address) - middle(copy)) > 1) issues.push('copy wrapped')
         if (mobile && Math.abs(middle(bounds(row, '.chain-name')) - middle(bounds(row, '.nonce, .pick-nonce'))) > 1) issues.push('nonce wrapped')
-        if (copy.right > bounds(row, '.grow-cell').left) issues.push('status overlaps copy')
+        const status = bounds(row, '.grow-cell')
+        if (copy.right > status.left && copy.bottom > status.top && copy.top < status.bottom) issues.push('status overlaps copy')
       }
       if (document.documentElement.scrollWidth > innerWidth) issues.push('page overflows')
       return issues
@@ -230,4 +232,36 @@ ui('Review and signing keep columns aligned, and blocked clipboard access leaves
   await p.until("document.querySelectorAll('.transactions .count').length === 3", 'all signature counts')
   expect(await p.js('return [location.href, scrollY]')).toEqual([href, 0])
   await checkTable(p, true)
+}, 30_000)
+
+ui('The queue stays aligned and selecting a replacement updates the exact link Review opens', async () => {
+  const chainId = SIMPLE_CHAIN_IDS[0], signer = ACCOUNTS[0]
+  const queued: Tx = { chainId, safe: sb.team, nonce: 0, to: sb.team, value: '0', data: '0x', operation: 0 }
+  const typed = JSON.parse(walletTypedData(queued)); delete typed.types.EIP712Domain
+  const original = service.config.service
+  service.config.service = sb.settings.service
+  try {
+    await service.submit(queued, safeTxHash(queued), signer.address, normalizeSig(await signer.signTypedData(typed)), false)
+  } finally { service.config.service = original }
+  const p = await load()
+  await p.cdp('Emulation.setTouchEmulationEnabled', { enabled: true })
+  await p.click('Continue with 3 Safes')
+  await p.click('Safe API')
+  await p.click('Review 3 Safes')
+  const nonce = async () => {
+    await p.until("document.querySelector('.share-review a')", 'a link for the current nonce', 5000)
+    const batch = await decodeBatch(await p.js("return document.querySelector('.share-review a').hash.slice(1)"))
+    return batch.txs.find(tx => tx.chainId === chainId)?.nonce
+  }
+  expect(await nonce()).toBe(1)
+  // The custom local network has no explorer. A blank link here would navigate back to the start.
+  expect(await p.js("return !!document.querySelector('.queue') && !document.querySelector('.queue a')")).toBe(true)
+  await checkTable(p, false)
+  await resize(p, 320)
+  await p.js("const s = document.querySelector('.pick-nonce select'); s.focus(); s.selectedIndex = 1; s.dispatchEvent(new Event('change'))")
+  expect(await nonce()).toBe(0)
+  expect(await p.js("return document.activeElement.matches('.pick-nonce.warn select') && !!document.querySelector('.queue .out')")).toBe(true)
+  await p.js("const s = document.activeElement; s.selectedIndex = 0; s.dispatchEvent(new Event('change'))")
+  expect(await nonce()).toBe(1)
+  expect(await p.js("return document.documentElement.scrollWidth")).toBe(320)
 }, 30_000)

@@ -93,12 +93,12 @@
 .queue-bar { padding: 10px 14px; border: 1px solid var(--line); border-radius: var(--control); font-size: 13px; }
 .queue-bar .grow { flex: 1 1 210px; }
 .queue { display: grid; gap: 4px; }
-.queue a { display: flex; align-items: baseline; gap: 7px; padding: 5px 8px; border-radius: 5px; color: var(--muted); background: var(--soft); text-decoration: none; }
-.queue a .mono { flex: none; font-size: 12px; }
-.queue a .mono:last-child { margin-left: auto; }
-.queue a .mono:first-child::before { content: "#"; }
+.queue > * { display: flex; align-items: baseline; gap: 7px; padding: 5px 8px; border-radius: 5px; color: var(--muted); background: var(--soft); text-decoration: none; }
+.queue > * .mono { flex: none; font-size: 12px; }
+.queue > * .mono:last-child { margin-left: auto; }
+.queue > * .mono:first-child::before { content: "#"; }
 .queue a:hover { color: var(--fg); text-decoration: underline; }
-.queue a.out { text-decoration: line-through; }
+.queue .out { text-decoration: line-through; }
 .pick-nonce { position: relative; display: inline-block; border: 1px solid var(--edge); border-radius: 7px; padding: 3px 24px 3px 8px; font-family: var(--mono); }
 .pick-nonce::after { content: ''; position: absolute; right: 9px; top: calc(50% - 4px); width: 5px; height: 5px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); pointer-events: none; }
 .pick-nonce select { position: absolute; inset: 0; height: 100%; opacity: 0; cursor: pointer; padding: 0; }

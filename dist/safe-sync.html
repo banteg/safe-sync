@@ -365,6 +365,8 @@ input[aria-invalid=true], .field.invalid, select[aria-invalid=true] { border-col
 .field { display: flex; align-items: center; gap: 8px; padding: 4px 6px 4px 12px; color: var(--muted); }
 .field input, .field input:focus { flex: 1; border: 0; padding: 6px 0; background: none; outline: none; box-shadow: none; }
 .select { position: relative; display: inline-flex; align-items: center; }
+/* The full native option list still opens. Contain its intrinsic width in WebKit when the select overlays a short label. */
+.reference-select, .pick-nonce { overflow: hidden; }
 .select select { appearance: none; padding-right: 34px; cursor: pointer; font-weight: 500; text-overflow: ellipsis; }
 .select > .icon { position: absolute; right: 11px; color: var(--muted); pointer-events: none; }
 .select > .logo { position: absolute; left: 12px; pointer-events: none; width: 19px; height: 19px; }
@@ -894,12 +896,12 @@ span.choice-label, .field-name { display: inline-flex; align-items: center; font
 .queue-bar { padding: 10px 14px; border: 1px solid var(--line); border-radius: var(--control); font-size: 13px; }
 .queue-bar .grow { flex: 1 1 210px; }
 .queue { display: grid; gap: 4px; }
-.queue a { display: flex; align-items: baseline; gap: 7px; padding: 5px 8px; border-radius: 5px; color: var(--muted); background: var(--soft); text-decoration: none; }
-.queue a .mono { flex: none; font-size: 12px; }
-.queue a .mono:last-child { margin-left: auto; }
-.queue a .mono:first-child::before { content: "#"; }
+.queue > * { display: flex; align-items: baseline; gap: 7px; padding: 5px 8px; border-radius: 5px; color: var(--muted); background: var(--soft); text-decoration: none; }
+.queue > * .mono { flex: none; font-size: 12px; }
+.queue > * .mono:last-child { margin-left: auto; }
+.queue > * .mono:first-child::before { content: "#"; }
 .queue a:hover { color: var(--fg); text-decoration: underline; }
-.queue a.out { text-decoration: line-through; }
+.queue .out { text-decoration: line-through; }
 .pick-nonce { position: relative; display: inline-block; border: 1px solid var(--edge); border-radius: 7px; padding: 3px 24px 3px 8px; font-family: var(--mono); }
 .pick-nonce::after { content: ''; position: absolute; right: 9px; top: calc(50% - 4px); width: 5px; height: 5px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); pointer-events: none; }
 .pick-nonce select { position: absolute; inset: 0; height: 100%; opacity: 0; cursor: pointer; padding: 0; }
@@ -1483,7 +1485,7 @@ To make one, open Transaction Builder from New transaction in Safe{Wallet}, add 
       <option value="after" .selected=${!n.length}>Nonce ${t}: after the queue</option>
       ${r.map((s)=>{let a=e.queue.filter((c)=>c.nonce===s);return m`<option value=${a[0].safeTxHash} .selected=${s===e.tx.nonce}>Nonce ${s}: replace ${o(a)}</option>`})}
     </select>
-  </span>`}function i4(e){let t=e.state.threshold;return m`<span class="queue">${[...e.queue].sort((n,r)=>n.nonce-r.nonce).map((n)=>{let r=D3(e,n),o=n.nonce===e.tx.nonce,s=su(e,n),a=`Queued at nonce ${n.nonce}: ${s}, ${r} of ${t} signatures.${o?` This transaction replaces it${r>=t?", but anyone can execute it first":""}.`:r>=t?" Anyone can execute it.":""}`;return m`<a class=${o?"out":""} href=${eu(e,n.safeTxHash)} target="_blank" rel="noopener" data-tip=${a} @click=${(c)=>c.stopPropagation()}><span class="mono">${n.nonce}</span> ${s} <span class=${`mono ${r>=t?"warn":""}`}>${r}/${t}</span></a>`})}</span>`}function c4(e){let t=new Map;for(let n of e)for(let r of[...n.queue].sort((o,s)=>o.nonce-s.nonce)){let o=su(n,r),s=t.get(o)??new Map;t.set(o,s.set(n,[...s.get(n)??[],r]))}return[...t].map(([n,r])=>{let o=[...r],s=o.filter(([a,c])=>c.some((l)=>l.nonce===a.tx.nonce));return m`<div class="row queue-bar"><span class="grow">Queued on ${de(o.length,"Safe")}: <b>${n}</b></span><span class="segs mini" role="group" aria-label=${`Queued ${n}`}>
+  </span>`}function i4(e){let t=e.state.threshold;return m`<span class="queue">${[...e.queue].sort((n,r)=>n.nonce-r.nonce).map((n)=>{let r=D3(e,n),o=n.nonce===e.tx.nonce,s=su(e,n),a=`Queued at nonce ${n.nonce}: ${s}, ${r} of ${t} signatures.${o?` This transaction replaces it${r>=t?", but anyone can execute it first":""}.`:r>=t?" Anyone can execute it.":""}`,c=eu(e,n.safeTxHash),l=m`<span class="mono">${n.nonce}</span> ${s} <span class=${`mono ${r>=t?"warn":""}`}>${r}/${t}</span>`;return c?m`<a class=${o?"out":""} href=${c} target="_blank" rel="noopener" data-tip=${a} @click=${(d)=>d.stopPropagation()}>${l}</a>`:m`<span class=${o?"out":""} data-tip=${a}>${l}</span>`})}</span>`}function c4(e){let t=new Map;for(let n of e)for(let r of[...n.queue].sort((o,s)=>o.nonce-s.nonce)){let o=su(n,r),s=t.get(o)??new Map;t.set(o,s.set(n,[...s.get(n)??[],r]))}return[...t].map(([n,r])=>{let o=[...r],s=o.filter(([a,c])=>c.some((l)=>l.nonce===a.tx.nonce));return m`<div class="row queue-bar"><span class="grow">Queued on ${de(o.length,"Safe")}: <b>${n}</b></span><span class="segs mini" role="group" aria-label=${`Queued ${n}`}>
       <button aria-pressed=${!s.length} class=${s.length?"seg":"seg on"} @click=${()=>s.forEach(([a])=>xf(a,"after"))}>Keep</button>
       <button aria-pressed=${s.length===o.length} class=${s.length===o.length?"seg on":"seg"} @click=${()=>o.filter((a)=>!s.includes(a)).forEach(([a,c])=>xf(a,c[0].safeTxHash))}>Replace</button>
     </span></div>`})}var au=(e)=>m`<span class="chain-name" data-tip=${`${ve(e)} · ID ${e}`}>${Pt(e)}${Jt(e)}</span>`,z3=(e)=>m`<thead><tr>
