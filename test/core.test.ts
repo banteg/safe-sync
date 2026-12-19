@@ -320,7 +320,9 @@ test('a chain with no block for hours is an error, not a Safe: its RPC still ans
     age = 112 * 24 * hour + hour
     await expect(readSafe(990001, ORIGINAL)).rejects.toThrow('No block for 112 days')
     // Found, with the reason: not left out as if the Safe weren't on that chain.
-    expect(await findSafe(ORIGINAL, 8000, [990001])).toEqual([{ chainId: 990001, safe: ORIGINAL, error: 'No block for 112 days' }])
+    let checked = 0
+    expect(await findSafe(ORIGINAL, 8000, [990001], () => checked++)).toEqual([{ chainId: 990001, safe: ORIGINAL, error: 'No block for 112 days' }])
+    expect(checked).toBe(1)
   } finally { delete config.rpc[990001]; server.stop(true) }
 })
 

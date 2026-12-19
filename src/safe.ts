@@ -407,10 +407,11 @@ const withTimeout = <T>(p: Promise<T>, ms: number) => Promise.race([p, new Promi
 export type Found = { chainId: number; safe: Address; state?: SafeState; error?: string }
 
 /** Looks for a Safe at `safe` on every chain with an RPC. Chains without it are left out; unreachable ones come back with an error. */
-export async function findSafe(safe: Address, timeoutMs = 8000, chainIds?: number[]): Promise<Found[]> {
+export async function findSafe(safe: Address, timeoutMs = 8000, chainIds?: number[], onChecked?: () => void): Promise<Found[]> {
   const ids = chainIds ?? [...new Set([...CHAINS.map(c => c.id), ...Object.keys(config.rpc).map(Number)])]
   const found = await Promise.all(ids.map(async (chainId): Promise<Found | null> => {
     try { return { chainId, safe, state: await withTimeout(readSafe(chainId, safe), timeoutMs) } } catch (e) { return notHere(e) ? null : { chainId, safe, error: msg(e) } }
+    finally { onChecked?.() }
   }))
   return found.filter((f): f is Found => !!f)
 }

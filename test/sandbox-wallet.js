@@ -1,4 +1,4 @@
-// Injected by `bun run sandbox` only (never part of dist/safe-sync.html): seeds the app's settings and draft
+// Injected by `bun run sandbox` only (never part of dist/safe-sync.html): seeds the app's draft
 // for the local chains, and adds an EIP-6963 wallet that signs with the local test accounts.
 // In the full sandbox (real chain ids) it also hides other wallets: a real wallet would send executions
 // to the real networks. The simple sandbox uses local-only chain ids, so real wallets are fine there.
@@ -8,7 +8,6 @@
   const cfg = window.__SANDBOX__
   if (localStorage.getItem('safesync:sandbox-run') !== cfg.runId) {
     for (const k of Object.keys(localStorage)) if (k.startsWith('safesync:')) localStorage.removeItem(k)
-    localStorage.setItem('safesync:settings', JSON.stringify(cfg.settings))
     localStorage.setItem('safesync:draft', JSON.stringify(cfg.draft))
     localStorage.setItem('safesync:sandbox-run', cfg.runId)
   }

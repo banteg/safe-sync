@@ -95,6 +95,11 @@ const asDraft = (d: Omit<Partial<Draft>, 'safes'> & { safes?: unknown }): Draft 
 }
 const keyOf = (f: { chainId: number; safe: string }) => `${f.chainId}:${f.safe}`
 
+const sandbox = (window as any).__SANDBOX__ as { fast?: boolean; rpcs: Record<string, string>; settings?: ReturnType<typeof settingsFrom> } | undefined
+// Local fixtures have their own finite set of chains. Discovery in the sandbox stays local, even if a default is down.
+const builtIn = sandbox?.rpcs ? Object.keys(sandbox.rpcs).map(Number) : CHAINS.map(c => c.id)
+const networks = () => [...new Set([...builtIn, ...Object.keys(config.rpc).map(Number)])]
+
 const S = {
   mode: 'compose' as 'compose' | 'batch' | 'proposers', stage: 1 as Stage,
   d: asDraft(store.get<Partial<Draft>>('safesync:draft', {})),
@@ -189,7 +194,9 @@ addEventListener('scroll', () => showTip(null), true)
 
 /** The user's overrides replace each chain's defaults from now on, and are kept in this browser. */
 function applySettings() {
-  config.rpc = S.settings.rpc; svc.config.service = S.settings.service; svc.config.apiKey = S.settings.apiKey.trim()
+  config.rpc = { ...sandbox?.settings?.rpc, ...S.settings.rpc }
+  svc.config.service = { ...sandbox?.settings?.service, ...S.settings.service }
+  svc.config.apiKey = S.settings.apiKey.trim()
   store.set('safesync:settings', S.settings)
 }
 applySettings()
@@ -197,7 +204,7 @@ applySettings()
 // whatever code path asks. (The proposers page is about delegates, not a batch.)
 svc.config.allowed = () => (S.mode === 'batch' ? !!S.batch && signingOf(S.batch) === 'service' : S.mode !== 'compose' || S.d.signing === 'service')
 // `bun run sandbox:fast` (test/sandbox.ts) drops the 1 req/s pacing, which only matters against the real service.
-if ((window as any).__SANDBOX__?.fast) svc.config.gapMs = 0
+if (sandbox?.fast) svc.config.gapMs = 0
 
 // ---------------------------------------------------------------- compose: which Safes
 
@@ -213,7 +220,7 @@ function edited() {
 async function lookup(a: Address) {
   if (S.looking.has(a)) return
   S.looking.add(a); S.found = S.found.filter(f => f.safe !== a); edited()
-  const res = await findSafe(a)
+  const res = await findSafe(a, 8000, networks())
   S.looking.delete(a)
   if (S.d.safes.some(x => addressIn(x) === a)) S.found = [...S.found.filter(f => f.safe !== a), ...res.map(f => ({ ...f, selected: !!f.state && !S.d.excluded.includes(keyOf(f)) }))]
   startTarget(); edited()
@@ -614,7 +621,7 @@ function linkDraft(d: Draft) {
 /** A draft's Safes for these Safes on these chains: every other chain a Safe is found on is left out. */
 function onlyOn(on: { chainId: number; safe: string }[]) {
   const safes = [...new Set(on.map(t => t.safe))], keys = new Set(on.map(keyOf))
-  const chains = [...new Set([...CHAINS.map(c => c.id), ...Object.keys(S.settings.rpc).map(Number)])]
+  const chains = networks()
   return { safes, excluded: safes.flatMap(safe => chains.map(chainId => keyOf({ chainId, safe })).filter(k => !keys.has(k))) }
 }
 function draftOf(b: Batch): Draft {
@@ -2664,7 +2671,11 @@ const checkService = (url: string) => tryUrl(`${url}/api/v1/about/`, {}, j => (j
 
 const checking = new Set<Promise<unknown>>()
 /** The endpoint a chain uses unless overridden: its first public RPC, or its Safe service. */
-const defaultEndpoint = (kind: Endpoint, id: number) => { const c = CHAINS.find(c => c.id === id); return kind === 'rpc' ? c?.rpcs[0] : c?.service?.url }
+const defaultEndpoint = (kind: Endpoint, id: number) => {
+  if (sandbox?.settings) return sandbox.settings[kind][id]
+  const c = CHAINS.find(c => c.id === id)
+  return kind === 'rpc' ? c?.rpcs[0] : c?.service?.url
+}
 // Settings save themselves: a field that holds a whole URL saves when you pause typing, and leaving it (or Enter, or
 // closing Settings) saves whatever it holds, an empty field included.
 const pauses: Record<string, ReturnType<typeof setTimeout>> = {}
@@ -2699,7 +2710,7 @@ async function saveEndpoint(kind: Endpoint, id: number, text: string) {
 
 function resetChain(id: number) {
   delete S.settings.rpc[id]; delete S.settings.service[id]; delete S.edits[`rpc:${id}`]; delete S.edits[`service:${id}`]
-  if (!CHAINS.some(c => c.id === id)) S.openChain = S.addingChain = null
+  if (!builtIn.includes(id)) S.openChain = S.addingChain = null
   applySettings(); S.settingsChanged = true; update()
 }
 
@@ -2742,7 +2753,7 @@ function endpointField(kind: Endpoint, id: number) {
 }
 
 function settingsView() {
-  const known = new Set(CHAINS.map(c => c.id)), custom = (id: number) => !!(S.settings.rpc[id] || S.settings.service[id])
+  const known = new Set(builtIn), custom = (id: number) => !!(S.settings.rpc[id] || S.settings.service[id])
   const added = [...new Set([...Object.keys(S.settings.rpc), ...Object.keys(S.settings.service)].map(Number))].filter(id => !known.has(id))
   const ids = [...known, ...added, ...(S.addingChain && !known.has(S.addingChain) && !added.includes(S.addingChain) ? [S.addingChain] : [])]
   const q = S.chainQuery.trim().toLowerCase(), customized = ids.filter(custom).length

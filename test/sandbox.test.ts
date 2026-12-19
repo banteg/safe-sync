@@ -296,7 +296,9 @@ test.skipIf(!enabled)('simple mode: the two well-known test wallets run a 2-of-2
 }, 60_000)
 
 test.skipIf(!enabled)('finding the team Safe by address turns up every chain it is on', async () => {
-  const found = await findSafe(sb.team, 8000, CHAIN_IDS)
-  expect(found.filter(f => f.state).map(f => f.chainId).sort((a, b) => a - b)).toEqual([...CHAIN_IDS].sort((a, b) => a - b))
-  expect(found.some(f => f.error)).toBe(false)
+  let checked = 0
+  const found = await findSafe(sb.team, 8000, CHAIN_IDS, () => checked++)
+  expect(checked).toBe(CHAIN_IDS.length)
+  expect(found.map(f => f.chainId)).toEqual(CHAIN_IDS)
+  expect(found.every(f => f.state && !f.error)).toBe(true)
 }, 60_000)
