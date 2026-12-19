@@ -10,8 +10,15 @@ export async function build(): Promise<string> {
   const out = await Bun.build({ entrypoints: [`${root}src/app.ts`], minify: true, target: 'browser' })
   if (!out.success) throw new AggregateError(out.logs, 'build failed')
   const js = (await out.outputs[0].text()).replaceAll('</script', '<\\/script')
-  const css = await Bun.file(`${root}src/style.css`).text()
-  return (await Bun.file(`${root}src/index.html`).text()).replace('/*CSS*/', () => css).replace('/*JS*/', () => js)
+  // Keep typography and the app mark in the same verifiable file. No runtime font or CDN requests.
+  const src = (name: string) => Bun.file(`${root}src/${name}`)
+  const geist = `${root}node_modules/@fontsource-variable/geist`
+  const font = await Bun.file(`${geist}/files/geist-latin-wght-normal.woff2`).bytes()
+  const license = await Bun.file(`${geist}/LICENSE`).text()
+  const styles = await Promise.all(['style', 'compose', 'review', 'settings'].map(name => src(`${name}.css`).text()))
+  const css = `/* ${license} */\n` + styles.join('\n').replace('/*FONT*/', Buffer.from(font).toString('base64'))
+  const mark = Buffer.from(await src('mark.svg').bytes()).toString('base64')
+  return (await src('index.html').text()).replace('/*MARK*/', mark).replace('/*CSS*/', () => css).replace('/*JS*/', () => js)
 }
 
 if (import.meta.main) {

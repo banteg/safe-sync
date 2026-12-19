@@ -5,11 +5,12 @@ import { live } from 'lit-html/directives/live.js'
 import { formatEther, getAddress, isAddress, toHex, type AbiParameter, type Address, type Hex } from 'viem'
 import { CHAINS } from './chains'
 import { LOGO } from './logos'
+import { icon, avatar } from './icons'
 import {
   batchId, batchKey, chainName, chainOf, client, config, decodeBatch, delegateHash, delegateTypedData, describe, domainHash, encodeBatch, execData,
   executedAt, executionOutcome, type Executed, findSafe, isStale, linesFromTx, linesFromTxBuilder, messageHash, msg, normalizeSig, onchainHash, parseActions, parseProposersPath, pickNonce, prepareTarget,
   type ProposerChanges, proposersPath, readSafe, resolveNames, revertData, revertReason, SAFE_ABI, safeTxHash, settingsFrom, short, sigOwner, SIGNINGS, signingOf, totpNow, txBuilderFrom,
-  unpackMultiSend, walletTypedData, ZERO,
+  walletTypedData, ZERO,
   type Action, type Batch, type Found, type NonceChoice, type Prepared, type Queued, type Signing, type Step, type Target, type Tx,
 } from './safe'
 import * as svc from './service'
@@ -64,9 +65,17 @@ type Draft = {
   // (a Safe{Wallet} link is looked up in the Safe service, which a link or on-chain batch never asks).
   loaded?: { source: string; lines: string; note: string }
 }
+type PickTarget = { owners: OwnerRow[]; threshold: number | null; startedFrom: string }
 type Pick = Found & { selected: boolean }
+type Appearance = 'system' | 'light' | 'dark'
 type Endpoint = 'rpc' | 'service'
-type Edit = { text: string; state: 'typing' | 'checking' | 'saved' | 'bad'; note?: string } // a Settings field being saved
+type Edit = {
+  text: string
+  state: 'typing' | 'checking' | 'saved' | 'bad'
+  note?: string
+  timer?: ReturnType<typeof setTimeout>
+  check?: Promise<void>
+}
 // queue: other transactions queued at or after the on-chain nonce. same: this very transaction is one of them.
 type Prep = Prepared & { queue?: Queued[]; same?: boolean; checking?: boolean }
 type Stage = 1 | 2 | 3 // Safe, Action, Review
@@ -95,6 +104,9 @@ const asDraft = (d: Omit<Partial<Draft>, 'safes'> & { safes?: unknown }): Draft 
 }
 const keyOf = (f: { chainId: number; safe: string }) => `${f.chainId}:${f.safe}`
 
+const dark = matchMedia('(prefers-color-scheme: dark)')
+const motion = matchMedia('(prefers-reduced-motion: reduce)')
+const markUrl = document.querySelector<HTMLLinkElement>('link[rel=icon]')!.href
 const sandbox = (window as any).__SANDBOX__ as { fast?: boolean; rpcs: Record<string, string>; settings?: ReturnType<typeof settingsFrom> } | undefined
 // Local fixtures have their own finite set of chains. Discovery in the sandbox stays local, even if a default is down.
 const builtIn = sandbox?.rpcs ? Object.keys(sandbox.rpcs).map(Number) : CHAINS.map(c => c.id)
@@ -103,10 +115,13 @@ const networks = () => [...new Set([...builtIn, ...Object.keys(config.rpc).map(N
 const S = {
   mode: 'compose' as 'compose' | 'batch' | 'proposers', stage: 1 as Stage,
   d: asDraft(store.get<Partial<Draft>>('safesync:draft', {})),
-  found: [] as Pick[], looking: new Set<string>(), lines: '', sourceNote: '', loadingSource: false,
+  found: [] as Pick[], looking: new Map<string, { count: number; total: number }>(),
+  previousTarget: null as PickTarget | null, pasteError: -1, ownerCheck: false,
+  appearance: store.get<Appearance>('safesync:appearance', 'system'), showKey: false, resetting: false,
+  walletError: '', connecting: false,
+  lines: '', sourceNote: '', loadingSource: false,
   preparing: false, prepared: [] as Prep[], errors: [] as string[], names: {} as Record<string, Address>, link: '',
-  // Review's link is longer than one chat message holds, known before it's copied; a file being dragged over the page.
-  linkLong: false, linkId: '', dropping: false,
+  linkId: '', linkError: '', dropping: false,
   // The field that takes signatures sent by someone else is open.
   adding: false,
   // A link batch was signed here and its link hasn't been copied since: the signature is only in this browser.
@@ -123,7 +138,7 @@ const S = {
   signing: false, executing: false, waiting: false, current: null as Row | null, execQueue: [] as Row[], gas: {} as Record<string, Gas>, // gas keyed "account:safeTxHash"
   open: new Set<string>(), notice: '', shareCopied: '', manualCopy: '', copied: '' as '' | 'yes' | 'failed' | 'saved',
   settings: settingsFrom(store.get('safesync:settings', {})), settingsOpen: !!history.state?.settings, settingsChanged: false, closing: false,
-  edits: {} as Record<string, Edit>, chainQuery: '', customOnly: false, openChain: null as number | null, addingChain: null as number | null,
+  edits: {} as Record<string, Edit>, chainQuery: '', customOnly: false, enterChainId: false, openChain: null as number | null, addingChain: null as number | null,
   // The proposers page: its Safes (from its link), and each one's proposers keyed "chainId:safe".
   pSafes: [] as Found[], pErrors: [] as string[], proposers: {} as Record<string, ProposerRead>,
   // The changes made on it, kept in its link until they're done; the proposer being typed; the run that makes them.
@@ -134,6 +149,15 @@ const S = {
 /** A verified contract's source, shown under the call `where` it was asked for from; its request is made once. */
 type Viewing = { where: string; chainId: number; address: Address; name: string; pick?: number; state: 'loading' | 'ok' | 'error'; src?: verified.Source; error?: string }
 
+function applyAppearance() {
+  if (!['system', 'light', 'dark'].includes(S.appearance)) S.appearance = 'system'
+  document.documentElement.dataset.theme = S.appearance === 'system' ? dark.matches ? 'dark' : 'light' : S.appearance
+}
+applyAppearance()
+dark.addEventListener('change', applyAppearance)
+
+const focusAfterRender = (selector: string) => queueMicrotask(() => document.querySelector<HTMLElement>(selector)?.focus({ preventScroll: true }))
+let screen = ''
 let queued = false
 verified.events.changed = () => update()
 const update = () => {
@@ -142,10 +166,35 @@ const update = () => {
   queueMicrotask(() => {
     queued = false
     render(view(), document.body)
-    // Keep the transaction being worked on in view, so the list reads as a checklist.
-    if (S.signing || S.executing) document.querySelector('tr.active')?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+    const next = S.settingsOpen ? 'settings' : S.mode === 'compose' ? String(S.stage) : S.mode
+    const heading = document.querySelector<HTMLElement>('main h1')
+    const title = next === 'batch' && !S.loadError ? 'Signing batch' : heading?.textContent?.trim()
+    document.title = title ? `${title} · Safe Sync` : 'Safe Sync'
+    if (screen && next !== screen) {
+      if (screen === 'settings') document.querySelector<HTMLElement>('header [aria-label="Settings"]')?.focus({ preventScroll: true })
+      else {
+        scrollTo(0, 0)
+        heading?.focus({ preventScroll: true })
+      }
+    }
+    screen = next
+    followProgress()
     if (tipFor) showTip(tipFor)
   })
+}
+
+// Follow a new wallet request once. On short screens the request and Pause take priority over the row below.
+let following: Row | null = null
+function followProgress() {
+  const current = (S.signing || S.executing) && !S.settingsOpen ? S.current : null
+  if (current === following) return
+  following = current
+  if (!current) return
+  const panel = document.querySelector<HTMLElement>('.sticky')
+  if (!panel) return
+  const pinned = getComputedStyle(panel).position === 'sticky'
+  const target = pinned ? document.querySelector('tr.active') : panel
+  target?.scrollIntoView({ block: pinned ? 'nearest' : 'start', behavior: motion.matches ? 'instant' : 'smooth' })
 }
 
 // One tooltip for every [data-tip]: shown at once on hover or keyboard focus, fixed to the viewport so a scrolling
@@ -167,12 +216,16 @@ function showTip(el: Element | null) {
   tip.classList.toggle('mono', /^0x[0-9a-f]+$/i.test(text)) // addresses and hashes, in full on one line
   tip.classList.toggle('lines', text.includes('\n') || !!href) // a tooltip written in lines keeps them
   tip.classList.toggle('interactive', !!href)
-  const a = tipFor.getBoundingClientRect(), t = tip.getBoundingClientRect(), above = a.top - t.height - 8
+  tip.classList.remove('tall')
+  if (tip.offsetHeight > innerHeight - 16) tip.classList.add('tall')
+  const a = tipFor.getBoundingClientRect(), t = tip.getBoundingClientRect()
+  const above = a.top - t.height - 8, below = a.bottom + 8
+  const useTop = above >= 8 || below + t.height > innerHeight - 8 && a.top > innerHeight - a.bottom
   const left = Math.min(Math.max(8, a.left + a.width / 2 - t.width / 2), innerWidth - t.width - 8)
   tip.style.left = `${left}px`
-  tip.style.top = `${above >= 8 ? above : a.bottom + 8}px`
+  tip.style.top = `${Math.max(8, Math.min(useTop ? above : below, innerHeight - t.height - 8))}px`
   // The pointer stays on the element even when the tooltip is pushed in from the viewport's edge.
-  tip.dataset.side = above >= 8 ? 'above' : 'below'
+  tip.dataset.side = useTop ? 'above' : 'below'
   tip.style.setProperty('--pointer', `${Math.min(Math.max(10, a.left + a.width / 2 - left), t.width - 10)}px`)
 }
 const tipTarget = (e: Event) => (e.target instanceof Element ? e.target.closest('[data-tip]') : null)
@@ -190,7 +243,23 @@ document.addEventListener('pointerover', e => {
 document.addEventListener('pointerout', e => { if (!e.relatedTarget) showTip(null) })
 document.addEventListener('focusin', e => { if (!inTip(e.target)) showTip(tipTarget(e)) })
 document.addEventListener('focusout', e => { if (!inTip(e.relatedTarget)) showTip(null) }) // clicking its link keeps it
-addEventListener('scroll', () => showTip(null), true)
+addEventListener('scroll', e => { if (!inTip(e.target)) showTip(null) }, true)
+addEventListener('resize', () => showTip(null))
+// Put the guide next in the tab order while its tooltip is visible, then resume at the trigger.
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && tipFor) {
+    if (tipFor.classList.contains('info')) e.preventDefault()
+    if (inTip(e.target) && tipFor instanceof HTMLElement) tipFor.focus({ preventScroll: true })
+    showTip(null)
+  } else if (e.key === 'Tab' && tipFor instanceof HTMLElement) {
+    if (inTip(e.target)) {
+      tipFor.focus({ preventScroll: true })
+      if (e.shiftKey) e.preventDefault()
+    } else if (e.target === tipFor && !e.shiftKey && tipFor.hasAttribute('data-tip-href')) {
+      e.preventDefault(); tip.querySelector('a')?.focus({ preventScroll: true })
+    }
+  }
+})
 
 /** The user's overrides replace each chain's defaults from now on, and are kept in this browser. */
 function applySettings() {
@@ -212,23 +281,30 @@ if (sandbox?.fast) svc.config.gapMs = 0
 let run = 0
 function edited() {
   run++
-  S.prepared = []; S.link = ''; S.linkLong = false; S.preparing = false; S.viewing = null; S.allCalls.clear()
+  S.prepared = []; clearLink(); S.preparing = false; S.viewing = null; S.allCalls.clear()
   store.set('safesync:draft', S.d); update()
 }
 
-/** Looks one Safe address up on every chain, replacing earlier results for it. */
+// Keep its progress separate from the results. Partial responses must never choose the reference Safe.
 async function lookup(a: Address) {
   if (S.looking.has(a)) return
-  S.looking.add(a); S.found = S.found.filter(f => f.safe !== a); edited()
-  const res = await findSafe(a, 8000, networks())
+  const ids = networks(), progress = { count: 0, total: ids.length }
+  S.looking.set(a, progress)
+  S.found = S.found.filter(f => f.safe !== a)
+  edited()
+  const res = await findSafe(a, 8000, ids, () => {
+    progress.count++
+    if (S.looking.get(a) === progress) update()
+  })
+  if (S.looking.get(a) !== progress) return
   S.looking.delete(a)
-  if (S.d.safes.some(x => addressIn(x) === a)) S.found = [...S.found.filter(f => f.safe !== a), ...res.map(f => ({ ...f, selected: !!f.state && !S.d.excluded.includes(keyOf(f)) }))]
+  if (S.d.safes.some(x => addressIn(x) === a)) S.found.push(...res.map(f => ({ ...f, selected: !!f.state && !S.d.excluded.includes(keyOf(f)) })))
   startTarget(); edited()
 }
 
 /** The first time Safes are found, their owners become the editable target (the list most of them share). */
 function startTarget() {
-  if (S.d.owners.length) return
+  if (S.d.owners.length || S.looking.size) return
   const base = baseOwners()
   if (!base.from) return
   setReference(base.from)
@@ -241,36 +317,54 @@ function setReference(f: Pick) {
   S.d.startedFrom = keyOf(f)
 }
 
-function toggle(f: Pick) {
-  f.selected = !f.selected
-  S.d.excluded = f.selected ? S.d.excluded.filter(k => k !== keyOf(f)) : [...S.d.excluded, keyOf(f)]
-  edited()
+function selectChains(list: Pick[], on: boolean) {
+  const excluded = new Set(S.d.excluded)
+  for (const f of list) {
+    f.selected = on
+    if (on) excluded.delete(keyOf(f))
+    else excluded.add(keyOf(f))
+  }
+  S.d.excluded = [...excluded]
+  startTarget(); edited()
+}
+
+function forgetSafe(a: string) {
+  S.found = S.found.filter(f => f.safe !== a)
+  S.looking.delete(a)
+  S.d.excluded = S.d.excluded.filter(k => !k.endsWith(`:${a}`))
+  for (const k of Object.keys(S.d.nonces)) if (k.endsWith(`:${a}`)) delete S.d.nonces[k]
 }
 
 function setSafe(i: number, value: string) {
   const before = addressIn(S.d.safes[i] ?? '')
+  S.pasteError = -1; S.errors = []
   S.d.safes[i] = value
   const after = addressIn(value)
-  if (before && before !== after && !S.d.safes.some(x => addressIn(x) === before)) S.found = S.found.filter(f => f.safe !== before)
+  if (before && before !== after && !S.d.safes.some(x => addressIn(x) === before)) forgetSafe(before)
   // A different main Safe starts a new target.
-  if (i === 0 && after !== before) S.d.owners = [], S.d.threshold = null, S.d.startedFrom = ''
-  edited()
-  if (after && after !== before) lookup(after)
+  if (i === 0 && after !== before) {
+    S.d.owners = []; S.d.threshold = null; S.d.startedFrom = ''; S.previousTarget = null; S.ownerCheck = false
+  }
+  if (after && after !== before && !S.d.safes.some((v, j) => i !== j && addressIn(v) === after)) void lookup(after)
+  else { startTarget(); edited() }
 }
 
 function removeSafe(i: number) {
   const a = addressIn(S.d.safes[i])
   S.d.safes.splice(i, 1)
-  if (a && !S.d.safes.some(x => addressIn(x) === a)) S.found = S.found.filter(f => f.safe !== a)
-  edited()
+  if (a && !S.d.safes.some(x => addressIn(x) === a)) forgetSafe(a)
+  S.pasteError = -1; S.errors = []
+  startTarget(); edited()
+  focusAfterRender(`[data-address="${Math.min(i, S.d.safes.length - 1)}"]`)
 }
 
 const lookupAll = () => Promise.all([...new Set(S.d.safes.map(addressIn).filter((a): a is Address => !!a))].map(lookup))
 
 async function retry(p: Pick) {
+  if (!p.error) return
   p.error = undefined; update()
   try { p.state = await readSafe(p.chainId, p.safe); p.selected = !S.d.excluded.includes(keyOf(p)) } catch (e) { p.error = msg(e) }
-  startTarget(); edited()
+  if (S.found.includes(p)) { startTarget(); edited(); resume() }
 }
 
 /** Selected Safes, in the order their addresses were entered (lookups finish in any order). */
@@ -301,27 +395,52 @@ function targetOwners() {
 
 const validOwner = (s: string) => isAddress(s) || /^[a-z0-9-]+(\.[a-z0-9-]+)*\.eth$/i.test(s)
 
+// The same checks drive field feedback and Review. A half-entered swap must not silently keep the old owner.
+function ownerIssues(t: ReturnType<typeof targetOwners>) {
+  const rows = new Map<number, string>(), seen = new Map<string, number>()
+  S.d.owners.forEach(({ from, to }, i) => {
+    if (to === null) return
+    const value = to.trim(), key = value.toLowerCase()
+    if (!value) rows.set(i, 'Enter an address or undo this change.')
+    else if (!validOwner(value)) rows.set(i, 'Use a 0x address or name.eth.')
+    else if (seen.has(key)) rows.set(from === to ? seen.get(key)! : i, 'Already in the owner list.')
+    else seen.set(key, i)
+  })
+  const threshold = !t.owners.length ? 'Keep at least one owner.' : t.threshold < 1 || t.threshold > t.owners.length
+    ? `Choose a threshold between 1 and ${t.owners.length}.` : ''
+  return { rows, threshold }
+}
+
 // ---------------------------------------------------------------- compose: stages
 
 /** Action needs a selected Safe; Review also needs a complete change. */
-const reachable = (n: Stage) => n === 1 || (selected().length > 0 && (n === 2 || !actionsFor().errors.length))
+const reachable = (n: Stage) => n === 1 || (canContinue() && (n === 2 || !actionsFor().errors.length))
 
 /** Each move is a browser history entry, so the browser's Back and Forward step through the stages too. */
 function goTo(n: Stage) {
-  if (n === 3) { const a = actionsFor(); if (a.errors.length) return void ((S.errors = a.errors), update()) }
-  if (n > 1 && !selected().length) return
+  if (n === 3) {
+    const a = actionsFor()
+    if (a.errors.length) {
+      if (S.stage === 2 && S.d.mode === 'owners') {
+        S.ownerCheck = true; update()
+        queueMicrotask(() => document.querySelector<HTMLElement>('main [aria-invalid=true]')?.focus())
+      } else { S.errors = a.errors; update() }
+      return
+    }
+  }
+  if (n > 1 && !canContinue()) return
   // Stepping back to the stage we came from is the browser's Back, so history doesn't fill with repeats.
   if (n < S.stage && history.state?.prev === n) return history.back()
   history.pushState({ stage: n, prev: S.stage }, '', location.pathname + location.search)
   if (n === 3 && S.stage !== 3) verified.beginReview()
   S.stage = n; S.errors = []
   if (n === 2) restoreSource()
-  resume(); update(); scrollTo(0, 0)
+  resume(); update()
 }
 
 /** Once the Safes are found (again): no Safe selected sends you back to Safe, and Review builds its results. */
 function resume() {
-  if (S.mode !== 'compose' || S.looking.size) return
+  if (S.settingsOpen || S.mode !== 'compose' || S.looking.size) return
   if (S.stage > 1 && !selected().length) { S.stage = 1; history.replaceState({ stage: 1 }, '', location.pathname + location.search); update() }
   else if (S.stage === 3 && !S.prepared.length && !S.preparing) prepare()
 }
@@ -437,7 +556,7 @@ function pageRows(typed = false): ProposerRow[] {
 
 /** The link is the page: each change goes into it, so a reload keeps it and Copy link sends it. */
 function proposersChanged() {
-  S.errors = []; S.proposersDone = ''
+  S.errors = []; S.proposersDone = ''; S.copied = ''
   history.replaceState(history.state, '', proposersLink(S.pSafes, changes())); update()
 }
 /** Marks a proposer to add everywhere it's missing, or to remove, or (no change) neither. */
@@ -536,9 +655,9 @@ async function applyProposers() {
 
 function actionsFor(): { actions: Action[]; errors: string[] } {
   if (S.d.mode === 'replicate') return S.lines ? parseActions(S.lines) : { actions: [], errors: ['Load a transaction to replicate first.'] }
-  const t = targetOwners(), errors: string[] = []
-  for (const o of [...t.owners, ...t.replace.map(r => r[1])]) if (!validOwner(o)) errors.push(`"${o}" isn't an address or name.eth`)
-  if (t.threshold < 1 || t.threshold > t.owners.length) errors.push(`Threshold ${t.threshold} doesn't fit ${plural(t.owners.length, 'owner')}`)
+  const t = targetOwners(), issues = ownerIssues(t)
+  const errors = [...new Set(issues.rows.values())]
+  if (issues.threshold) errors.push(issues.threshold)
   return { actions: [{ kind: 'sync', owners: t.owners, threshold: t.threshold, replace: t.replace }], errors }
 }
 
@@ -548,7 +667,7 @@ async function prepare() {
   const a = actionsFor()
   S.errors = [...a.errors]
   if (!targets.length) S.errors.push('Find and select at least one Safe.')
-  S.prepared = []; S.link = ''; S.linkLong = false
+  S.prepared = []; clearLink()
   if (S.errors.length) return update()
   S.preparing = true; update()
   try {
@@ -559,7 +678,7 @@ async function prepare() {
     update()
     await Promise.all(targets.map((x, i) => prepareOne(x, i, my, a.actions, names)))
   } catch (e) { if (my === run) S.errors.push(msg(e)) }
-  if (my === run) { S.preparing = false; update(); void sizeLink() }
+  if (my === run) { S.preparing = false; update(); void buildLink() }
 }
 
 /**
@@ -580,8 +699,8 @@ async function prepareOne(x: Target, i: number, my: number, actions: Action[], n
 
 function retryPrepare(i: number) {
   const x = { chainId: S.prepared[i].chainId, safe: S.prepared[i].safe } // only the target: nothing from the failed try carries over
-  S.prepared[i] = { ...x, notes: [] }; S.link = ''; S.linkLong = false; S.copied = ''; update()
-  void prepareOne(x, i, run, actionsFor().actions, S.names).then(sizeLink)
+  S.prepared[i] = { ...x, notes: [] }; clearLink(); update()
+  void prepareOne(x, i, run, actionsFor().actions, S.names).then(buildLink)
 }
 
 /** Something other than this transaction is queued, so the proposer picks: go after it, or replace one of them. */
@@ -596,12 +715,12 @@ async function chooseNonce(p: Prep, choice: NonceChoice) {
   const nonce = pickNonce({ ...p.tx!, nonce: p.state!.nonce }, p.queue ?? [], choice).nonce
   if (nonce === p.tx!.nonce) return update()
   const tx = { ...p.tx!, nonce }, hash = safeTxHash(tx)
-  p.tx = tx; p.hash = hash; p.checking = true; S.link = ''; S.linkLong = false; S.copied = ''; update()
+  p.tx = tx; p.hash = hash; p.checking = true; clearLink(); update()
   const onchain = await onchainHash(tx).catch(e => e)
   if (p.tx !== tx) return // chosen again meanwhile
   p.checking = false
   if (onchain !== hash) p.error = typeof onchain === 'string' ? `Hash mismatch: local ${hash}, on-chain ${onchain}` : `Couldn't check the hash: ${msg(onchain)}`
-  update(); void sizeLink()
+  update(); void buildLink()
 }
 
 const prepKind = (p: Prep) => (p.error ? 'attention' : p.skip ? 'synced' : p.tx && !p.checking ? 'ready' : 'loading')
@@ -664,41 +783,46 @@ async function linkNow() {
   const batch: Batch = { title: titleFor(txs), created: Date.now(), txs, labels, src: linkDraft(S.d), ...signing }
   return { link: `${location.href.split('#')[0]}#${await encodeBatch(batch)}`, id: batchId(batch) }
 }
-/** Builds the link, once per Review; false if an edit made meanwhile left it out of date. */
-async function buildLink(): Promise<boolean> {
-  if (S.link) return true
-  const my = run, { link, id } = await linkNow()
-  if (my !== run) return false
-  S.link = link; S.linkId = id
-  return true
+// Prepare one link for both sharing and opening. A change (including a nonce choice) supersedes an encode in flight.
+let linkRevision = 0
+function clearLink() {
+  linkRevision++
+  S.link = ''; S.linkId = ''; S.linkError = ''; S.copied = ''
 }
-// Once every Safe is checked, Review knows whether its link is too long for one chat message, before it's copied.
-let sizing = 0
-async function sizeLink() {
-  const my = ++sizing
-  if (S.mode !== 'compose' || S.stage !== 3 || S.preparing || !S.prepared.some(p => prepKind(p) === 'ready') || S.prepared.some(p => prepKind(p) === 'loading')) return
-  const link = await linkNow().then(l => l.link, () => '')
-  if (my === sizing && S.linkLong !== link.length > MAX_MESSAGE) { S.linkLong = !S.linkLong; update() }
-}
-function shared(how: 'yes' | 'failed' | 'saved') {
-  S.copied = how; update()
-  setTimeout(() => { S.copied = ''; update() }, 2500)
-}
-/** Copies the link; the button itself says "Copied". */
-async function copyLink() {
-  if (!(await buildLink())) return
+async function buildLink() {
+  if (S.preparing || !S.prepared.some(p => prepKind(p) === 'ready') || S.prepared.some(p => prepKind(p) === 'loading')) return
+  const revision = ++linkRevision
   try {
-    await navigator.clipboard.writeText(S.link)
-    shared('yes')
+    const { link, id } = await linkNow()
+    if (revision !== linkRevision) return
+    S.link = link; S.linkId = id
+  } catch (e) {
+    if (revision !== linkRevision) return
+    S.linkError = msg(e)
+  }
+  update()
+}
+let copyTimer = 0
+function shared(how: 'yes' | 'failed' | 'saved') {
+  clearTimeout(copyTimer)
+  S.copied = how; update()
+  if (how !== 'failed') copyTimer = window.setTimeout(() => { S.copied = ''; update() }, 2500)
+}
+/** Copy during the user gesture. If the browser blocks it, leave the full link selected for manual copying. */
+async function copyLink() {
+  const link = S.link
+  if (!link) return
+  try {
+    await navigator.clipboard.writeText(link)
+    if (link === S.link) shared('yes')
   } catch {
+    if (link !== S.link) return
     shared('failed')
-    setTimeout(() => { const el = document.querySelector<HTMLInputElement>('input[aria-label="Signing link"]'); el?.focus(); el?.select() })
+    focusAfterRender('input[aria-label="Signing link"]')
   }
 }
-/** Saves the link as a file, for one too long to paste. */
-async function saveLink() {
-  if (!(await buildLink())) return
-  saveFile(S.link, S.linkId); shared('saved')
+function saveLink() {
+  if (S.link) { saveFile(S.link, S.linkId); shared('saved') }
 }
 
 // ---------------------------------------------------------------- batch
@@ -1110,7 +1234,8 @@ function addSignatures() {
   S.adding = !(S.adding || !!S.pasted.trim())
   if (!S.adding) { pasteId++; S.pasted = ''; S.mergeNote = ''; S.mergeError = false; S.mergeAdded = 0 }
   update()
-  if (S.adding) setTimeout(() => document.querySelector<HTMLTextAreaElement>('.signature-input textarea')?.focus())
+  if (S.adding) queueMicrotask(() => document.querySelector<HTMLTextAreaElement>('.signature-input textarea')?.focus())
+  else focusAfterRender('.signed-head .tool')
 }
 function signatureInput(e: InputEvent) {
   pasteId++
@@ -1140,7 +1265,7 @@ async function openText(text: string) {
     return
   }
   if (S.signing || S.executing || S.waiting) throw new Error('Finish or pause this batch before opening another')
-  if (S.settingsOpen) settingsClosed()
+  if (S.settingsOpen) settingsClosed(false)
   await openBatch(sigs ? `${batch}.${sigs}` : batch, 'file')
 }
 /** Where a file that didn't open says why: on the batch shown, or among Build's errors. */
@@ -1149,6 +1274,40 @@ function fileProblem(e: unknown) {
   update()
 }
 // A batch file dropped anywhere on the page opens. Only files: dragged text and links stay the browser's own.
+const inBuilder = () => !S.settingsOpen && S.mode === 'compose' && S.stage === 2 && S.d.mode === 'replicate'
+function setSource(source: string) {
+  S.d.source = source; S.lines = ''; S.sourceNote = ''; S.errors = []; edited(); void loadSource()
+}
+type ImportKind = 'batch' | 'json' | 'signatures'
+async function handleFile(file: File, kind: ImportKind | 'drop') {
+  const batch = S.batch
+  try {
+    if (file.size > MAX_FILE) throw new Error('That file is too large to be a Safe Sync batch')
+    const text = (await file.text()).trim()
+    if (kind === 'signatures') {
+      if (batch !== S.batch || S.mode !== 'batch' || !S.adding || S.pasted.trim()) return
+      const item = readFile(text)
+      const id = ++pasteId, current = () => batch === S.batch && id === pasteId
+      if (await addSigned([item], true, current) && current()) { S.adding = false; S.pasted = ''; update() }
+      return
+    }
+    if (kind === 'json' || (kind === 'drop' && inBuilder() && text.startsWith('{'))) {
+      if (!inBuilder()) return
+      if (!text.startsWith('{')) throw new Error('Choose a Transaction Builder JSON file.')
+      return setSource(text)
+    }
+    await openText(text)
+  } catch (e) {
+    if (kind !== 'signatures') fileProblem(e)
+    else if (batch === S.batch) { S.mergeNote = msg(e); S.mergeError = true; S.mergeAdded = 0; update() }
+  }
+}
+/** Use the system picker on demand, including on devices without drag and drop. */
+function chooseFile(kind: ImportKind) {
+  const input = Object.assign(document.createElement('input'), { type: 'file', accept: kind === 'json' ? '.json,application/json' : '.txt,text/plain' })
+  input.onchange = () => { if (input.files?.[0]) void handleFile(input.files[0], kind) }
+  input.click()
+}
 const dragsFile = (e: DragEvent) => !!e.dataTransfer && [...e.dataTransfer.types].includes('Files')
 let dragDepth = 0
 function dragging(on: boolean) {
@@ -1162,9 +1321,7 @@ window.addEventListener('drop', e => {
   if (!dragsFile(e)) return
   e.preventDefault(); dragging(false)
   const f = e.dataTransfer!.files[0]
-  if (!f) return
-  if (f.size > MAX_FILE) return fileProblem('That file is too large to be a Safe Sync batch')
-  f.text().then(openText).catch(fileProblem)
+  if (f) void handleFile(f, 'drop')
 })
 function post(r: Row, s: Sig) {
   if (r.mode !== 'service') return
@@ -1290,15 +1447,18 @@ function use(provider: any, account: string) {
 
 /** Connects the only wallet there is; with several (or none), opens the menu to pick from, under the button clicked. */
 async function connect(w?: Wallet, at: MenuAt = 'header') {
+  if (S.connecting) return
   const wallet = w ?? (S.wallets.length === 1 ? S.wallets[0] : undefined)
   const provider = wallet?.provider ?? (S.wallets.length ? undefined : (window as any).ethereum)
-  if (!provider) return void ((S.walletMenu = S.walletMenu === at ? false : at), update())
-  S.walletMenu = false
+  if (!provider) return toggleWallet(at)
+  S.walletMenu = false; S.walletError = ''; S.connecting = true; update()
   try {
     const [account] = await provider.request({ method: 'eth_requestAccounts' })
+    if (!account) throw new Error('No account was shared by this wallet.')
     use(provider, account)
     store.set('safesync:wallet', wallet?.info.rdns ?? '')
-  } catch (e) { S.notice = msg(e); update() }
+  } catch (e) { S.walletError = rejected(e) ? 'Wallet connection cancelled.' : msg(e) }
+  finally { S.connecting = false; update() }
 }
 
 function disconnect() {
@@ -1311,9 +1471,31 @@ function disconnect() {
   update()
 }
 
-// A wallet menu closes on a click elsewhere, or Escape.
-document.addEventListener('click', e => { if (S.walletMenu && !(e.target as Element).closest?.('.wallet')) S.walletMenu = false, update() })
-document.addEventListener('keydown', e => { if (e.key === 'Escape' && S.walletMenu) S.walletMenu = false, update() })
+function toggleWallet(at: MenuAt) {
+  S.walletMenu = S.walletMenu === at ? false : at
+  update()
+  if (S.walletMenu) focusAfterRender('.menu [role=menuitem]')
+}
+function dismissWallet(e: Event) {
+  if (S.walletMenu && !(e.target as Element).closest?.(`[data-wallet="${S.walletMenu}"]`)) { S.walletMenu = false; update() }
+}
+document.addEventListener('click', dismissWallet)
+document.addEventListener('focusin', dismissWallet)
+document.addEventListener('keydown', e => {
+  if (!S.walletMenu) return
+  if (e.key === 'Escape') {
+    const at = S.walletMenu
+    e.preventDefault()
+    S.walletMenu = false; update()
+    focusAfterRender(`[data-wallet="${at}"] > button`)
+  } else if (['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) {
+    const items = [...document.querySelectorAll<HTMLElement>('.menu [role=menuitem]')]
+    if (!items.length) return
+    e.preventDefault()
+    const i = items.indexOf(document.activeElement as HTMLElement)
+    items[e.key === 'Home' ? 0 : e.key === 'End' ? items.length - 1 : (i + items.length + (e.key === 'ArrowUp' ? -1 : 1)) % items.length].focus()
+  }
+})
 
 /** Switches the wallet to chain `id` (adding it if the wallet lacks it), checking `ok` before each request. */
 async function ensureChain(id: number, ok: () => boolean = () => true) {
@@ -1592,7 +1774,7 @@ function refresh() {
 function edit() {
   if (!S.batch) return
   opened++; stop()
-  S.d = draftOf(S.batch)
+  S.d = draftOf(S.batch); S.looking.clear(); S.previousTarget = null; S.ownerCheck = false
   history.pushState({ stage: 2 }, '', location.pathname + location.search)
   S.mode = 'compose'; S.stage = 2; S.found = []; S.lines = ''; S.sourceNote = ''; edited()
   lookupAll().then(resume)
@@ -1620,29 +1802,27 @@ const copyClick = (text: string, tip: string) => (e: Event) => {
     clearTimeout(Number(b.dataset.timer))
     b.dataset.timer = String(setTimeout(() => { b.classList.remove('ok', 'failed'); b.dataset.tip = tip; if (tipFor === b) showTip(b) }, 1500))
   }
+  if (!navigator.clipboard?.writeText) return answer(false)
   navigator.clipboard.writeText(text).then(() => answer(true), () => answer(false))
 }
 function copyButton(text: string, label = 'Copy address') {
   const click = copyClick(text, label)
   return html`<button class="ghost copy" aria-label=${label} data-tip=${label} @click=${click}>
-    <svg class="copy-icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5V4A1.5 1.5 0 0 0 9 2.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5"/></svg>
-    <svg class="check-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5l3 3 6-6.5"/></svg>
+    ${icon('copy')}${icon('check')}
   </button>`
 }
 /** A long value in full, with a copy button after it. */
 const copyable = (v: string, label: string) => html`<span><span class="mono wrap">${v}</span>${copyButton(v, label)}</span>`
 /** A row's open/close toggle: a chevron that turns down when open. The click doesn't also reach the row's own toggle. */
 const disclose = (open: boolean, label: string, toggle: () => void) => html`<button class="ghost disclose" aria-expanded=${open} aria-label=${label} @click=${(e: Event) => { e.stopPropagation(); toggle() }}>
-  <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5l4.5 4.5L6 12.5"/></svg>
+  ${icon('next')}
 </button>`
 /** An address: short, the full one in its tooltip, with a copy button and its label (an ENS name) if it has one. */
 const addr = (a: string, labels: Record<string, string> = S.batch?.labels ?? {}, cls = 'mono') =>
-  html`<span class="addr"><span class=${cls} data-tip=${a}>${short(a)}</span>${copyButton(a)}</span>${labels[a.toLowerCase()] ? html` <span class="label">(${labels[a.toLowerCase()]})</span>` : nothing}`
+  html`<span class="addr"><span class=${cls} data-tip=${a} tabindex="0">${short(a)}</span>${copyButton(a)}</span>${labels[a.toLowerCase()] ? html` <span class="label">(${labels[a.toLowerCase()]})</span>` : nothing}`
 /** An address in a line of calldata: short, in full in its tooltip, copied by clicking it. No icon after each one. */
 const tapAddr = (a: string, labels: Record<string, string>) =>
-  html`<button class="tap" aria-label=${`Copy ${a}`} data-tip=${a} @click=${copyClick(a, a)}>${short(a)}</button>${labels[a.toLowerCase()] ? html` <span class="label">(${labels[a.toLowerCase()]})</span>` : nothing}`
-/** A stopped clock: the chain has made no block for hours. */
-const stoppedIcon = html`<svg class="stopped" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 4.5V8l2.5 1.5"/></svg>`
+  html`<button class="tap" aria-label=${`Copy ${short(a)}`} aria-description=${a} data-tip=${a} @click=${copyClick(a, a)}>${short(a)}</button>${labels[a.toLowerCase()] ? html` <span class="label">(${labels[a.toLowerCase()]})</span>` : nothing}`
 /** A chain's round logo, when it's one the app knows. */
 const logo = (id: number) => (LOGO[id] ? html`<img class="logo" src=${LOGO[id]} alt="">` : nothing)
 const chainChip = (id: number) => html`<span class="chip" data-tip=${chainName(id)}>${logo(id)}${chainOf(id)?.short ?? id}</span>`
@@ -1670,6 +1850,8 @@ const mark = (cls: string, tip: string, glyph = '') => html`<span class=${`ico $
 // waiting for; background work is a quiet line that blocks nothing.
 const waitButton = (text: string) => html`<button class="primary" disabled><i class="spin"></i>${text}</button>`
 const busyLine = (text: string) => html`<span class="small busy"><i class="spin"></i>${text}</span>`
+const progressBar = (done: number, total: number, label: string) => html`<div class="bar" role="progressbar" aria-label=${label}
+  aria-valuemin="0" aria-valuemax=${total} aria-valuenow=${done}><i style=${`width:${total ? done / total * 100 : 0}%`}></i></div>`
 const fmt = ([t, n]: [number, number]) => `${t}-of-${n}`
 /** A call Safe Sync couldn't decode: what's left to check it by. */
 const SELECTOR_TIP = "Not decoded: no verified ABI explains these exact bytes. Check the selector, target and bytes yourself."
@@ -1720,7 +1902,7 @@ function sourceView(v: Viewing) {
 const matchText = (m: verified.Match) => (m === 'exact_match' ? 'exact match' : 'match, metadata differs')
 const contractRef = (c: verified.Contract) => html`${c.name ? html`<b>${c.name}</b> ` : nothing}<span class="mono" data-tip=${c.address}>${short(c.address)}</span>${copyButton(c.address)}
   <span class="muted">(${matchText(c.match)})</span>`
-const clock = (t: number) => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+const clock = (t: number) => `${new Date(t).toISOString().slice(11, 16)} UTC`
 /** Where a decoded call's ABI came from, and its source on request. */
 function originView(o: verified.Origin, where: string) {
   const used = o.impl ?? o.called, open = S.viewing?.where === where && S.viewing.chainId === used.chainId && eq(S.viewing.address, used.address)
@@ -1735,7 +1917,7 @@ function originView(o: verified.Origin, where: string) {
 /** In the summary: decoded by a verified ABI, as a check; its tooltip says whose, the details how Sourcify matched it. */
 function verifiedMark(o: verified.Origin) {
   const tip = `Decoded with the verified ABI of ${(o.impl ?? o.called).name || 'this contract'}${o.impl ? `, the implementation Sourcify resolves this proxy to` : ''}`
-  return html`<span class="verified" role="img" aria-label="Verified" data-tip=${tip}>✓</span>`
+  return html`<span class="verified" tabindex="0" role="img" aria-label="Verified" data-tip=${tip}>✓</span>`
 }
 
 type ArgCtx = { safe: string; labels: Record<string, string>; full?: boolean }
@@ -1825,14 +2007,21 @@ function reviewView(txs: Tx[], labels: Record<string, string>) {
     for (const tx of group) void retryLookup(s, tx)
   }
   const view = (raw: boolean, label: string) => html`<button class=${S.raw === raw ? 'seg on' : 'seg'} aria-pressed=${S.raw === raw} @click=${() => { S.raw = raw; update() }}>${label}</button>`
-  return [...groups.values()].map((g, gi) => {
+  const safes = new Set(txs.map(tx => tx.safe))
+  const groupViews = [...groups.values()].map((g, gi) => {
     const n = g.lines.length, one = g.lines.every(l => l.step.target === g.lines[0].step.target)
     const whole = n <= CALLS_FOLD || S.allCalls.has(gi), shown = whole ? g.lines : g.lines.slice(0, CALLS_SHOWN)
+    const scopes = new Map<string, number[]>()
+    for (const { safe, chainId } of g.txs) {
+      if (!scopes.has(safe)) scopes.set(safe, [])
+      scopes.get(safe)!.push(chainId)
+    }
     return html`<div class="change">
-      ${groups.size > 1 ? html`<div class="muted small">On ${plural(g.txs.length, 'Safe')}: ${g.txs.map(tx => chainChip(tx.chainId))}</div>` : nothing}
       <div class="calls-head">
-        <span class="grow"><span class="muted">${plural(n, 'call')}</span>${one ? html` <span class="muted">on</span> ${g.lines[0].target}` : nothing}</span>
-        ${gi ? nothing : html`<span class="segs mini" role="group" aria-label="Show calls as">${view(false, 'Decoded')}${view(true, 'Raw')}</span>`}
+        <span class="grow"><b>${plural(n, 'call')}</b>${one ? html` <span class="muted">on</span> ${g.lines[0].target}` : nothing}</span>
+        ${groups.size > 1 ? html`<div class="targets">${[...scopes].map(([safe, chains]) => html`<div class="chips">
+          ${safes.size > 1 ? addr(safe, labels) : nothing}${chains.map(chainChip)}
+        </div>`)}</div>` : nothing}
       </div>
       <ol class=${n > 1 ? 'calls' : 'calls single'}>${shown.map((l, i) => html`<li>
         ${n > 1 ? html`<span class="n" aria-hidden="true">${i + 1}</span>` : nothing}
@@ -1842,9 +2031,16 @@ function reviewView(txs: Tx[], labels: Record<string, string>) {
           ${one ? nothing : html`<div class="on"><span class="muted">on</span> ${l.target}</div>`}
         </div>
       </li>`)}</ol>
-      ${n > CALLS_FOLD ? html`<button class="more-calls" aria-expanded=${whole} @click=${() => { whole ? S.allCalls.delete(gi) : S.allCalls.add(gi); update() }}>${shareIcon('down')}${whole ? 'Show fewer' : `Show ${n - CALLS_SHOWN} more calls`}</button>` : nothing}
+      ${n > CALLS_FOLD ? html`<button class="more-calls" aria-expanded=${whole} @click=${() => { whole ? S.allCalls.delete(gi) : S.allCalls.add(gi); update() }}>${icon('down')}${whole ? 'Show fewer' : `Show ${n - CALLS_SHOWN} more calls`}</button>` : nothing}
     </div>`
   })
+  return html`<div class="review-calls">
+    <div class="title-row">
+      <h2>Contract calls</h2>
+      <span class="segs mini" role="group" aria-label="Show calls as">${view(false, 'Decoded')}${view(true, 'Raw')}</span>
+    </div>
+    ${groupViews}
+  </div>`
 }
 
 /** Use a shared function name or call count only when it describes every transaction in the batch. */
@@ -1856,63 +2052,226 @@ function titleFor(txs: Tx[]): string {
   return actions.size === 1 ? `${[...actions][0]} on ${plural(txs.length, 'Safe')}` : `Transactions on ${plural(txs.length, 'Safe')}`
 }
 
+/** Use familiar network names in controls, and preserve the chain's registered name and ID in details. */
+const displayNames: Record<number, string> = { 1: 'Ethereum', 10: 'Optimism', 56: 'BNB Chain', 42161: 'Arbitrum', 43114: 'Avalanche', 84532: 'Base Sepolia', 747474: 'Katana' }
+const networkName = (id: number) => displayNames[id] ?? chainName(id).replace(/ Mainnet$/, '')
+
+// A compact map of local chain marks. The orbit animates only while there is a lookup in progress.
+const networkMap = html`<div class="network-map" aria-hidden="true">
+  <svg viewBox="0 0 380 120" fill="none">
+    <path d="M190 60H143C101 60 119 20 76 20H26M190 60H4M190 60H143C101 60 119 100 76 100H26"/>
+    <path d="M190 60H237C279 60 261 20 304 20H354M190 60H376M190 60H237C279 60 261 100 304 100H354"/>
+  </svg>
+  ${[1, 42161, 137, 10, 8453, 100].map(id => html`<span class="node">${logo(id)}</span>`)}
+  <img class="hub" alt="" src=${markUrl}>
+</div>`
+
+async function pasteSafe(i: number) {
+  const old = S.d.safes[i]
+  try {
+    const value = (await navigator.clipboard.readText()).trim()
+    if (S.d.safes[i] !== old) return
+    if (value) setSafe(i, value)
+    else { S.pasteError = i; update() }
+  } catch { S.pasteError = i; update() }
+  focusAfterRender(`[data-address="${i}"]`)
+}
+
+function addSafe() {
+  const i = S.d.safes.push('') - 1
+  edited()
+  queueMicrotask(() => document.querySelector<HTMLInputElement>(`[data-address="${i}"]`)?.focus())
+}
+
+/** The comparison is against a Safe as read, before edits to the draft's target. */
+function differences(f: Pick, reference?: Pick) {
+  const base = reference?.state, here = f.state
+  if (!here || !base) return
+  const extra = here.owners.filter(a => !base.owners.some(b => eq(a, b)))
+  const missing = base.owners.filter(a => !here.owners.some(b => eq(a, b)))
+  const threshold = here.threshold !== base.threshold
+  if (!extra.length && !missing.length && !threshold) return
+  const reason = [extra.length || missing.length ? 'owners' : '', threshold ? 'threshold' : ''].filter(Boolean).join(' and ')
+  return { extra, missing, threshold, reason }
+}
+
+function pickedChains(ok: Pick[], reference?: Pick) {
+  const items = ok.map(f => ({ f, diff: differences(f, reference) }))
+  const diffCount = items.filter(x => x.diff).length, n = ok.filter(f => f.selected).length
+  const all = n === ok.length
+  return html`<div class="chain-group">
+    <div class="chain-tools">
+      <strong aria-live="polite">${n} of ${plural(ok.length, 'chain')}</strong>
+      <button class="ghost text-btn" @click=${() => selectChains(ok, !all)}>${all ? 'Clear all' : 'Select all'}</button>
+    </div>
+    <div class="chips network-grid">${items.map(({ f, diff }) => {
+      const state = f.state!, title = `${chainName(f.chainId)}, ${fmt([state.threshold, state.owners.length])}${diff ? ', different ' + diff.reason : ''}`
+      return html`<button class=${`pick network ${f.selected ? 'on' : ''} ${diff ? 'drift' : ''}`} aria-pressed=${f.selected}
+        data-tip=${title} @click=${() => selectChains([f], !f.selected)}>
+        ${logo(f.chainId)}<span class="network-text"><span>${networkName(f.chainId)}</span>
+          <span class="network-count">${state.threshold} of ${state.owners.length} ${diff ? html`${icon('alert')}<span class="sr-only">Different ${diff.reason}</span>` : nothing}</span>
+        </span><span class="tick">${f.selected ? icon('check') : nothing}</span>
+      </button>`
+    })}</div>
+    ${diffCount && reference ? html`<details class="comparison">
+      <summary>${icon('alert')} ${plural(diffCount, 'chain')} differ${diffCount === 1 ? 's' : ''} from ${networkName(reference.chainId)} ${icon('down')}</summary>
+      <div class="compare-rows">
+        <div class="compare-base">Reference ${chainChip(reference.chainId)} ${addr(reference.safe, {})} <span>${reference.state!.threshold} of ${reference.state!.owners.length}</span></div>
+        ${items.map(({ f, diff }) => !diff ? nothing : html`<div class="delta">${chainChip(f.chainId)}
+          <div>
+            ${diff.threshold ? html`<div>Threshold <b>${f.state!.threshold}</b> <span class="muted">instead of ${reference.state!.threshold}</span></div>` : nothing}
+            ${diff.missing.length ? html`<div>Missing ${diff.missing.map(a => addr(a, {}))}</div>` : nothing}
+            ${diff.extra.length ? html`<div>Only here ${diff.extra.map(a => addr(a, {}))}</div>` : nothing}
+          </div></div>`)}
+      </div>
+    </details>` : ok.length > 1 && reference ? html`<div class="matched">${icon('check')} Owners and threshold match</div>` : nothing}
+  </div>`
+}
+
+function unavailableChains(list: Pick[]) {
+  const waiting = list.some(f => !f.error)
+  return html`<details class="unavailable">
+    <summary>${icon('alert')} ${plural(list.length, 'chain')} unavailable ${icon('down')}</summary>
+    <div class="chips">${list.map(f => html`<button class="pick unreachable" ?disabled=${!f.error}
+      data-tip=${`${chainName(f.chainId)} · ${f.error ?? 'Checking…'}`} aria-label=${`Retry ${networkName(f.chainId)}`} @click=${() => retry(f)}>
+      ${logo(f.chainId)}${networkName(f.chainId)}${!f.error ? html`<i class="spin"></i>` : icon(isStale(f.error) ? 'clock' : 'refresh')}
+    </button>`)}
+    ${list.length > 1 ? html`<button class="ghost text-btn" ?disabled=${waiting} @click=${() => list.forEach(retry)}>Retry all</button>` : nothing}</div>
+  </details>`
+}
+
+const repeated = (i: number) => {
+  const a = addressIn(S.d.safes[i])
+  return a && S.d.safes.slice(0, i).some(s => addressIn(s) === a)
+}
+const invalidSafe = (s: string, i: number) => !!s.trim() && (!addressIn(s) || repeated(i))
+const searching = () => !!S.looking.size || S.found.some(f => !f.state && !f.error)
+const canContinue = () => selected().length > 0 && !searching() && !S.d.safes.some(invalidSafe)
+
+// Keep the actual input (and its full clipboard value). At rest long addresses wrap, including the last digits.
+const addressText = (value?: string) => value && isAddress(value) ? html`<span aria-hidden="true" class="mono readout">${value.slice(0, 21)}<wbr>${value.slice(21)}</span>` : nothing
+
 function safesBody() {
-  const key = (o: string[]) => o.map(a => a.toLowerCase()).sort().join(), start = key(S.d.owners.flatMap(r => (r.from ? [r.from] : [])))
-  const differs = (f: Pick) => S.d.mode === 'owners' && f.selected && !!f.state && !!S.d.owners.length && key(f.state.owners) !== start
+  const reference = S.found.find(f => keyOf(f) === S.d.startedFrom && f.state) ?? baseOwners().from
   const block = (raw: string, i: number) => {
     const a = addressIn(raw), list = S.found.filter(f => f.safe === a), ok = list.filter(f => f.state), bad = list.filter(f => !f.state)
+    const scan = a && S.looking.get(a), repeat = repeated(i)
+    const hint = repeat ? 'This address is already listed.' : raw.trim() && !a ? 'Enter a complete 0x address or Safe link.'
+      : a && !scan && !ok.length ? bad.length ? 'No Safe found on the chains that responded.' : 'No Safe found at this address.'
+      : S.pasteError === i ? 'Paste the address directly into the field.' : ''
     return html`<div class="found">
-      <div class="row">
-        <input class="grow mono" spellcheck="false" placeholder="Safe address, 0x…" aria-label=${i ? 'Another Safe address' : 'Safe address'} .value=${live(raw)} @input=${(e: any) => setSafe(i, e.target.value)}>
-        ${i ? html`<button class="ghost" aria-label="Remove this address" @click=${() => removeSafe(i)}>✕</button>` : nothing}
+      <div class="address-line">
+        <div class=${`field safe-input ${hint ? 'invalid' : ''}`}>
+          ${a ? avatar(a) : icon('search')}
+          <span class="address-entry grow"><input data-address=${i} class="mono" spellcheck="false" autocomplete="off" autocapitalize="off" enterkeyhint="go"
+            placeholder="Safe address or link" aria-label=${i ? 'Another Safe address' : 'Safe address'}
+            aria-invalid=${!!hint && S.pasteError !== i} aria-describedby=${hint ? `hint-${i}` : nothing}
+            .value=${live(raw)} @input=${(e: any) => setSafe(i, e.target.value)}
+            @keydown=${(e: KeyboardEvent) => { if (e.key === 'Enter' && !e.isComposing && canContinue()) goTo(2) }}>
+            ${addressText(a)}</span>
+          ${raw ? html`${a ? copyButton(a) : nothing}<button class="ghost icon-btn" aria-label="Clear address" data-tip="Clear address" @click=${() => { setSafe(i, ''); focusAfterRender(`[data-address="${i}"]`) }}>${icon('close')}</button>`
+          : html`<button class="paste" @click=${() => pasteSafe(i)}>${icon('paste')}Paste</button>`}
+        </div>
+        ${i ? html`<button class="ghost icon-btn danger" aria-label="Remove this address" data-tip="Remove this address" @click=${() => removeSafe(i)}>${icon('trash')}</button>` : nothing}
       </div>
-      ${raw.trim() && !a ? html`<div class="small bad">Not an address</div>`
-      : a && S.looking.has(a) ? html`<div class="small busy"><i class="spin"></i>Searching every chain…</div>`
-      : a && !list.length ? html`<div class="small bad">Not found on any chain</div>` : nothing}
-      ${ok.length ? html`<div class="chips">${ok.map(f => html`<button class=${`pick ${f.selected ? 'on' : ''} ${differs(f) ? 'drift' : ''}`} aria-pressed=${f.selected}
-        data-tip=${`${chainName(f.chainId)}, ${fmt([f.state!.threshold, f.state!.owners.length])}${differs(f) ? ', different owners' : ''}`}
-        @click=${() => toggle(f)}>${f.selected ? '✓ ' : ''}${logo(f.chainId)}${chainOf(f.chainId)?.short ?? f.chainId}</button>`)}</div>` : nothing}
-      ${bad.length ? html`<div class="chips">${bad.map(f => isStale(f.error)
-        ? html`<button class="pick unreachable" data-tip=${`${f.error}: ${chainName(f.chainId)} has stopped, or its RPC has. Click to try again.`} @click=${() => retry(f)}>${logo(f.chainId)}${chainOf(f.chainId)?.short ?? f.chainId} ${stoppedIcon}</button>`
-        : html`<button class="pick unreachable" data-tip=${`Couldn't reach this chain: ${f.error ?? ''}. Click to try again.`} @click=${() => retry(f)}>${logo(f.chainId)}${chainOf(f.chainId)?.short ?? f.chainId} ↻</button>`)}</div>` : nothing}
+      ${hint ? html`<div id=${`hint-${i}`} class="small bad" role="status">${hint}</div>` : nothing}
+      ${scan && !repeat ? html`<div class="scan">
+        <div class="row small"><span class="grow busy"><i class="spin"></i>Checking chains</span><span class="muted">${scan.count} / ${scan.total}</span></div>
+        ${progressBar(scan.count, scan.total, 'Chains checked')}
+      </div>` : nothing}
+      ${!repeat && ok.length ? pickedChains(ok, reference) : nothing}
+      ${!repeat && bad.length ? unavailableChains(bad) : nothing}
     </div>`
   }
-  return html`
-    ${S.d.safes.map(block)}
-    ${S.found.some(f => f.state) ? html`<div><button class="ghost" @click=${() => { S.d.safes.push(''); edited() }}>+ Another address</button></div>` : nothing}`
+  return S.d.safes.map(block)
 }
 
 function ownersEditor() {
-  const t = targetOwners(), references = S.found.filter(f => f.state)
-  const changed = () => { S.errors = []; edited() } // a fix clears the complaint; Review checks again
-  const set = (i: number, patch: Partial<OwnerRow>) => { Object.assign(S.d.owners[i], patch); changed() }
+  const t = targetOwners(), references = S.found.filter(f => f.state), current = references.find(f => keyOf(f) === S.d.startedFrom)
+  const { rows, threshold } = ownerIssues(t)
+  const changed = () => { S.previousTarget = null; S.errors = []; edited() }
+  const changeReference = (e: Event) => {
+    const f = references.find(f => keyOf(f) === (e.target as HTMLSelectElement).value)
+    if (!f) return
+    const { owners, threshold, startedFrom } = S.d
+    S.previousTarget = { owners, threshold, startedFrom }
+    S.errors = []; S.ownerCheck = false; setReference(f); edited()
+  }
+  const undo = (r: OwnerRow, i: number) => {
+    if (r.from) Object.assign(r, { to: r.from, at: undefined })
+    else S.d.owners.splice(i, 1)
+    changed()
+    focusAfterRender(r.from ? `[data-swap="${i}"]` : '.add-owner')
+  }
+  const add = () => {
+    const i = S.d.owners.push({ to: '' }) - 1
+    changed()
+    queueMicrotask(() => document.querySelector<HTMLInputElement>(`[data-owner="${i}"]`)?.focus())
+  }
+  const swap = (r: OwnerRow, i: number) => {
+    r.to = ''; r.at = Date.now(); changed()
+    queueMicrotask(() => document.querySelector<HTMLInputElement>(`[data-owner="${i}"]`)?.focus())
+  }
+  const row = (r: OwnerRow, i: number) => {
+    const removed = r.to === null, editing = !removed && r.to !== r.from
+    const issue = (r.to?.trim() || S.ownerCheck) && rows.get(i)
+    const person = r.from && short(r.from)
+    return html`<div class=${`owner ${removed ? 'removed' : editing ? 'editing' : ''} ${!r.from ? 'new-owner' : ''}`}>
+      ${r.from ? html`<span class="person">${avatar(r.from)}${addr(r.from, {}, removed ? 'mono gone' : 'mono')}</span>` : nothing}
+      ${editing ? html`<div class="swap">${icon(r.from ? 'submit' : 'plus')}
+        <div class="grow">
+          <span class="address-entry"><input class="mono" data-owner=${i} placeholder="Address or name.eth" spellcheck="false" autocomplete="off" autocapitalize="off"
+            aria-label=${person ? `New owner for ${person}` : 'Owner to add'} aria-invalid=${!!issue} aria-describedby=${issue ? `owner-error-${i}` : nothing}
+            .value=${live(r.to ?? '')} @input=${(e: any) => { r.to = e.target.value; changed() }}
+            @keydown=${(e: KeyboardEvent) => { if (e.key === 'Escape' && !e.isComposing) undo(r, i) }}>
+            ${addressText(r.to?.trim())}</span>
+          ${issue ? html`<div class="bad small" role="status" id=${`owner-error-${i}`}>${issue}</div>` : nothing}
+        </div>
+      </div>` : nothing}
+      ${removed ? html`<span class="small bad">Removed</span>` : nothing}
+      <span class="actions">
+        ${editing || removed ? html`<button class="ghost" data-undo=${i} aria-label=${person ? `Undo change to ${person}` : 'Undo adding owner'}
+          @click=${() => undo(r, i)}>${icon('undo')}Undo</button>`
+        : html`<button class="ghost" data-swap=${i} aria-label=${`Swap ${person}`} @click=${() => swap(r, i)}>${icon('swap')}Swap</button>
+          <button class="ghost danger" aria-label=${`Remove ${person}`} @click=${() => { r.to = null; changed(); focusAfterRender(`[data-undo="${i}"]`) }}>
+            ${icon('trash')}<span>Remove</span></button>`}
+      </span>
+    </div>`
+  }
   return html`
     <div class="reference">
-      <label><span class="muted small">Reference Safe</span><span class="select"><select aria-label="Reference Safe" ?disabled=${!references.length} @change=${(e: any) => {
-        const f = references.find(f => keyOf(f) === e.target.value)
-        if (f) { setReference(f); changed() }
-      }}>
-        ${!references.some(f => keyOf(f) === S.d.startedFrom) ? html`<option value=${S.d.startedFrom} selected disabled>${S.looking.size ? 'Loading reference…' : S.d.startedFrom ? 'Saved reference (unavailable)' : 'Choose a Safe'}</option>` : nothing}
-        ${references.map(f => html`<option value=${keyOf(f)} .selected=${keyOf(f) === S.d.startedFrom}>${chainName(f.chainId)} | ${short(f.safe)} | ${fmt([f.state!.threshold, f.state!.owners.length])}${f.selected ? '' : ' (excluded)'}</option>`)}
-      </select></span></label>
-      <div class="muted small">Changing reference copies its owners and threshold, replacing your edits. Your edited setup applies to all selected Safes.</div>
+      <div>
+        <div class="field-name">Reference Safe${info('Copies the owners and threshold from this Safe. Your edited setup applies to all selected Safes.')}</div>
+        <span class="select field reference-select">
+          <span class="reference-choice" aria-hidden="true">${current ? html`
+            ${logo(current.chainId)}
+            <span class="grow">
+              <span>${networkName(current.chainId)}${current.selected ? '' : ' (excluded)'}</span>
+              <span class="mono muted">${short(current.safe)}</span>
+            </span>
+            <span class="small muted nowrap">${current.state!.threshold} of ${current.state!.owners.length}</span>`
+          : S.looking.size ? 'Loading reference…' : S.d.startedFrom ? 'Saved reference (unavailable)' : 'Choose a Safe'}</span>
+          <select aria-label="Reference Safe" ?disabled=${!references.length} @change=${changeReference}>
+            ${!current ? html`<option value=${S.d.startedFrom} selected disabled>${S.looking.size ? 'Loading reference…' : S.d.startedFrom ? 'Saved reference (unavailable)' : 'Choose a Safe'}</option>` : nothing}
+            ${references.map(f => html`<option value=${keyOf(f)} .selected=${keyOf(f) === S.d.startedFrom}>${networkName(f.chainId)} · ${short(f.safe)} · ${fmt([f.state!.threshold, f.state!.owners.length])}${f.selected ? '' : ' (excluded)'}</option>`)}
+          </select>${icon('down')}
+        </span>
+      </div>
+      <label class="check">
+        <span class="field-name">Threshold</span>
+        <span class="select"><select aria-label="Threshold" aria-invalid=${!!threshold} aria-describedby=${threshold ? 'threshold-error' : nothing}
+          @change=${(e: any) => { S.d.threshold = Number(e.target.value); changed() }}>
+          ${Array.from({ length: Math.max(t.owners.length, t.threshold) }, (_, i) => html`<option .selected=${i + 1 === t.threshold} value=${i + 1} ?disabled=${i >= t.owners.length}>${i + 1} of ${t.owners.length}</option>`)}
+        </select>${icon('down')}</span>
+      </label>
     </div>
-    <div class="owners">${S.d.owners.map((r, i) => r.from ? html`<div class="owner">
-        <span>${addr(r.from, {}, r.to === null ? 'mono gone' : 'mono')}</span>
-        ${r.to === r.from ? html`<span></span><span class="actions"><button class="ghost" @click=${() => set(i, { to: '', at: Date.now() })}>Swap</button><button class="ghost" @click=${() => set(i, { to: null })}>Remove</button></span>`
-        : r.to === null ? html`<span></span><span class="actions"><button class="ghost" @click=${() => set(i, { to: r.from, at: undefined })}>Undo</button></span>`
-        : html`<span class="swap"><span class="muted">→</span><input class="mono" placeholder="New owner (0x… or name.eth)" .value=${live(r.to)} @input=${(ev: any) => { r.to = ev.target.value; changed() }}></span><span class="actions"><button class="ghost" @click=${() => set(i, { to: r.from, at: undefined })}>Undo</button></span>`}
-      </div>` : html`<div class="owner">
-        <span class="swap add"><span class="good" aria-hidden="true">+</span><input class="mono" placeholder="Address to add (0x… or name.eth)" aria-label="Owner to add" .value=${live(r.to ?? '')} @input=${(ev: any) => { r.to = ev.target.value; changed() }}></span>
-        <span class="actions"><button class="ghost" aria-label="Don't add" @click=${() => { S.d.owners.splice(i, 1); changed() }}>✕</button></span>
-      </div>`)}
-    </div>
-    <div class="row">
-      <button class="ghost" @click=${() => { S.d.owners.push({ to: '' }); changed() }}>+ Add owner</button>
-      <span class="grow"></span>
-      <label class="check">Threshold <span class="select"><select aria-label="Threshold" @change=${(e: any) => { S.d.threshold = Number(e.target.value); changed() }}>
-        ${Array.from({ length: Math.max(t.owners.length, t.threshold) }, (_, i) => html`<option .selected=${i + 1 === t.threshold} value=${i + 1}>${i + 1}</option>`)}
-      </select></span> of ${t.owners.length}</label>
+    ${threshold ? html`<div role="status" id="threshold-error" class="small bad threshold-error">${threshold}</div>` : nothing}
+    ${S.previousTarget ? html`<div class="undo-reference row small" role="status"><span class="grow">Owners and threshold updated</span>
+      <button class="ghost text-btn" @click=${() => { Object.assign(S.d, S.previousTarget); changed(); focusAfterRender('[aria-label="Reference Safe"]') }}>${icon('undo')}Undo</button></div>` : nothing}
+    <div class="roster">
+      <div class="title-row"><h2>Owners <span class="total">${t.owners.length}</span></h2>
+        <button class="ghost text-btn add-owner" @click=${add}>${icon('plus')}Add owner</button></div>
+      <div class="owners">${S.d.owners.map(row)}</div>
     </div>`
 }
 
@@ -1922,29 +2281,32 @@ const PAYLOAD_TIP = `Transaction Builder JSON, as Safe{Wallet}'s Transaction Bui
 To make one, open Transaction Builder from New transaction in Safe{Wallet}, add the calls, and download the batch. A script can write the same file.`
 const PAYLOAD_GUIDE = { href: 'https://help.safe.global/en/articles/40841-transaction-builder', text: 'Transaction Builder guide ↗' }
 
-/** Build transaction's third row: what to repeat on every Safe. */
+/** The payload to repeat on each selected Safe. */
 function replicateEditor() {
   // A Safe{Wallet} link is looked up in the Safe service: a link or on-chain draft takes Transaction Builder JSON.
   const service = S.d.signing === 'service'
   const placeholder = service ? 'Safe{Wallet} transaction link, or Transaction Builder JSON' : 'Transaction Builder JSON'
   return html`
-    <span class="choice-label payload-label">Payload${info(PAYLOAD_TIP, PAYLOAD_GUIDE)}</span>
+    <div class="title-row">
+      <h2 class="choice-label payload-label">Payload${info(PAYLOAD_TIP, PAYLOAD_GUIDE)}</h2>
+      <button class="ghost text-btn" @click=${() => chooseFile('json')}>${icon('upload')}Import JSON</button>
+    </div>
     <div class="payload">
-      <textarea rows="3" spellcheck="false" aria-label="Transaction to copy" placeholder=${placeholder}
-        .value=${live(S.d.source)} @input=${(e: any) => { S.d.source = e.target.value; S.lines = ''; edited(); loadSource() }}></textarea>
-      ${S.lines ? html`<div class="small good">✓ ${S.sourceNote}</div>` : nothing}
+      <textarea rows="6" spellcheck="false" autocapitalize="off" aria-label="Transaction to copy" placeholder=${placeholder}
+        .value=${live(S.d.source)} @input=${(e: any) => setSource(e.target.value)}></textarea>
+      ${S.lines ? html`<div class="small good" role="status">${icon('check')} ${S.sourceNote}</div>` : nothing}
     </div>`
 }
 
 /** Who's named, then where: "not on" the few chains it's missing from (amber, like a drifted chain), or "only on" the few it's on. */
 function proposerCoverage(r: ProposerRow) {
-  if (!r.missing.length) return nothing
+  if (!r.missing.length) return html`<span class="where muted small">On ${plural(r.on.length, 'Safe')}</span>`
   // With more than one Safe address, a chain can appear twice: its tooltip says which Safe.
   const of = new Set(withService().map(f => f.safe)).size > 1 ? (f: Found) => ` of ${short(f.safe)}` : () => ''
   const chips = (list: Found[], cls: string, tip: (f: Found) => string) => list.map(f => html`<span class=${cls} data-tip=${tip(f)}>${logo(f.chainId)}${chainOf(f.chainId)?.short ?? f.chainId}</span>`)
   return r.on.length < r.missing.length
-    ? html`<span class="where"><span class="muted small">only on</span>${chips(r.on, 'chip', f => `A proposer${of(f)} on ${chainName(f.chainId)}`)}</span>`
-    : html`<span class="where"><span class="muted small">not on</span>${chips(r.missing, 'chip missing', f => `Not a proposer${of(f)} on ${chainName(f.chainId)}${S.account && !owns(f, S.account) ? ", and you're not an owner there" : ''}`)}</span>`
+    ? html`<span class="where"><span class="muted small">Only on</span>${chips(r.on, 'chip', f => `A proposer${of(f)} on ${chainName(f.chainId)}`)}</span>`
+    : html`<span class="where"><span class="muted small">Missing on</span>${chips(r.missing, 'chip missing', f => `Not a proposer${of(f)} on ${chainName(f.chainId)}${S.account && !owns(f, S.account) ? ", and you're not an owner there" : ''}`)}</span>`
 }
 
 /**
@@ -1954,12 +2316,12 @@ function proposerCoverage(r: ProposerRow) {
 function proposerSafes() {
   const chip = (f: Found) => {
     const name = html`${logo(f.chainId)}${chainOf(f.chainId)?.short ?? f.chainId}`
-    if (f.error) return html`<button class="pick unreachable" data-tip=${`Couldn't read this Safe: ${f.error}. Click to try again.`} @click=${() => readOne(f)}>${name} ↻</button>`
+    if (f.error) return html`<button class="pick unreachable" data-tip=${`Couldn't read this Safe: ${f.error}. Click to try again.`} @click=${() => readOne(f)}>${name}${icon('refresh')}</button>`
     if (!f.state) return html`<span class="chip" data-tip=${`Reading ${chainName(f.chainId)}…`}><i class="spin"></i> ${chainOf(f.chainId)?.short ?? f.chainId}</span>`
     if (!svc.serviceUrl(f.chainId)) return html`<span class="chip off" data-tip=${`${chainName(f.chainId)} has no Safe service, so no proposers`}>${name}</span>`
     return html`<span class="chip" data-tip=${`${chainName(f.chainId)}, ${fmt([f.state.threshold, f.state.owners.length])}`}>${name}</span>`
   }
-  return html`<div class="p-safes">${[...new Set(S.pSafes.map(f => f.safe))].map(safe => html`<div class="spaced">${addr(safe, {})}<span class="chips">${S.pSafes.filter(f => f.safe === safe).map(chip)}</span></div>`)}</div>`
+  return html`<div class="p-safes">${[...new Set(S.pSafes.map(f => f.safe))].map(safe => html`<div class="spaced"><span class="person">${avatar(safe)}${addr(safe, {})}</span><span class="chips">${S.pSafes.filter(f => f.safe === safe).map(chip)}</span></div>`)}</div>`
 }
 
 /**
@@ -1972,31 +2334,41 @@ function proposersEditor(rows: ProposerRow[]) {
   const failed = safes.filter(f => S.proposers[keyOf(f)]?.error), total = S.pSafes.filter(f => svc.serviceUrl(f.chainId) && !f.error).length
   const by = (r: ProposerRow) => `Added by ${r.by.map(a => (eq(a, S.account) ? 'you' : short(a))).join(', ')}`
   const typedText = S.newProposer.address.trim(), delegate = typedProposer()
-  const enter = (e: KeyboardEvent) => { if (e.key === 'Enter') enterProposer(true) }
+  const commit = () => {
+    if (delegate && !S.newProposer.label.trim()) return focusAfterRender('[aria-label="Its label"]')
+    enterProposer(true); focusAfterRender('[aria-label="Proposer to add"]')
+  }
+  const enter = (e: KeyboardEvent) => { if (e.key === 'Enter' && !e.isComposing && !busy) commit() }
+  if (!S.pSafes.some(f => svc.serviceUrl(f.chainId))) return html`<p class="notice">None of these chains has a Safe service for managing proposers.</p>`
   return html`
-    <div class="owners">${rows.map(r => html`<div class="owner proposer">
-        <span class="who-addr">${addr(r.delegate, {}, r.change === 'remove' ? 'mono gone' : 'mono')}</span>
-        <span class="who"><span class=${r.change === 'remove' ? 'muted' : ''} data-tip=${r.by.length ? by(r) : nothing}>${r.label || html`<span class="muted">No label</span>`}</span></span>
-        ${r.change === 'add' ? html`<span class="where good small">adding to ${plural(r.missing.length, 'Safe')}</span>`
-        : r.change === 'remove' ? html`<span class="where bad small">removing from ${plural(r.on.length, 'Safe')}</span>`
-        : proposerCoverage(r)}
-        <span class="actions">${r.change ? html`<button class="ghost" ?disabled=${busy} @click=${() => markProposer(r)}>Undo</button>` : html`
-          ${r.missing.length ? html`<button class="ghost" ?disabled=${busy} @click=${() => markProposer(r, 'add')}>Add to ${r.missing.length}</button>` : nothing}
-          <button class="ghost" ?disabled=${busy} @click=${() => markProposer(r, 'remove')}>Remove</button>`}</span>
-      </div>`)}
-      <div class="owner adding">
-        <span class="swap add"><span class="good" aria-hidden="true">+</span>
-          <input class="mono" spellcheck="false" placeholder="Proposer address, 0x…" aria-label="Proposer to add" .value=${live(S.newProposer.address)} @input=${(e: any) => { S.newProposer.address = e.target.value; enterProposer() }} @keydown=${enter}>
-          <input class="label-input" maxlength="50" placeholder="Label" aria-label="Its label" .value=${live(S.newProposer.label)} @input=${(e: any) => { S.newProposer.label = e.target.value; enterProposer() }} @keydown=${enter}>
-        </span>
-        <span class="actions"><button class="ghost" ?disabled=${!typedAdd() || busy} @click=${() => enterProposer(true)}>Add</button></span>
+    <div class="roster">
+      <div class="title-row"><h2>Proposers <span class="total">${rows.length}</span></h2>
+        ${unread.length ? busyLine(`Reading proposers on ${total - unread.length} of ${total} Safes`)
+        : !rows.length && !failed.length && safes.length ? html`<span class="small muted">No proposers yet</span>` : nothing}
       </div>
+      <div class="owners">${rows.map(r => html`<div class="owner proposer">
+        <span class="person who-addr">${avatar(r.delegate)}${addr(r.delegate, {}, r.change === 'remove' ? 'mono gone' : 'mono')}</span>
+        <span class="who"><span class=${r.change === 'remove' ? 'muted' : ''} data-tip=${r.by.length ? by(r) : nothing}>${r.label || html`<span class="muted">No label</span>`}</span></span>
+        ${r.change === 'add' ? html`<span class="where good small">${icon('plus')}Adding to ${plural(r.missing.length, 'Safe')}</span>`
+        : r.change === 'remove' ? html`<span class="where bad small">${icon('minus')}Removing from ${plural(r.on.length, 'Safe')}</span>`
+        : proposerCoverage(r)}
+        <span class="actions">${r.change ? html`<button class="ghost" ?disabled=${busy} @click=${() => markProposer(r)}>${icon('undo')}Undo</button>` : html`
+          ${r.missing.length ? html`<button class="ghost" ?disabled=${busy} @click=${() => markProposer(r, 'add')}>${icon('plus')}Add to ${r.missing.length}</button>` : nothing}
+          <button class="ghost danger" aria-label=${`Remove ${short(r.delegate)}`} ?disabled=${busy} @click=${() => markProposer(r, 'remove')}>${icon('trash')}<span>Remove</span></button>`}</span>
+      </div>`)}
+      </div>
+      <div class="adding">
+        <span class="address-entry"><input class="mono" ?disabled=${busy} spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="Proposer address, 0x…" aria-label="Proposer to add" aria-invalid=${!!typedText && !delegate}
+          .value=${live(S.newProposer.address)} @input=${(e: any) => { S.newProposer.address = e.target.value; enterProposer() }} @keydown=${enter}>
+          ${addressText(delegate)}</span>
+        <input class="label-input" ?disabled=${busy} maxlength="50" placeholder="Label" aria-label="Its label"
+          .value=${live(S.newProposer.label)} @input=${(e: any) => { S.newProposer.label = e.target.value; enterProposer() }} @keydown=${enter}>
+        <button ?disabled=${!typedAdd() || busy} @click=${commit}>${icon('plus')}Add</button>
+      </div>
+      ${typedText && !delegate ? html`<div class="small bad" role="status">Enter a complete 0x address.</div>` : nothing}
+      ${delegate && rows.some(r => eq(r.delegate, delegate)) ? html`<div class="small muted" role="status">Already in the proposer list.</div>` : nothing}
     </div>
-    ${typedText && !delegate ? html`<div class="small bad">Not an address</div>` : nothing}
-    ${delegate && rows.some(r => eq(r.delegate, delegate)) ? html`<div class="small muted">Already a proposer on every Safe</div>` : nothing}
-    ${unread.length ? busyLine(`Reading proposers on ${total - unread.length} of ${total} Safes`)
-    : !rows.length && !failed.length && safes.length ? html`<div class="small muted">No proposers yet</div>` : nothing}
-    ${failed.length ? html`<div class="chips">${failed.map(f => html`<button class="pick unreachable" data-tip=${`Couldn't read its proposers: ${S.proposers[keyOf(f)]?.error}. Click to try again.`} @click=${() => readProposers(f)}>${logo(f.chainId)}${chainOf(f.chainId)?.short ?? f.chainId} ↻</button>`)}</div>` : nothing}`
+    ${failed.length ? html`<div class="chips">${failed.map(f => html`<button class="pick unreachable" data-tip=${`Couldn't read its proposers: ${S.proposers[keyOf(f)]?.error}. Click to try again.`} @click=${() => readProposers(f)}>${logo(f.chainId)}${chainOf(f.chainId)?.short ?? f.chainId}${icon('refresh')}</button>`)}</div>` : nothing}`
 }
 
 /** Makes the changes: needs a wallet that can make some of them, and every Safe read. Nothing to do, nothing shown. */
@@ -2025,21 +2397,36 @@ function stageBar(stage: Stage, proposers = false) {
     const n = (i + 1) as Stage
     return html`${i ? html`<span class=${`stage-line ${n <= stage ? 'done' : ''}`}></span>` : nothing}
       <button class=${`stage ${n === stage ? 'on' : n < stage ? 'done' : ''}`} aria-current=${n === stage ? 'step' : nothing}
-        ?disabled=${proposers ? n > stage : n > stage && !reachable(n)} @click=${() => n !== stage && (proposers ? leaveProposers(1) : goTo(n))}><span class="stage-n">${n}</span>${label}</button>`
+        ?disabled=${proposers ? n > stage : n > stage && !reachable(n)} @click=${() => n !== stage && (proposers ? leaveProposers(1) : goTo(n))}><span class="stage-n"><span>${n}</span>${n < stage ? icon('check') : nothing}</span>${label}</button>`
   })}</nav>`
 }
-const footer = (back: Stage | 0, next: TemplateResult) =>
-  html`<div class="footer">${back ? html`<button class="ghost" @click=${() => goTo(back)}>← Back</button>` : nothing}<span class="grow"></span>${next}</div>`
-const errorList = () => (S.errors.length ? html`<div class="errors">${S.errors.map(e => html`<div>${e}</div>`)}</div>` : nothing)
+const footer = (back: 1 | 2, next: TemplateResult) =>
+  html`<div class="footer"><button class="ghost back" @click=${() => goTo(back)}>← Back</button><span class="grow"></span>${next}</div>`
+const errorList = () => (S.errors.length ? html`<div class="errors" role="alert">${S.errors.map(e => html`<div>${e}</div>`)}</div>` : nothing)
 
+const initial = () => S.d.safes.length === 1 && !S.found.some(f => f.state)
 function safeStage() {
-  const n = selected().length
-  return html`<section class="card">
+  const n = selected().length, welcome = initial()
+  return html`<section class=${`card discovery ${welcome ? 'welcome' : ''} ${S.looking.size ? 'scanning' : ''}`}>
+    ${welcome ? html`<div class="intro">
+      ${networkMap}
+      <h1 tabindex="-1">Find your Safe</h1>
+      <p class="muted">Manage owners, proposers and transactions across ${networks().length} chains.</p>
+    </div>` : html`<div class="title-row">
+      <h1 tabindex="-1">Select Safes</h1>
+      <div class="row discovery-tools">
+        <button class="ghost icon-btn" aria-label="Import batch" data-tip="Import batch" @click=${() => chooseFile('batch')}>${icon('upload')}</button>
+        <button class="ghost text-btn" ?disabled=${searching()} @click=${lookupAll}>${icon('refresh')}Rescan</button>
+      </div>
+    </div>`}
     ${safesBody()}
     ${errorList()}
-    ${footer(0, html`
-      ${!n && S.looking.size ? waitButton('Searching every chain…')
-      : html`<button class="primary" ?disabled=${!n} @click=${() => goTo(2)}>Continue${n ? ` with ${plural(n, 'Safe')}` : ''}</button>`}`)}
+    ${welcome ? html`<div class="import-line"><button class="ghost" data-tip="Open a saved Safe Sync link or drop its file here" @click=${() => chooseFile('batch')}>${icon('upload')}Import batch</button></div>`
+    : html`<div class="footer">
+      <button class="ghost add-address" @click=${addSafe}>${icon('plus')}Another address</button>
+      <span class="grow"></span>
+      <button class="primary" ?disabled=${!canContinue()} @click=${() => goTo(2)}><span>Continue${n ? html`<span class="continue-count"> with ${plural(n, 'Safe')}</span>` : nothing}</span>${icon('submit')}</button>
+    </div>`}
   </section>`
 }
 
@@ -2054,7 +2441,7 @@ function leaveProposers(stage: 1 | 2, mode?: Draft['mode']) {
   const out = new Set(S.d.excluded.map(lower))
   const same = S.pSafes.every(f => mine.has(lower(f.safe)) && !out.has(lower(keyOf(f))))
   const changed = !same || (mode && mode !== S.d.mode)
-  if (!same) { S.d = asDraft({ ...onlyOn(S.pSafes), mode: S.d.mode, signing: S.d.signing }); S.found = []; S.lines = ''; S.sourceNote = '' }
+  if (!same) { S.looking.clear(); S.previousTarget = null; S.ownerCheck = false; S.d = asDraft({ ...onlyOn(S.pSafes), mode: S.d.mode, signing: S.d.signing }); S.found = []; S.lines = ''; S.sourceNote = '' }
   if (mode) S.d.mode = mode
   S.errors = []
   if (changed) edited()
@@ -2067,19 +2454,19 @@ function leaveProposers(stage: 1 | 2, mode?: Draft['mode']) {
  */
 function proposersView() {
   const tip = changes().add.length || S.pChanges.remove.length ? 'This page with these Safes and changes, for an owner to open' : 'This page with these Safes, for an owner to open'
-  return html`<section class="card">
+  return html`<section class="card action-card proposers-card">
     ${choicesView()}
-    ${S.pErrors.length ? html`<div class="errors">${S.pErrors.map(e => html`<div>${e}</div>`)}</div>` : nothing}
+    ${S.pErrors.length ? html`<div class="errors" role="alert">${S.pErrors.map(e => html`<div>${e}</div>`)}</div>` : nothing}
     ${proposerSafes()}
     ${S.pSafes.length ? proposersEditor(pageRows()) : nothing}
     ${errorList()}
-    <div class="footer"><button class="ghost" @click=${() => leaveProposers(1)}>← Back</button><span class="grow"></span>
-      <button class="ghost" data-tip=${tip} @click=${() => copyProposersLink()}>${S.copied === 'yes' ? 'Copied ✓' : S.copied === 'failed' ? "Couldn't copy" : 'Copy link'}</button>
+    <div class="footer"><button class="ghost back" @click=${() => leaveProposers(1)}>← Back</button><span class="grow"></span>
+      <button data-tip=${tip} @click=${copyProposersLink}>${icon('link')}${S.copied === 'yes' ? 'Copied ✓' : S.copied === 'failed' ? "Couldn't copy" : 'Copy link'}</button>
       ${S.pSafes.length ? proposerAction() : nothing}</div>
   </section>`
 }
 function copyProposersLink() {
-  navigator.clipboard.writeText(proposersLink(S.pSafes, changes())).then(() => { S.copied = 'yes' }, () => { S.copied = 'failed' }).finally(() => {
+  Promise.resolve().then(() => navigator.clipboard.writeText(proposersLink(S.pSafes, changes()))).then(() => { S.copied = 'yes' }, () => { S.copied = 'failed' }).finally(() => {
     update(); setTimeout(() => { S.copied = ''; update() }, 1500)
   })
 }
@@ -2097,6 +2484,7 @@ const SIGNING_TEXT: Record<Signing, { label: string; about: string; status: stri
     about: "Each signer sends an approveHash transaction to each Safe and pays its gas. Approvals are public and stay on-chain, so anyone can count them. Nothing goes to the Safe service.",
     signer: 'Each approval is public and costs gas. Safe Sync reads approvals directly from the Safe.' },
 }
+const how = (m: Signing) => icon(m === 'service' ? 'cloud' : m === 'link' ? 'lock' : 'cube')
 const NONCE_TIP = "Each Safe's on-chain nonce is used. Without the Safe service, what's queued isn't checked: agree on nonces with the other owners."
 const PROPOSERS_TIP = 'Proposers live in the Safe API: an owner adds or removes one with a signature, no transaction'
 
@@ -2108,8 +2496,7 @@ const PROPOSERS_TIP = 'Proposers live in the Safe API: an owner adds or removes 
  * The way signatures are collected is chosen once, before Review builds anything: Back from Review changes it, and
  * Review builds again.
  */
-/** Action's choices, a label beside each row; Build transaction adds its payload as a third (`more`). */
-function choicesView(more?: TemplateResult) {
+function choicesView() {
   const proposers = S.mode === 'proposers'
   const pick = (m: Draft['mode']) => {
     if (proposers) return leaveProposers(2, m)
@@ -2125,32 +2512,39 @@ function choicesView(more?: TemplateResult) {
     restoreSource()
   }
   const on = (yes: boolean) => (yes ? 'seg on' : 'seg')
-  const mode = (m: Draft['mode'], label: string) => html`<button class=${on(!proposers && S.d.mode === m)} aria-pressed=${!proposers && S.d.mode === m} @click=${() => pick(m)}>${shareIcon(m === 'owners' ? 'owners' : 'braces')}${label}</button>`
-  const how = (m: Signing) => shareIcon(m === 'service' ? 'cloud' : m === 'link' ? 'lock' : 'cube')
+  const mode = (m: Draft['mode'], label: string) => html`<button class=${on(!proposers && S.d.mode === m)} aria-pressed=${!proposers && S.d.mode === m} @click=${() => pick(m)}>${icon(m === 'owners' ? 'owners' : 'braces')}<span>${label}</span></button>`
   const link = proposersLink(selected())
   const toProposers = (e: MouseEvent) => {
     if (e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return // a new tab or window opens the link as it is
     e.preventDefault(); history.pushState({ proposers: true }, '', link); route()
   }
-  return html`<div class="choices">
+  const scope = proposers ? S.pSafes : selected()
+  return html`<div class="title-row">
+    <h1 tabindex="-1">Configure action</h1>
+    <span class="scope" data-tip=${scope.map(f => networkName(f.chainId)).join(', ')}>
+      <span class="logos">${[...new Set(scope.map(f => f.chainId))].slice(0, 4).map(logo)}</span>
+      ${S.looking.size && !proposers ? busyLine('Loading Safes…') : plural(scope.length, 'Safe')}
+    </span>
+  </div>
+  <div class="choices">
     <span class="choice-label">Type</span>
     <span class="segs" role="group" aria-label="Type">${mode('owners', 'Manage owners')}${proposers
-      ? html`<button class="seg on" aria-pressed="true">${shareIcon('proposers')}Manage proposers</button>`
-      : html`<a class="button seg" href=${link} @click=${toProposers}>${shareIcon('proposers')}Manage proposers</a>`}${mode('replicate', 'Build transaction')}</span>
-    <span class="choice-label">Signature collection</span>
+      ? html`<button class="seg on" aria-pressed="true">${icon('proposers')}<span>Manage proposers</span></button>`
+      : html`<a class="button seg" href=${link} @click=${toProposers}>${icon('proposers')}<span>Manage proposers</span></a>`}${mode('replicate', 'Build transaction')}</span>
+    <span class="choice-label">Signature collection${proposers ? info(PROPOSERS_TIP) : nothing}</span>
     <span class="segs signing" role="group" aria-label="Signature collection" data-tip=${proposers ? PROPOSERS_TIP : nothing}>${SIGNINGS.map(m => proposers
-      ? html`<button class=${on(m === 'service')} aria-pressed=${m === 'service'} ?disabled=${m !== 'service'}>${how(m)}${SIGNING_TEXT[m].label}</button>`
-      : html`<button class=${on(S.d.signing === m)} aria-pressed=${S.d.signing === m} data-tip=${SIGNING_TEXT[m].about} @click=${() => set(m)}>${how(m)}${SIGNING_TEXT[m].label}</button>`)}</span>
-    ${more ?? nothing}
+      ? html`<button class=${on(m === 'service')} aria-pressed=${m === 'service'} ?disabled=${m !== 'service'}>${how(m)}<span>${SIGNING_TEXT[m].label}</span></button>`
+      : html`<button class=${on(S.d.signing === m)} aria-pressed=${S.d.signing === m} data-tip=${SIGNING_TEXT[m].about} @click=${() => set(m)}>${how(m)}<span>${SIGNING_TEXT[m].label}</span></button>`)}</span>
   </div>`
 }
 
 function changeStage() {
-  return html`<section class="card">
-    ${S.d.mode === 'owners' ? html`${choicesView()}${ownersEditor()}` : choicesView(replicateEditor())}
+  return html`<section class="card action-card">
+    ${choicesView()}
+    ${S.d.mode === 'owners' ? ownersEditor() : replicateEditor()}
     ${errorList()}
-    ${footer(1, S.d.mode === 'replicate' && S.loadingSource ? waitButton('Loading the transaction…')
-      : html`<button class="primary" ?disabled=${S.d.mode === 'replicate' && !S.lines} @click=${() => goTo(3)}>Review ${plural(selected().length, 'Safe')}</button>`)}
+    ${footer(1, S.looking.size ? waitButton('Checking Safes…') : S.d.mode === 'replicate' && S.loadingSource ? waitButton('Loading the transaction…')
+      : html`<button class="primary" ?disabled=${S.d.mode === 'replicate' && !S.lines} @click=${() => goTo(3)}>Review ${plural(selected().length, 'Safe')}${icon('submit')}</button>`)}
   </section>`
 }
 
@@ -2207,61 +2601,91 @@ function queueBar(flagged: Prep[]) {
   }
   return [...kinds].map(([text, safes]) => {
     const all = [...safes], out = all.filter(([p, qs]) => qs.some(q => q.nonce === p.tx!.nonce))
-    return html`<div class="row queue-bar"><span class="grow">Queued on ${plural(all.length, 'Safe')}: <b>${text}</b></span><span class="segs">
-      <button class=${out.length ? 'seg' : 'seg on'} @click=${() => out.forEach(([p]) => chooseNonce(p, 'after'))}>Keep</button>
-      <button class=${out.length === all.length ? 'seg on' : 'seg'} @click=${() => all.filter(x => !out.includes(x)).forEach(([p, qs]) => chooseNonce(p, qs[0].safeTxHash))}>Replace</button>
+    return html`<div class="row queue-bar"><span class="grow">Queued on ${plural(all.length, 'Safe')}: <b>${text}</b></span><span class="segs mini" role="group" aria-label=${`Queued ${text}`}>
+      <button aria-pressed=${!out.length} class=${out.length ? 'seg' : 'seg on'} @click=${() => out.forEach(([p]) => chooseNonce(p, 'after'))}>Keep</button>
+      <button aria-pressed=${out.length === all.length} class=${out.length === all.length ? 'seg on' : 'seg'} @click=${() => all.filter(x => !out.includes(x)).forEach(([p, qs]) => chooseNonce(p, qs[0].safeTxHash))}>Replace</button>
     </span></div>`
   })
 }
 
-function reviewStage() {
-  const by = (k: string) => S.prepared.filter(p => prepKind(p) === k)
-  const ready = by('ready'), synced = by('synced'), attention = by('attention'), loading = by('loading')
-  const labels = Object.fromEntries(Object.entries(S.names).map(([n, a]) => [a.toLowerCase(), n]))
-  const flagged = S.prepared.filter(queuedAhead), viaService = S.d.signing === 'service'
-  return html`<section class="card">
-    ${!S.prepared.length ? html`<div class="muted">${S.preparing || S.looking.size ? 'Checking every Safe…' : ''}</div>` : html`
-    <div class="summary">
-      <span>${ready.length} ready to sign</span>
-      ${synced.length ? html`<span class="muted">${synced.length} already in sync</span>` : nothing}
-      ${attention.length ? html`<span class="bad">${attention.length} need${attention.length === 1 ? 's' : ''} attention</span>` : nothing}
-      ${loading.length ? html`<span class="muted">${loading.length} checking…</span>` : nothing}
-      <span class="review-method small"><span class="muted">Signature collection</span>
-        <b>${SIGNING_TEXT[S.d.signing].label}</b>${S.d.signing === 'onchain' ? html`<span class="muted"> · gas required</span>` : nothing}${viaService ? nothing : info(NONCE_TIP)}</span>
+const networkCell = (id: number) => html`<span class="chain-name" data-tip=${`${chainName(id)} · ID ${id}`}>${logo(id)}${networkName(id)}</span>`
+const columns = (status: string) => html`<thead><tr>
+  <th scope="col"><span class="sr-only">Status</span></th><th scope="col">Network</th><th scope="col">Safe</th>
+  <th scope="col">${status}</th><th scope="col"><span class="sr-only">Actions</span></th>
+</tr></thead>`
+const nonceText = (nonce: number) => html`<span class="muted mono nonce" data-tip="The Safe nonce this transaction is signed for">nonce ${nonce}</span>`
+
+function preparationRow(p: Prep, i: number, labels: Record<string, string>) {
+  const k = prepKind(p), key = keyOf(p), open = !!p.tx && S.open.has(key)
+  const toggle = () => { if (!p.tx) return; open ? S.open.delete(key) : S.open.add(key); update() }
+  const queued = queuedAhead(p)
+  return html`<tr class=${p.tx ? 'click' : ''} @click=${toggle}>
+    <td class="ico-cell">${k === 'ready' ? mark('prepared', 'Ready for signatures', '✓') : k === 'synced' ? mark('idle', 'Already in sync', '–')
+      : k === 'attention' ? mark('warn', p.error ?? 'Needs attention', '!') : mark('load', 'Checking this Safe…')}</td>
+    <td>${networkCell(p.chainId)}</td>
+    <td><span class="safe-cell">${safeAddr(p.chainId, p.safe, labels, S.d.signing === 'service')}
+      ${queued ? nonceSelect(p) : p.tx ? nonceText(p.tx.nonce) : nothing}
+    </span></td>
+    <td class="grow-cell small">
+      ${p.error ? html`<span class="bad">${p.error}</span> <button class="ghost retry" aria-label="Try again" data-tip="Try again"
+        @click=${(e: Event) => { e.stopPropagation(); retryPrepare(i) }}>${icon('refresh')}</button>`
+      : k === 'loading' ? html`<span class="muted">Checking…</span>`
+      : k === 'synced' ? html`<span class="muted">Already in sync</span>`
+      : html`${queued ? queueView(p) : p.same ? html`<span class="muted">Already queued · signatures included</span>`
+          : p.sim?.ok ? html`<span class="good" data-tip=${`Estimated gas · ${p.sim.gas.toLocaleString('en-US')}`}>Simulated</span>` : nothing}
+        ${p.sim && !p.sim.ok && !p.sim.definite ? html`<div class="warn">${p.sim.error}</div>` : nothing}`}
+      ${p.notes.length ? html`<div class=${p.notes.some(x => x.startsWith('⚠')) ? 'warn' : 'muted'}>${p.notes.join(' · ')}</div>` : nothing}
+    </td>
+    <td class="row-actions">${p.tx ? disclose(open, `Details for ${chainName(p.chainId)}`, toggle) : nothing}</td>
+  </tr>
+  ${open ? html`<tr class="details"><td colspan="5">
+    ${actionsView(p.tx!, labels, k !== 'ready')}
+    <div class="kv">
+      <span>Safe</span>${copyable(p.safe, 'Copy address')}
+      <span>Nonce</span><span class="mono">${p.tx!.nonce}</span>
+      ${p.hash ? html`<span>safeTxHash</span>${copyable(p.hash, 'Copy safeTxHash')}` : nothing}
     </div>
+  </td></tr>` : nothing}`
+}
+
+function reviewStage() {
+  const count = (k: string) => S.prepared.filter(p => prepKind(p) === k).length
+  const ready = S.prepared.filter(p => prepKind(p) === 'ready'), synced = count('synced'), attention = count('attention'), loading = count('loading')
+  const labels = Object.fromEntries(Object.entries(S.names).map(([n, a]) => [a.toLowerCase(), n]))
+  const flagged = S.prepared.filter(queuedAhead), mode = S.d.signing, viaService = mode === 'service'
+  const long = S.link.length > MAX_MESSAGE, checking = S.preparing || S.looking.size || loading
+  return html`<section class="card review-card">
+    <div class="title-row">
+      <h1 tabindex="-1">Review batch</h1>
+      <span class="review-method small">${how(mode)}<b>${SIGNING_TEXT[mode].label}</b>
+        ${mode === 'onchain' ? html`<span class="muted">· gas required</span>` : nothing}${viaService ? nothing : info(NONCE_TIP)}</span>
+    </div>
+    ${S.prepared.length ? html`<div class="summary" role="status">
+      ${ready.length ? html`<span class="good">${icon('check')}${ready.length} ready to sign</span>` : nothing}
+      ${synced ? html`<span class=${synced === S.prepared.length ? 'good' : 'muted'}>${icon(synced === S.prepared.length ? 'check' : 'minus')}${synced} already in sync</span>` : nothing}
+      ${attention ? html`<span class="bad">${icon('alert')}${attention} need${attention === 1 ? 's' : ''} attention</span>` : nothing}
+      ${loading ? busyLine(`${loading} checking…`) : nothing}
+    </div>` : nothing}
     ${ready.length ? reviewView(ready.map(p => p.tx!), labels) : nothing}
     ${flagged.length > 1 ? queueBar(flagged) : nothing}
-    <div class="scroll"><table class="list"><tbody>${S.prepared.map((p, i) => {
-      const k = prepKind(p), notes = p.notes
-      const key = keyOf(p), open = !!p.tx && S.open.has(key)
-      const toggle = () => { if (!p.tx) return; open ? S.open.delete(key) : S.open.add(key); update() }
-      return html`<tr class=${p.tx ? 'click' : ''} @click=${toggle}>
-        <td class="ico-cell">${k === 'ready' ? mark('todo', 'Needs signatures') : k === 'synced' ? mark('idle', 'Already in sync', '–') : k === 'attention' ? mark('warn', p.error ?? 'Needs attention', '!') : mark('load', 'Checking this Safe…')}</td>
-        <td>${chainChip(p.chainId)}</td>
-        <td>${safeAddr(p.chainId, p.safe, labels)}</td>
-        <td class="grow-cell small">
-          ${queuedAhead(p) ? html`${nonceSelect(p)}${queueView(p)}` : nothing}
-          ${!viaService && p.tx && !p.error ? html`<span class="muted mono" data-tip="The Safe's nonce on-chain now">nonce ${p.tx.nonce}</span>` : nothing}
-          ${p.error ? html`<span class="bad">${p.error}</span> <button class="ghost retry" aria-label="Try again" @click=${(e: Event) => { e.stopPropagation(); retryPrepare(i) }}>↻</button>` : nothing}
-          ${p.same ? html`<span class="muted">already queued; its signatures count</span>` : nothing}
-          ${p.sim && !p.sim.ok && !p.sim.definite ? html`<span class="warn">${p.sim.error}</span>` : nothing}
-          ${notes.length ? html`<span class=${notes.some(x => x.startsWith('⚠')) ? 'warn' : 'muted'}>${notes.join('; ')}</span>` : nothing}
-        </td>
-        <td>${p.tx ? disclose(open, `Details for ${chainName(p.chainId)}`, toggle) : nothing}</td>
-      </tr>
-      ${open ? html`<tr class="details"><td></td><td colspan="4">
-        ${actionsView(p.tx!, labels, k !== 'ready')}
-      </td></tr>` : nothing}`
-    })}</tbody></table></div>
-    `}
-    ${S.link ? html`<input readonly class="mono small" aria-label="Signing link" .value=${live(S.link)} @focus=${(e: any) => e.target.select()}>` : nothing}
+    ${S.prepared.length ? html`<div class="scroll"><table class="list transactions" aria-label="Checks by Safe">
+      ${columns('Preflight')}<tbody>${S.prepared.map((p, i) => preparationRow(p, i, labels))}</tbody>
+    </table></div>` : nothing}
+    ${S.link && S.copied === 'failed' ? html`<label><span class="small">Clipboard unavailable. Copy the selected link.</span>
+      <input readonly class="mono small" aria-label="Signing link" .value=${live(S.link)} @focus=${(e: any) => e.target.select()}></label>` : nothing}
     ${errorList()}
+    ${S.linkError ? html`<div class="errors" role="alert">Could not create the link. ${S.linkError}</div>` : nothing}
     ${footer(2, html`
-      ${S.link ? viaService ? html`<a class="button" href=${S.link} data-tip="Open the link here to sign it, or propose it, so it shows up in Safe{Wallet}">Propose now</a>`
-        : html`<a class="button" href=${S.link} data-tip="Open the link here">${S.d.signing === 'onchain' ? 'Approve now' : 'Sign now'}</a>` : nothing}
-      ${S.preparing || loading.length ? waitButton(S.prepared.length ? `Building ${S.prepared.length - loading.length} of ${S.prepared.length}…` : 'Reading every Safe…')
-      : html`${S.linkLong ? html`<button class="primary" aria-label="Save as file" data-tip=${LONG_TIP} @click=${saveLink} ?disabled=${!ready.length}>${shareIcon(S.copied === 'saved' ? 'check' : 'download')}</button>` : nothing}
-        <button class=${S.copied === 'failed' ? 'bad-btn' : S.linkLong ? nothing : 'primary'} @click=${copyLink} ?disabled=${!ready.length}>${S.copied === 'yes' ? 'Copied ✓' : S.copied === 'failed' ? 'Copy failed' : 'Copy signing link'}</button>`}`)}
+      ${checking ? waitButton(S.prepared.length ? `Building ${S.prepared.length - loading} of ${S.prepared.length}…` : 'Reading every Safe…')
+      : !S.link ? (ready.length && !S.linkError ? waitButton('Creating link…') : nothing)
+      : html`<div class="share-review">
+        <a class="button" href=${S.link} data-tip=${viaService ? 'Open the signing page to sign or propose this batch in Safe{Wallet}' : 'Open the signing page'}>
+          ${viaService ? 'Propose now' : mode === 'onchain' ? 'Approve now' : 'Sign now'}${icon('submit')}</a>
+        ${long ? html`<button class="primary" aria-label="Save as file" data-tip=${LONG_TIP} @click=${saveLink}>${icon(S.copied === 'saved' ? 'check' : 'download')}</button>` : nothing}
+        <button class=${S.copied === 'failed' ? 'bad-btn' : long ? nothing : 'primary'} @click=${copyLink}>
+          ${icon(S.copied === 'yes' ? 'check' : 'link')}${S.copied === 'yes' ? 'Copied' : S.copied === 'failed' ? 'Copy failed' : 'Copy signing link'}</button>
+        <span class="sr-only" role="status">${S.copied === 'yes' ? 'Signing link copied' : S.copied === 'saved' ? 'Batch saved' : ''}</span>
+      </div>`}`)}
   </section>`
 }
 
@@ -2286,7 +2710,7 @@ function txLink(r: Row) {
   const tx = execTx(r), explorer = chainOf(r.tx.chainId)?.explorer
   if (!tx) return nothing
   return explorer
-    ? html`<a class="tx-link" data-tx=${tx} data-tip=${tx} href=${`${explorer}/tx/${tx}`} target="_blank" rel="noopener" @click=${(e: Event) => e.stopPropagation()}>View transaction ↗</a>`
+    ? html`<a class="tx-link" data-tx=${tx} data-tip=${tx} href=${`${explorer}/tx/${tx}`} target="_blank" rel="noopener" @click=${(e: Event) => e.stopPropagation()}>View transaction ${icon('external')}</a>`
     : html`<span class="tx-link" data-tx=${tx}><span class="mono" data-tip=${tx}>${short(tx)}</span>${copyButton(tx, 'Copy transaction hash')}</span>`
 }
 /** Every Safe executed: one check, drawn once, and nothing left to connect, sign or share. One Safe links its transaction here; several, on their rows. */
@@ -2298,7 +2722,7 @@ function executedView() {
   </div>`
 }
 
-function icon(r: Row, st: ReturnType<typeof status>) {
+function rowIcon(r: Row, st: ReturnType<typeof status>) {
   if (r === S.current) return mark('now', r.phase ?? 'Working on this Safe')
   if (st.kind === 'executed') return mark('done', 'Executed', '✓') // done for everyone, whoever signed
   if (r.execHash) return mark('load', 'Executing…')
@@ -2351,32 +2775,10 @@ function readyCell(r: Row, st: ReturnType<typeof status>, own = true) {
     data-tip=${g.need !== undefined ? `Needs about ${amount(g.need)} ${sym} for gas` : `Not enough ${sym} for gas`}>${amount(g.have ?? 0n)} ${sym}</i>` : nothing}`
 }
 
-const shareIconPaths = {
-  // Action's choices (Tabler outline icons, MIT): owners, proposers, transaction; Safe API, private link, on-chain.
-  owners: 'M5 7a4 4 0 1 0 8 0a4 4 0 1 0-8 0 M3 21v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2 M16 3.13a4 4 0 0 1 0 7.75 M21 21v-2a4 4 0 0 0-3-3.85',
-  proposers: 'M8 7a4 4 0 1 0 8 0a4 4 0 0 0-8 0 M6 21v-2a4 4 0 0 1 4-4h3.5 M18.42 15.61a2.1 2.1 0 0 1 2.97 2.97l-3.39 3.42h-3v-3l3.42-3.39z',
-  braces: 'M7 4a2 2 0 0 0-2 2v3a2 3 0 0 1-2 3a2 3 0 0 1 2 3v3a2 2 0 0 0 2 2 M17 4a2 2 0 0 1 2 2v3a2 3 0 0 0 2 3a2 3 0 0 0-2 3v3a2 2 0 0 1-2 2',
-  cloud: 'M6.657 18c-2.572 0-4.657-2.007-4.657-4.483c0-2.475 2.085-4.482 4.657-4.482c.393-1.762 1.794-3.2 3.675-3.773c1.88-.572 3.956-.193 5.444 1c1.488 1.19 2.162 3.007 1.77 4.769h.99c1.913 0 3.464 1.56 3.464 3.486c0 1.927-1.551 3.487-3.465 3.487h-11.878',
-  lock: 'M5 13a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2h-10a2 2 0 0 1-2-2v-6z M11 16a1 1 0 1 0 2 0a1 1 0 0 0-2 0 M8 11v-4a4 4 0 1 1 8 0v4',
-  cube: 'M21 16.008v-8.018a1.98 1.98 0 0 0-1-1.717l-7-4.008a2.016 2.016 0 0 0-2 0l-7 4.008c-.619.355-1 1.01-1 1.718v8.018c0 .709.381 1.363 1 1.717l7 4.008a2.016 2.016 0 0 0 2 0l7-4.008c.619-.355 1-1.01 1-1.718z M12 22v-10 M12 12l8.73-5.04 M3.27 6.96l8.73 5.04',
-  link: 'M10 13a4 4 0 0 0 6 0l3-3a4 4 0 0 0-6-6l-2 2 M14 11a4 4 0 0 0-6 0l-3 3a4 4 0 0 0 6 6l2-2',
-  signature: 'm21 17-2.156-1.868A.5.5 0 0 0 18 15.5v.5a1 1 0 0 1-1 1h-2a1 1 0 0 1-1-1c0-2.545-3.991-3.97-8.5-4a1 1 0 0 0 0 5c4.153 0 4.745-11.295 5.708-13.5a2.5 2.5 0 1 1 3.31 3.284 M3 21h18',
-  paste: 'M9 5H6a2 2 0 0 0-2 2v13h15V7a2 2 0 0 0-2-2h-2 M9 3h6v4H9z M8 12h7 M8 16h5',
-  submit: 'M4 12h15 M13 6l6 6-6 6',
-  info: 'M12 3a9 9 0 1 1 0 18 9 9 0 0 1 0-18z M12 11v5 M12 8h.01',
-  check: 'm4 12 5 5L20 6',
-  refresh: 'M20 5v5h-5 M19 10a7.5 7.5 0 1 0 .4 5',
-  chain: 'm12 3 8 4-8 4-8-4z M4 12l8 4 8-4 M4 17l8 4 8-4',
-  download: 'M12 4v11 M7 11l5 5 5-5 M5 20h14',
-  plus: 'M12 5v14 M5 12h14',
-  down: 'm6 9 6 6 6-6',
-}
-function shareIcon(name: keyof typeof shareIconPaths) {
-  return html`<svg class="share-icon" viewBox="0 0 24 24" aria-hidden="true"><path d=${shareIconPaths[name]}/></svg>`
-}
 /** What's worth knowing but not worth a sentence on the page: an icon, the sentence in its tooltip. */
-const info = (tip: string, more?: { href: string; text: string }) => html`<span class="info" tabindex="0" role="img" aria-label=${tip}
-  data-tip=${tip} data-tip-href=${more?.href ?? nothing} data-tip-more=${more?.text ?? nothing}>${shareIcon('info')}</span>`
+const info = (tip: string, more?: { href: string; text: string }) => html`<button class="info" aria-label=${tip}
+  data-tip=${tip} data-tip-href=${more?.href ?? nothing} data-tip-more=${more?.text ?? nothing}
+  @click=${(e: Event) => showTip(e.currentTarget as HTMLElement)}>${icon('info')}</button>`
 
 type StepAt = 'todo' | 'now' | 'done'
 /** A step's number, a check once it's done. */
@@ -2400,12 +2802,11 @@ function signaturePanel(needsSignature: boolean, flow?: Flow, exec?: ExecFlow) {
   // What the link carries is what sets it apart from the button beside it, which copies the signatures alone.
   const linkTip = held ? `Copy link with ${held === 1 ? 'signature' : 'signatures'}` : 'Copy link'
   // Passing the link on is the next step once a connected signer has nothing left to sign. Until then it's one tool among
-  // the others: connecting, or signing, stands out instead. What stands out on a signing page is always the same: the
-  // one action needed now has a light running around its border, as Connect wallet does. Nothing there is filled.
+  // the others: connecting, or signing, stands out instead.
   const next = exec ? false : share ? share === 'now' : !!S.account && !needsSignature && held > 0
   // Each tool is its icon, and its name is its tooltip. Used, its icon is a check for a moment.
-  const tool = (cls: string, label: string, hint: string, icon: keyof typeof shareIconPaths, did: typeof S.shareCopied, click: () => void) =>
-    html`<button class=${cls} aria-label=${label} data-tip=${S.shareCopied === did && did ? (did === 'file' ? 'Saved' : 'Copied') : hint} ?disabled=${blocked} @click=${click}>${shareIcon(S.shareCopied === did && did ? 'check' : icon)}</button>`
+  const tool = (cls: string, label: string, hint: string, symbol: Parameters<typeof icon>[0], did: typeof S.shareCopied, click: () => void) =>
+    html`<button class=${cls} aria-label=${label} data-tip=${S.shareCopied === did && did ? (did === 'file' ? 'Saved' : 'Copied') : hint} ?disabled=${blocked} @click=${click}>${icon(S.shareCopied === did && did ? 'check' : symbol)}${cls.includes('glint') ? html`<span>${label}</span>` : nothing}</button>`
   const tools = html`<div class="signature-copy">
     ${tool(next && !long ? 'tool glint' : 'tool', 'Copy link', S.bar === 'behind' ? `${linkTip}. The address bar can't hold this batch: copy it here.` : linkTip, 'link', 'link', () => void copyShare(false))}
     ${long ? tool(next ? 'tool glint' : 'tool', 'Save as file', LONG_TIP, 'download', 'file', saveSigned) : nothing}
@@ -2423,7 +2824,7 @@ function signaturePanel(needsSignature: boolean, flow?: Flow, exec?: ExecFlow) {
       </div>
       <div class=${`flow-step share-step ${flow.share}`}>
         <div class="flow-head">${stepMark(3, flow.share)}<span class="step-label">Share the link</span>${info(SHARE_TIP)}</div>
-        <div class="flow-act">${tools}${flow.share === 'now' ? html`<span class="muted small">it holds your signature</span>` : nothing}</div>
+        <div class="flow-act">${tools}</div>
       </div>
     </div>${flow.under}`
     : exec ? html`<div class="flow exec-flow">
@@ -2443,11 +2844,6 @@ function signaturePanel(needsSignature: boolean, flow?: Flow, exec?: ExecFlow) {
   </div>`
 }
 
-/**
- * Who has signed a link batch so far, heading its Safes: each owner once, with how many of the batch's transactions
- * when it isn't all of them, and the + that takes signatures sent here. How many each Safe has is on its own row, and
- * nowhere else.
- */
 function signersHead() {
   const rows = S.rows, labels = S.batch?.labels ?? {}, me = S.account?.toLowerCase(), adding = S.adding || !!S.pasted.trim()
   const pending = rows.reduce((n, r) => n + (r.owners ? 0 : Object.keys(r.sigs).length), 0)
@@ -2459,15 +2855,15 @@ function signersHead() {
     <div class="signed-head"><strong data-tip="Signatures this browser has for this batch">Signed by</strong>
       ${signers.length ? html`<span class="signers" role="group" aria-label="Signed by" aria-live="polite">${signers}</span>` : pending ? nothing : html`<span class="muted">nobody yet</span>`}
       ${pending ? html`<span class="small warn">Owner check pending · ${plural(pending, 'signature')}</span>` : nothing}
-      <button class=${adding ? 'ghost tool on' : 'ghost tool'} aria-expanded=${adding} aria-label="Add signatures" data-tip="Add signatures sent to you: paste a link or a signature. Opening a signed link in this browser adds them too." @click=${addSignatures}>${shareIcon('plus')}</button>
+      <button class=${adding ? 'ghost tool on' : 'ghost tool'} aria-expanded=${adding} aria-label="Add signatures" data-tip="Add signatures sent to you: paste a link or a signature. Opening a signed link in this browser adds them too." @click=${addSignatures}>${icon('plus')}</button>
     </div>
     ${adding ? html`<div class="signature-input">
-      ${shareIcon('paste')}
+      ${icon('paste')}
       <textarea rows="1" aria-label="Paste a link or signature" placeholder="Paste a link or signature" autocapitalize="off" autocomplete="off" spellcheck="false" .value=${live(S.pasted)}
         @paste=${receivePaste}
         @input=${signatureInput}
         @keydown=${(e: KeyboardEvent) => { if (e.key === 'Escape') addSignatures(); else if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); void pasteSigned() } }}></textarea>
-      ${S.pasted.trim() ? html`<button class="ghost submit-sigs" aria-label="Add" data-tip="Add" @click=${pasteSigned}>${shareIcon('submit')}</button>` : nothing}
+      ${S.pasted.trim() ? html`<button class="ghost submit-sigs" aria-label="Add" data-tip="Add" @click=${pasteSigned}>${icon('submit')}</button>` : nothing}
     </div>` : nothing}
     <div class="sync-status small" role="status">${S.merging ? busyLine('Syncing…') : html`${S.mergeAdded ? html`<span class="merge-note good">✓ ${plural(S.mergeAdded, 'signature')} added</span>` : nothing}${S.mergeNote ? html`<span class=${S.mergeError ? 'merge-note bad' : 'merge-note'}>${S.mergeNote}</span>` : nothing}`}</div>
   </div>`
@@ -2514,10 +2910,11 @@ function progressView() {
   const execStep = fullySigned()
   const stepped = mode === 'link' && wanted && (S.account ? yours.length > 0 || undecided : true)
   // One thing to sign needs no bar beside its step's mark.
-  const bar = stepped && yours.length < 2 ? nothing : html`<div class="bar"><i style=${`width:${yours.length ? Math.round((done / yours.length) * 100) : 0}%`}></i></div>`
+  const bar = !yours.length || stepped && yours.length < 2 ? nothing : progressBar(done, yours.length, 'Your progress')
+  const ready = S.rows.filter(r => status(r).kind === 'ready').length
   const cur = S.current
   const signingNow = cur ? html`<div class="current">
-        <div class="spaced"><b>${chainName(cur.tx.chainId)}</b>${addr(cur.tx.safe)}<span class="muted">nonce ${cur.tx.nonce}</span><span class="muted">${cur.phase ?? ''}</span></div>
+        <div class="spaced" role="status">${networkCell(cur.tx.chainId)}${addr(cur.tx.safe)}${nonceText(cur.tx.nonce)}<span class="muted">${cur.phase ?? ''}</span></div>
         <div class="hashes"><span class="muted">safeTxHash</span><span class="mono">${cur.hash}</span></div>
         ${cur.mode === 'onchain' ? html`
         <div class="hashes"><span class="muted">transaction</span><span>approveHash(safeTxHash) on this Safe, from your account${cur.approveCost !== undefined ? `: about ${amount(cur.approveCost)} ${chainOf(cur.tx.chainId)?.symbol ?? 'ETH'} in gas` : ''}. It's public and stays on-chain.</span></div>
@@ -2532,7 +2929,7 @@ function progressView() {
     share: !yours.length || remaining ? 'todo' : owed() ? 'now' : 'done',
     signing: !S.account || undecided ? html`<button disabled>Sign</button>`
       : S.signing ? html`<b>${working} ${Math.min(done + 1, yours.length)} of ${yours.length}</b><button @click=${() => stop()}>Pause</button>`
-      : remaining ? html`<button class="glint" @click=${signAll} ?disabled=${busy}>${S.waiting ? 'Waiting for wallet…' : action}</button>${done ? html`<span class="muted small">${progress.replace(/^./, c => c.toUpperCase())}</span>` : nothing}`
+      : remaining ? html`<button class="glint" @click=${signAll} ?disabled=${busy}>${icon('signature')}${S.waiting ? 'Waiting for wallet…' : action}</button>${done ? html`<span class="muted small">${progress.replace(/^./, c => c.toUpperCase())}</span>` : nothing}`
       : html`<span class="done-msg">${finished}</span>`,
     under: !S.account ? nothing : S.signing ? html`${bar}${signingNow}` : remaining || yours.length ? bar : nothing,
   }
@@ -2551,13 +2948,14 @@ function progressView() {
   }
   return html`
   ${allExecuted ? executedView() : flow ? signaturePanel(remaining > 0, flow) : exec ? signaturePanel(false, undefined, exec) : html`
-    ${!S.account ? html`<div>${walletButton('card')}</div>`
+    ${!S.account ? html`<div class="row connect-row">
+      <strong class="grow">${ready ? `${ready} ready to execute` : onchain ? 'On-chain approvals' : 'Signatures'}</strong>${walletButton('card')}</div>`
     : S.signing ? html`<div class="row"><b class="grow">${working} ${Math.min(done + 1, yours.length)} of ${yours.length}</b><button @click=${() => stop()}>Pause</button></div>
       ${bar}
       ${signingNow}`
     : remaining ? html`<div class="row">
-        <span class="grow">${progress.replace(/^./, c => c.toUpperCase())}</span>
-        <button class="glint" @click=${onchain ? approveAll : signAll} ?disabled=${busy}>${S.waiting ? 'Waiting for wallet…' : action}</button>
+        <strong class="grow" role="status">${progress.replace(/^./, c => c.toUpperCase())}</strong>
+        <button class="glint" @click=${onchain ? approveAll : signAll} ?disabled=${busy}>${icon('signature')}${S.waiting ? 'Waiting for wallet…' : action}</button>
       </div>${bar}`
     : yours.length ? html`<div class="row">
         <span class="done-msg grow">✓ ${finished}${(uploading && !notUploaded) || confirming ? html` <span class="muted small">${confirming ? 'confirming…' : 'uploading…'}</span>` : nothing}</span>
@@ -2567,42 +2965,51 @@ function progressView() {
     : undecided ? nothing
     : html`<div class="muted">${involved ? `Nothing left for you to ${sign}` : 'Not an owner of these Safes'}</div>`}
     ${mode === 'link' ? signaturePanel(remaining > 0) : nothing}`}
-  ${!allExecuted && (mode !== 'link' || waitText || (!exec && (executed || queueable.length || S.executing))) ? html`<div class="row small">
+  ${!allExecuted && (mode !== 'link' || waitText || (!exec && (executed || queueable.length || S.executing))) ? html`<div class="row small execution-row">
     <div class="grow stack">
       ${waitText ? busyLine(waitText) : nothing}
       ${(mode !== 'link' || executed) && !exec ? html`<span class="muted">Executed ${executed} of ${S.rows.length}</span>` : nothing}
     </div>
     ${queueable.length && !S.signing && !exec ? html`<button ?disabled=${checkingGas} @click=${() => queueExecutions(queueable)}>Queue all executions</button>` : nothing}
     ${S.executing && !exec ? html`<button @click=${() => stop()}>Stop</button>` : nothing}
-    ${mode !== 'link' ? html`<button class="ghost" aria-label="Refresh" data-tip="Read every Safe again" @click=${refresh} ?disabled=${busy}>↻</button>` : nothing}
+    ${mode !== 'link' ? html`<button class="ghost icon-btn" aria-label="Refresh" data-tip="Read every Safe again" @click=${refresh} ?disabled=${busy}>${icon('refresh')}</button>` : nothing}
   </div>` : nothing}
   ${!storageOk ? html`<div class="notice">This browser can't save signatures</div>` : nothing}
   ${S.notice ? html`<div class="notice" role="status">${S.notice}</div>` : nothing}
   ${mode === 'link' && S.manualCopy ? html`<div class="row small"><span class="grow">Clipboard unavailable. Select and copy the text below.</span>
-    <button class="ghost" aria-label="Dismiss manual copy" @click=${() => { S.manualCopy = ''; update() }}>×</button></div><textarea readonly aria-label="Text to copy" .value=${S.manualCopy === 'link' ? signedUrl() : rawSignatureText(S.batch!, proofs(S.rows))} @focus=${(e: Event) => (e.target as HTMLTextAreaElement).select()} @copy=${() => { toSend(false); update() }}></textarea>` : nothing}`
+    <button class="ghost icon-btn" aria-label="Dismiss manual copy" @click=${() => { S.manualCopy = ''; update() }}>${icon('close')}</button></div><textarea readonly aria-label="Text to copy" .value=${S.manualCopy === 'link' ? signedUrl() : rawSignatureText(S.batch!, proofs(S.rows))} @focus=${(e: Event) => (e.target as HTMLTextAreaElement).select()} @copy=${() => { toSend(false); update() }}></textarea>` : nothing}`
 }
 
 function batchView() {
-  if (S.loadError) return html`<section class="card"><div class="errors">${S.loadError}</div><button @click=${() => { location.hash = ''; S.mode = 'compose'; update() }}>New batch</button></section>`
+  if (S.loadError) return html`<section class="card invalid-batch">
+    <h1 tabindex="-1">Cannot open batch</h1><div class="errors" role="alert">${S.loadError}</div>
+    ${errorList()}<div class="row"><button class="primary" @click=${home}>New batch</button>
+      <button @click=${() => chooseFile('batch')}>${icon('upload')}Import batch</button></div>
+  </section>`
   const b = S.batch!, mode = signingOf(b), app = mode === 'service'
+  const fingerprintTip = `Fingerprint of every transaction in this link${app ? '' : ', and how it collects approvals'}. Confirm it with whoever sent it.`
+  const own = !fullySigned() || S.rows.filter(x => status(x).kind === 'ready').length >= 2
   return html`
-  <section class="card">
-    <div class="row">
-      <span class="grow muted">${b.title}</span>
-      ${app ? nothing : html`<span class="method muted small">${SIGNING_TEXT[mode].status}${info(SIGNING_TEXT[mode].signer)}</span>`}
-      <span class="fingerprint" tabindex="0" data-tip=${`Fingerprint of every transaction in this link${app ? '' : ', and how it collects approvals'}. Confirm it with whoever sent it.`}>${S.id}</span>
-      <button class="ghost" @click=${edit}>Edit</button>
+  <section class="card batch">
+    <div class="title-row">
+      <h1 tabindex="-1">${b.title || 'Signing batch'}</h1>
+      <button class="ghost text-btn" @click=${edit} ?disabled=${S.signing || S.executing || S.waiting}>${icon('edit')}Edit</button>
+    </div>
+    <div class="batch-meta">
+      <button class="fingerprint" aria-label=${`Copy fingerprint ${S.id}`} data-tip=${fingerprintTip} @click=${copyClick(S.id, fingerprintTip)}>${icon('fingerprint')}${S.id}</button>
+      <span class="method small">${how(mode)}${app ? SIGNING_TEXT[mode].label : SIGNING_TEXT[mode].status}${info(app ? SIGNING_TEXT[mode].about : SIGNING_TEXT[mode].signer)}</span>
+      ${mode === 'link' ? nothing : html`<button class="ghost text-btn batch-copy" @click=${copyClick(`${base()}#${S.encoded}`, 'Copy signing link')}>${icon('link')}Copy link</button>`}
     </div>
     ${reviewView(b.txs, b.labels)}
   </section>
 
-  <section class="card sticky">${progressView()}</section>
+  <section class="card sticky" aria-label="Batch progress">${progressView()}</section>
 
-  <section class="card">
+  <section class="card checklist">
     ${mode === 'link' ? signersHead() : nothing}
-    <div class="scroll"><table class="list"><tbody>${S.rows.map((r, _, all) => {
+    <div class="scroll"><table class="list transactions" aria-label="Transactions by Safe">
+      ${columns(mode === 'onchain' ? 'Approvals' : 'Signatures')}<tbody>${S.rows.map((r, _, all) => {
       const st = status(r)
-      const own = !(fullySigned() && all.filter(x => status(x).kind === 'ready').length < 2) // else the card's Execute is it
       const link = safeLink(r.tx, r.proposed ? r.hash : undefined, app)
       // While a Safe is being read, its count and conflicts may be about to change, so they wait (its mark spins).
       const reading = loadingRow(r) && r !== S.current
@@ -2610,44 +3017,44 @@ function batchView() {
       const conflictText = `Another transaction is queued at nonce ${r.tx.nonce}`
       const toggle = () => { r.open = !r.open; update() }
       return html`<tr class=${`click ${r === S.current ? 'active' : ''} ${st.kind === 'executed' ? 'done' : ''}`} @click=${toggle}>
-        <td class="ico-cell">${icon(r, st)}</td>
-        <td>${chainChip(r.tx.chainId)}</td>
-        <td><span class="safe-cell">${safeAddr(r.tx.chainId, r.tx.safe, b.labels, app)}<span class="muted mono nonce" data-tip="The Safe nonce this transaction is signed for">nonce ${r.tx.nonce}</span></span></td>
+        <td class="ico-cell">${rowIcon(r, st)}</td>
+        <td>${networkCell(r.tx.chainId)}</td>
+        <td><span class="safe-cell">${safeAddr(r.tx.chainId, r.tx.safe, b.labels, app)}${nonceText(r.tx.nonce)}</span></td>
         <td class="grow-cell">
           ${reading && st.kind !== 'unknown' ? nothing : r === S.current && r.phase ? html`<i class="small">${r.phase}…</i>` : st.kind === 'collecting' ? sigCount(r, st) : st.kind === 'ready' ? readyCell(r, st, own)
           : st.kind === 'executed' ? (all.length > 1 ? txLink(r) : nothing) : r.execHash ? html`<i class="small muted">${st.text}</i>` : html`<span class=${KIND_CLASS[st.kind]} data-tip=${st.detail ?? nothing}>${st.text}</span>`}
-          ${conflict ? html`<span class="small warn aside" role="img" aria-label=${conflictText} data-tip=${conflictText}>⚠</span>` : nothing}
+          ${conflict ? html`<span class="small warn aside" role="img" aria-label=${conflictText} data-tip=${conflictText}>${icon('alert')}</span>` : nothing}
           ${S.account && r.unconfirmed?.[S.account.toLowerCase()] ? html`<div class="small"><span class="warn">Your approval isn't confirmed: ${r.unconfirmed[S.account.toLowerCase()]}.</span>
             Refresh looks again. <button class="ghost" data-tip="Only if your wallet shows the approval was dropped or replaced: approving again costs gas again" @click=${(e: Event) => { e.stopPropagation(); letGo(r) }}>It was dropped: approve again</button></div>` : nothing}
         </td>
         <td class="row-actions">
           <button class="ghost refresh" aria-label=${`Read ${chainName(r.tx.chainId)} again`} data-tip="Read this Safe again" ?disabled=${reading || S.signing || S.executing || S.waiting}
-            @click=${(e: Event) => { e.stopPropagation(); refreshRow(r) }}>↻</button>
+            @click=${(e: Event) => { e.stopPropagation(); refreshRow(r) }}>${icon('refresh')}</button>
           ${disclose(!!r.open, `Details for ${chainName(r.tx.chainId)}`, toggle)}
         </td>
       </tr>
-      ${r.open ? html`<tr class="details"><td></td><td colspan="4">
+      ${r.open ? html`<tr class="details"><td colspan="5">
         <div class="actions-detail">${steps(r.tx, b.labels)}</div>
         <div class="kv">
-          <span>network</span><span>${chainName(r.tx.chainId)} <span class="muted">(chain ${r.tx.chainId})</span></span>
+          <span>Network</span><span>${chainName(r.tx.chainId)} <span class="muted">(chain ${r.tx.chainId})</span></span>
           <span>Safe</span>${copyable(r.tx.safe, 'Copy address')}
-          <span>nonce</span><span><span class="mono">${r.tx.nonce}</span>${conflict ? html` <span class="warn">Another transaction is queued at this nonce</span>` : nothing}
+          <span>Nonce</span><span><span class="mono">${r.tx.nonce}</span>${conflict ? html` <span class="warn">Another transaction is queued at this nonce</span>` : nothing}
             ${st.kind === 'unknown' && r.chainNonce !== undefined && r.chainNonce > r.tx.nonce ? html` <span class="warn">${st.detail}</span>` : nothing}</span>
-          <span>to</span>${copyable(r.tx.to, 'Copy address')}
-          <span>value</span><span class="mono">${r.tx.value} wei</span>
-          <span>operation</span><span>${r.tx.operation === 1 ? 'DELEGATECALL (1)' : 'CALL (0)'}</span>
-          <span>data</span><span><span class="mono wrap">${r.tx.data}</span>${copyButton(r.tx.data, 'Copy data')}${app ? html` <a class="nowrap" href=${`https://safe.eth.sh/calldata-decoder?calldata=${encodeURIComponent(r.tx.data)}`} target="_blank" rel="noopener noreferrer" title="Decode in ETH.sh">View on ETH.sh ↗</a>` : nothing}</span>
-          <span>gas and refund</span><span class="fields">${[['safeTxGas', '0'], ['baseGas', '0'], ['gasPrice', '0'], ['gasToken', ZERO], ['refundReceiver', ZERO]].map(([k, v]) =>
+          <span>To</span>${copyable(r.tx.to, 'Copy address')}
+          <span>Value</span><span class="mono">${r.tx.value} wei</span>
+          <span>Operation</span><span>${r.tx.operation === 1 ? 'DELEGATECALL (1)' : 'CALL (0)'}</span>
+          <span>Data</span><span><span class="mono wrap">${r.tx.data}</span>${copyButton(r.tx.data, 'Copy data')}${app ? html` <a class="nowrap" href=${`https://safe.eth.sh/calldata-decoder?calldata=${encodeURIComponent(r.tx.data)}`} target="_blank" rel="noopener noreferrer" title="Decode in ETH.sh">View on ETH.sh ↗</a>` : nothing}</span>
+          <span>Gas and refund</span><span class="fields">${[['safeTxGas', '0'], ['baseGas', '0'], ['gasPrice', '0'], ['gasToken', ZERO], ['refundReceiver', ZERO]].map(([k, v]) =>
             html`<span><span class="muted">${k}</span> <span class="mono" data-tip=${v.length > 12 ? v : nothing}>${short(v)}</span></span>`)}</span>
           <span>safeTxHash</span>${copyable(r.hash, 'Copy safeTxHash')}
-          <span>domain hash</span>${copyable(domainHash(r.tx), 'Copy domain hash')}
-          <span>message hash</span>${copyable(messageHash(r.tx), 'Copy message hash')}
-          ${mode === 'link' && S.rows.length === 1 ? nothing /* the card's head lists them */ : html`<span>${mode === 'onchain' ? 'approved by' : 'signed by'}</span><span>${validSigs(r).map(x => html`<div>${addr(x.owner)}${r.svc === 'ok' && !x.posted ? html` <span class="warn">not uploaded</span>` : nothing}</div>`)}</span>`}
-          ${r.svc === 'none' && needsWork(r) ? html`<span>add signatures</span><span class="row">
+          <span>Domain hash</span>${copyable(domainHash(r.tx), 'Copy domain hash')}
+          <span>Message hash</span>${copyable(messageHash(r.tx), 'Copy message hash')}
+          ${mode === 'link' && S.rows.length === 1 ? nothing /* the card's head lists them */ : html`<span>${mode === 'onchain' ? 'Approved by' : 'Signed by'}</span><span>${!validSigs(r).length ? '—' : validSigs(r).map(x => html`<div>${addr(x.owner)}${r.svc === 'ok' && !x.posted ? html` <span class="warn">not uploaded</span>` : nothing}</div>`)}</span>`}
+          ${r.svc === 'none' && needsWork(r) ? html`<span>Add signatures</span><span class="row">
             <textarea class="grow mono small" rows="1" aria-label="Paste signatures" placeholder="Signatures copied from another signer" .value=${live(S.pasted)} @input=${(e: any) => { S.pasted = e.target.value; update() }}></textarea>
             <button @click=${importSigs} ?disabled=${!S.pasted.trim()}>Add</button>
           </span>` : nothing}
-          ${link ? html`<span>open in</span><span><a href=${link} target="_blank" rel="noopener">${app && chainOf(r.tx.chainId)?.service ? 'Safe{Wallet}' : 'explorer'}</a>${r.execHash ? html`<a class="aside" href=${`${chainOf(r.tx.chainId)?.explorer}/tx/${r.execHash}`} target="_blank" rel="noopener">execution</a>` : nothing}</span>` : nothing}
+          ${link ? html`<span>Open in</span><span><a href=${link} target="_blank" rel="noopener">${app && chainOf(r.tx.chainId)?.service ? 'Safe{Wallet}' : 'explorer'}</a>${r.execHash ? html`<a class="aside" href=${`${chainOf(r.tx.chainId)?.explorer}/tx/${r.execHash}`} target="_blank" rel="noopener">execution</a>` : nothing}</span>` : nothing}
         </div>
       </td></tr>` : nothing}`
     })}</tbody></table></div>
@@ -2658,7 +3065,9 @@ function batchView() {
 
 /** Tries an endpoint from this browser, so CORS is tested for real. Returns what's wrong, or nothing. */
 async function tryUrl(url: string, init: RequestInit, wrong: (j: any) => string | undefined): Promise<string | undefined> {
-  if (!/^https?:\/\/[^\s/]+/.test(url)) return 'Not a URL'
+  const invalid = 'Enter a complete HTTP or HTTPS URL.'
+  if (!/^https?:\/\/[^\s/]+/.test(url) || /\s/.test(url)) return invalid
+  try { new URL(url) } catch { return invalid }
   if (location.protocol === 'https:' && url.startsWith('http:') && !/^http:\/\/(localhost|127\.0\.0\.1)[:/]/.test(url)) return 'Use https:// (this page is https, so the browser blocks http://)'
   try {
     const res = await fetch(url, { ...init, signal: AbortSignal.timeout(8000) })
@@ -2669,161 +3078,282 @@ const checkRpc = (url: string, id: number) => tryUrl(url, { method: 'POST', head
   j => (j?.result === undefined ? 'Not a JSON-RPC endpoint' : Number(j.result) !== id ? `That's chain ${Number(j.result)}, not ${id}` : undefined))
 const checkService = (url: string) => tryUrl(`${url}/api/v1/about/`, {}, j => (j?.name === 'Safe Transaction Service' ? undefined : 'Not a Safe Transaction Service'))
 
-const checking = new Set<Promise<unknown>>()
-/** The endpoint a chain uses unless overridden: its first public RPC, or its Safe service. */
+/** The endpoint a chain uses unless overridden. */
 const defaultEndpoint = (kind: Endpoint, id: number) => {
   if (sandbox?.settings) return sandbox.settings[kind][id]
   const c = CHAINS.find(c => c.id === id)
   return kind === 'rpc' ? c?.rpcs[0] : c?.service?.url
 }
-// Settings save themselves: a field that holds a whole URL saves when you pause typing, and leaving it (or Enter, or
-// closing Settings) saves whatever it holds, an empty field included.
-const pauses: Record<string, ReturnType<typeof setTimeout>> = {}
-function typed(kind: Endpoint, id: number, text: string) {
-  const key = `${kind}:${id}`
-  S.edits[key] = { text, state: 'typing' }
-  clearTimeout(pauses[key])
-  if (/^https?:\/\/[^\s/]+\.[^\s/]{2,}/.test(text.trim())) pauses[key] = setTimeout(() => saveEndpoint(kind, id, text), 700)
+function discardEdit(key: string) {
+  clearTimeout(S.edits[key]?.timer)
+  delete S.edits[key]
 }
-/** Saves an override once it works from here; an empty field, or the default typed back in, goes back to the default. */
-async function saveEndpoint(kind: Endpoint, id: number, text: string) {
-  const key = `${kind}:${id}`, url = kind === 'service' ? text.trim().replace(/\/+$/, '').replace(/\/api$/, '') : text.trim()
-  const done = (edit?: Edit) => { if (edit) S.edits[key] = edit; else delete S.edits[key]; update() }
-  clearTimeout(pauses[key])
-  const now = S.edits[key]
-  if (now && now.text === text && now.state !== 'typing') return // already being checked, saved or refused as it stands
+function clearEdits() {
+  for (const key of Object.keys(S.edits)) discardEdit(key)
+  S.edits = {}
+}
+
+function typed(kind: Endpoint, id: number, text: string) {
+  const key = `${kind}:${id}`, edit: Edit = { text, state: 'typing' }
+  discardEdit(key)
+  S.edits[key] = edit
+  if (/^https?:\/\/\S+/.test(text.trim())) edit.timer = setTimeout(() => saveEndpoint(key), 700)
+  update()
+}
+/** Blur and Enter also save, including a cleared URL. Only the latest edit can commit a check. */
+function saveEndpoint(key: string) {
+  const edit = S.edits[key]
+  if (!edit || edit.state !== 'typing') return
+  clearTimeout(edit.timer)
+  const [name, chain] = key.split(':'), kind = name as Endpoint, id = Number(chain)
+  const url = kind === 'service' ? edit.text.trim().replace(/\/+$/, '').replace(/\/api$/, '') : edit.text.trim()
   if (!url || url === defaultEndpoint(kind, id)) {
-    if (S.settings[kind][id] !== undefined) { delete S.settings[kind][id]; applySettings(); S.settingsChanged = true }
-    return done()
+    if (S.settings[kind][id] !== undefined) {
+      delete S.settings[kind][id]; applySettings(); S.settingsChanged = true
+    }
+    discardEdit(key); update(); return
   }
-  if (url === S.settings[kind][id]) return done()
-  done({ text, state: 'checking' })
-  const check = kind === 'rpc' ? checkRpc(url, id) : checkService(url)
-  checking.add(check)
-  const wrong = await check
-  checking.delete(check)
-  if (S.edits[key]?.text !== text) return // changed again meanwhile
-  if (wrong) return done({ text, state: 'bad', note: wrong })
-  S.settings[kind][id] = url; applySettings(); S.settingsChanged = true
-  done({ text: url, state: 'saved' })
+  if (url === S.settings[kind][id]) { discardEdit(key); update(); return }
+  edit.state = 'checking'
+  edit.check = (kind === 'rpc' ? checkRpc(url, id) : checkService(url)).then(wrong => {
+    if (S.edits[key] !== edit) return
+    if (wrong) { edit.state = 'bad'; edit.note = wrong }
+    else {
+      S.settings[kind][id] = url; applySettings(); S.settingsChanged = true
+      edit.state = 'saved'; edit.text = url
+    }
+    update()
+  })
+  update()
 }
 
 function resetChain(id: number) {
-  delete S.settings.rpc[id]; delete S.settings.service[id]; delete S.edits[`rpc:${id}`]; delete S.edits[`service:${id}`]
+  delete S.settings.rpc[id]; delete S.settings.service[id]
+  discardEdit(`rpc:${id}`); discardEdit(`service:${id}`)
   if (!builtIn.includes(id)) S.openChain = S.addingChain = null
+  if (!Object.keys(S.settings.rpc).length && !Object.keys(S.settings.service).length) S.customOnly = false
   applySettings(); S.settingsChanged = true; update()
 }
+function resetAllChains() {
+  clearEdits(); S.closing = false
+  S.settings.rpc = {}; S.settings.service = {}; S.addingChain = S.openChain = null
+  S.customOnly = S.resetting = false; S.chainQuery = ''
+  applySettings(); S.settingsChanged = true; update()
+  focusAfterRender('#chain-search')
+}
 
-/** Settings is a page of its own: a history entry, so the browser's Back closes it too. */
+/** Settings is a history entry, so the browser's Back closes it too. */
 function openSettings() {
   history.pushState({ ...history.state, settings: true }, '', location.href)
-  S.settingsOpen = true; S.settingsChanged = false; update(); scrollTo(0, 0)
+  S.settingsOpen = true; S.settingsChanged = false; update()
 }
-/** Closing saves what's still being typed and waits for its check: it closes once saved, or stays open to say what's wrong. */
+/** Wait only for current edits. Reveal a failed check even if its chain has since been folded or filtered out. */
 async function closeSettings() {
-  for (const [key, e] of Object.entries(S.edits)) if (e.state === 'typing') saveEndpoint(key.split(':')[0] as Endpoint, Number(key.split(':')[1]), e.text)
-  if (checking.size) {
-    S.closing = true; update(); await Promise.all(checking); S.closing = false
-    if (Object.values(S.edits).some(e => e.state === 'bad')) return update()
+  if (S.closing || !S.settingsOpen) return
+  const edits = S.edits
+  for (const key of Object.keys(edits)) saveEndpoint(key)
+  const checks = Object.values(edits).filter(e => e.state === 'checking').map(e => e.check)
+  if (checks.length) {
+    S.closing = true; update(); await Promise.all(checks)
+    if (S.edits !== edits || !S.settingsOpen) return
+    S.closing = false; update()
+    if (Object.values(edits).some(e => e.state === 'checking' || e.state === 'typing')) return
+  }
+  const bad = Object.entries(edits).find(([, e]) => e.state === 'bad')
+  if (bad) {
+    const [kind, id] = bad[0].split(':')
+    S.enterChainId = S.customOnly = false; S.chainQuery = ''; S.openChain = Number(id); update()
+    queueMicrotask(() => document.getElementById(`${kind}-${id}`)?.focus())
+    return
   }
   if (history.state?.settings) history.back(); else settingsClosed()
 }
-// Escape closes Settings, except while it's clearing the chain search.
+// Escape clears search, then dismisses a confirmation or the page.
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape' && S.settingsOpen && !(e.target instanceof HTMLInputElement && e.target.type === 'search' && e.target.value)) closeSettings()
+  if (e.key !== 'Escape' || e.defaultPrevented || !S.settingsOpen) return
+  if (S.resetting) { S.resetting = false; update(); focusAfterRender('.reset-all'); return }
+  if (e.target instanceof HTMLInputElement && e.target.id === 'chain-search' && (S.chainQuery || S.enterChainId)) {
+    e.preventDefault(); S.chainQuery = ''; S.enterChainId = false; update(); return
+  }
+  void closeSettings()
 })
-function settingsClosed() {
-  S.settingsOpen = false; S.edits = {}; S.openChain = S.addingChain = null
-  if (S.settingsChanged && S.mode === 'batch') refresh() // read every Safe again through the new endpoints
-  if (S.settingsChanged && S.mode === 'proposers') loadProposers(true)
+function settingsClosed(refreshData = true) {
+  S.settingsOpen = S.closing = S.showKey = S.resetting = S.customOnly = S.enterChainId = false
+  S.chainQuery = ''; S.openChain = S.addingChain = null; clearEdits()
+  if (refreshData && S.settingsChanged) {
+    if (S.mode === 'batch') refresh()
+    else if (S.mode === 'proposers') loadProposers(true)
+    else {
+      S.looking.clear()
+      lookupAll().then(resume)
+    }
+  }
   S.settingsChanged = false; update()
 }
 
-/** The URL in use, as plain text: the override if there is one, else the default. A line below only while it matters. */
 function endpointField(kind: Endpoint, id: number) {
-  const e = S.edits[`${kind}:${id}`], value = S.settings[kind][id] ?? defaultEndpoint(kind, id) ?? ''
-  return html`<label class="endpoint">
-    <span class="small muted">${kind === 'rpc' ? 'RPC' : 'Safe Transaction Service'}</span>
-    <input class="mono small" spellcheck="false" autocomplete="off" placeholder=${kind === 'rpc' ? 'https://…' : 'None'}
-      .value=${live(e?.text ?? value)} @input=${(ev: any) => typed(kind, id, ev.target.value)} @change=${(ev: any) => saveEndpoint(kind, id, ev.target.value)}>
-    ${e?.state === 'checking' ? html`<span class="small muted">Checking…</span>`
-    : e?.state === 'bad' ? html`<span class="small bad">${e.note}</span>`
-    : e?.state === 'saved' ? html`<span class="small good">Saved</span>` : nothing}
-  </label>`
+  const key = `${kind}:${id}`, field = `${kind}-${id}`, e = S.edits[key]
+  const value = S.settings[kind][id] ?? defaultEndpoint(kind, id) ?? ''
+  const error = e?.state === 'bad'
+  return html`<div class="endpoint">
+    <label for=${field}>${kind === 'rpc' ? 'RPC' : 'Safe Transaction Service'}</label>
+    <input id=${field} class="mono" type="url" spellcheck="false" autocomplete="off" placeholder=${kind === 'rpc' ? 'https://…' : 'None'}
+      aria-invalid=${error} aria-describedby=${error ? `${field}-status` : nothing}
+      .value=${live(e?.text ?? value)} @input=${(ev: InputEvent) => typed(kind, id, (ev.target as HTMLInputElement).value)}
+      @blur=${() => saveEndpoint(key)} @keydown=${(ev: KeyboardEvent) => { if (ev.key === 'Enter') saveEndpoint(key) }}>
+    <div class="endpoint-status" id=${`${field}-status`} role="status">${e?.state === 'checking'
+      ? html`<span class="busy"><i class="spin"></i>Checking…</span>`
+      : error ? html`<span class="bad">${e.note}</span><button class="ghost text-btn" @click=${() => {
+        discardEdit(key); update(); focusAfterRender(`#${field}`)
+      }}>${icon('undo')}Discard</button>`
+      : e?.state === 'saved' ? html`<span class="good">${icon('check')} Saved</span>` : nothing}</div>
+  </div>`
+}
+
+function appearanceButton(mode: Appearance, label: string) {
+  const on = S.appearance === mode
+  return html`<button class=${on ? 'seg on' : 'seg'} aria-pressed=${on} @click=${() => {
+    S.appearance = mode; store.set('safesync:appearance', mode); applyAppearance(); update()
+  }}>${icon(mode === 'system' ? mode : mode === 'dark' ? 'moon' : 'sun')}${label}</button>`
+}
+
+function settingsChain(id: number, custom: boolean) {
+  const c = CHAINS.find(c => c.id === id), open = S.openChain === id, name = networkName(id)
+  const extra = !builtIn.includes(id)
+  const error = [S.edits[`rpc:${id}`], S.edits[`service:${id}`]].some(e => e?.state === 'bad')
+  return html`<li>
+    <button class="chain-toggle" aria-expanded=${open}
+      @click=${() => { S.openChain = open ? null : id; update() }}>
+      ${LOGO[id] ? logo(id) : html`<span class="fallback-logo">${icon('chain')}</span>`}
+      <span class="grow">${name} ${c ? html`<span class="muted chain-id">${c.short} · ${id}</span>` : nothing}</span>
+      ${error ? html`<span class="bad">${icon('alert')}<span class="sr-only">Check URL</span></span>`
+      : custom ? html`<span class="badge">${extra ? 'Added' : 'Custom'}</span>` : nothing}
+      ${icon('next')}
+    </button>
+    ${open ? html`<div class="chain-fields">
+      ${endpointField('rpc', id)}
+      ${endpointField('service', id)}
+      ${custom || extra ? html`<button class="ghost text-btn" @click=${() => resetChain(id)}>
+        ${extra ? html`${icon('trash')}${custom ? 'Remove chain' : 'Cancel'}` : html`${icon('undo')}Restore defaults`}
+      </button>` : nothing}
+    </div>` : nothing}
+  </li>`
 }
 
 function settingsView() {
-  const known = new Set(builtIn), custom = (id: number) => !!(S.settings.rpc[id] || S.settings.service[id])
-  const added = [...new Set([...Object.keys(S.settings.rpc), ...Object.keys(S.settings.service)].map(Number))].filter(id => !known.has(id))
-  const ids = [...known, ...added, ...(S.addingChain && !known.has(S.addingChain) && !added.includes(S.addingChain) ? [S.addingChain] : [])]
+  const custom = (id: number) => !!(S.settings.rpc[id] || S.settings.service[id])
+  const ids = [...new Set([...networks(), ...Object.keys(S.settings.service).map(Number), ...(S.addingChain ? [S.addingChain] : [])])]
   const q = S.chainQuery.trim().toLowerCase(), customized = ids.filter(custom).length
-  const matches = (id: number) => { const c = CHAINS.find(c => c.id === id); return !q || String(id) === q || !!c && (c.short.toLowerCase().includes(q) || c.name.toLowerCase().includes(q)) }
-  const shown = ids.filter(id => matches(id) && (!S.customOnly || custom(id) || id === S.addingChain))
-  const addable = /^[1-9]\d{0,15}$/.test(q) && !ids.includes(Number(q))
-  const row = (id: number) => {
-    const c = CHAINS.find(c => c.id === id), open = S.openChain === id, name = c?.name ?? `Chain ${id}`
-    const toggle = () => { S.openChain = open ? null : id; update() }
-    return html`<tr class="click" @click=${toggle}>
-      <td>${chainChip(id)}</td>
-      <td class="grow-cell">${name}</td>
-      <td>${custom(id) ? html`<span class="badge">${c ? 'Custom' : 'Added'}</span>` : nothing}</td>
-      <td>${disclose(open, `Settings for ${name}`, toggle)}</td>
-    </tr>
-    ${open ? html`<tr class="details"><td colspan="4">
-      ${endpointField('rpc', id)}
-      ${endpointField('service', id)}
-      ${custom(id) ? html`<button class="ghost" @click=${() => resetChain(id)}>${c ? 'Reset to default' : 'Remove'}</button>` : nothing}
-    </td></tr>` : nothing}`
+  const matches = (id: number) => {
+    const c = CHAINS.find(c => c.id === id)
+    return !q || String(id) === q || !S.enterChainId && [networkName(id), c?.short, c?.name].some(s => s?.toLowerCase().includes(q))
   }
-  return html`<section class="card">
-    <div class="row"><h2 class="grow">Settings</h2>
-      <button class="ghost close" aria-label="Close settings" data-tip=${S.closing ? 'Checking your last change…' : 'Close'} ?disabled=${S.closing} @click=${closeSettings}>
-        ${S.closing ? html`<i class="spin"></i>` : html`<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>`}
+  const shown = ids.filter(id => matches(id) && (!S.customOnly || !customized || custom(id) || id === S.addingChain))
+  const addable = /^[1-9]\d*$/.test(q) && Number.isSafeInteger(Number(q)) && !ids.includes(Number(q))
+  const add = () => {
+    S.addingChain = S.openChain = Number(q); S.customOnly = S.enterChainId = false
+    update(); focusAfterRender(`#rpc-${Number(q)}`)
+  }
+  return html`<section class="card settings">
+    <div class="title-row settings-head">
+      <h1 tabindex="-1">Settings</h1>
+      <button class="ghost icon-btn close" aria-label="Close settings" data-tip=${S.closing ? 'Checking your last change…' : 'Close (Esc)'} ?disabled=${S.closing} @click=${closeSettings}>
+        ${S.closing ? html`<i class="spin"></i>` : icon('close')}
       </button>
     </div>
-    <label class="endpoint">
-      <span class="small muted">Safe API key</span>
-      <input class="mono small" spellcheck="false" autocomplete="off" placeholder="Optional: raises Safe's rate limits" .value=${live(S.settings.apiKey)}
-        @input=${(e: any) => { S.settings.apiKey = e.target.value; applySettings(); S.settingsChanged = true }}>
-    </label>
-    <div class="row">
-      <input class="grow" type="search" placeholder="Search chains" aria-label="Search chains" .value=${live(S.chainQuery)} @input=${(e: any) => { S.chainQuery = e.target.value; update() }}>
-      ${customized ? html`<button class=${`pick text ${S.customOnly ? 'on' : ''}`} aria-pressed=${S.customOnly} @click=${() => { S.customOnly = !S.customOnly; update() }}>Customized ${customized}</button>` : nothing}
+    <div class="setting">
+      <h2>Appearance</h2>
+      <div class="segs" role="group" aria-label="Appearance">
+        ${appearanceButton('system', 'System')}${appearanceButton('light', 'Light')}${appearanceButton('dark', 'Dark')}
+      </div>
     </div>
-    <div class="scroll"><table class="list"><tbody>${shown.map(row)}</tbody></table></div>
-    ${addable ? html`<div><button class="ghost" @click=${() => { S.addingChain = S.openChain = Number(q); S.customOnly = false; update() }}>+ Add chain ${q}</button></div>`
-    : !shown.length ? html`<div class="small muted">No chain matches "${S.chainQuery.trim()}"</div>` : nothing}
-    ${customized ? html`<div class="row"><span class="grow"></span><button class="ghost" @click=${() => { S.settings.rpc = {}; S.settings.service = {}; S.edits = {}; S.addingChain = null; applySettings(); S.settingsChanged = true; update() }}>Reset all to defaults</button></div>` : nothing}
+    <div class="setting">
+      <span class="setting-title"><label for="safe-key">Safe API key</label>
+        ${info('Optional. Raises the Safe service rate limit. Saved in this browser and sent only to api.safe.global.')}</span>
+      <div class="field">
+        <input id="safe-key" type=${S.showKey ? 'text' : 'password'} spellcheck="false" autocomplete="off" placeholder="Optional"
+          .value=${live(S.settings.apiKey)} @input=${(e: InputEvent) => { S.settings.apiKey = (e.target as HTMLInputElement).value; applySettings(); S.settingsChanged = true; update() }}>
+        <button class="ghost icon-btn" aria-label=${S.showKey ? 'Hide API key' : 'Show API key'} @click=${() => { S.showKey = !S.showKey; update() }}>
+          ${icon(S.showKey ? 'hidden' : 'eye')}</button>
+      </div>
+    </div>
+    ${!storageOk ? html`<div class="notice" role="status">Browser storage is unavailable. Changes will last only while this page stays open.</div>` : nothing}
+    <section class="chain-settings">
+      <div class="title-row">
+        <h2>Chains <span class="muted">${ids.length}</span></h2>
+        <button class="ghost text-btn" @click=${() => {
+          S.enterChainId = !S.enterChainId; S.chainQuery = ''; S.customOnly = false; S.resetting = false
+          update(); focusAfterRender('#chain-search')
+        }}>${S.enterChainId ? 'Cancel' : html`${icon('plus')}Add chain`}</button>
+      </div>
+      <div class="chain-filters">
+        <div class="field grow">${icon(S.enterChainId ? 'chain' : 'search')}
+          <input id="chain-search" type="search" inputmode=${S.enterChainId ? 'numeric' : 'search'} autocomplete="off" spellcheck="false"
+            placeholder=${S.enterChainId ? 'New chain ID' : 'Search by name or chain ID'} aria-label=${S.enterChainId ? 'New chain ID' : 'Search chains'}
+            .value=${live(S.chainQuery)} @input=${(e: InputEvent) => { S.chainQuery = (e.target as HTMLInputElement).value; update() }}
+            @keydown=${(e: KeyboardEvent) => { if (e.key === 'Enter' && addable) add() }}>
+        </div>
+        ${customized && !S.enterChainId ? html`<button class=${S.customOnly ? 'pick on' : 'pick'} aria-pressed=${S.customOnly}
+          @click=${() => { S.customOnly = !S.customOnly; update() }}>Customized ${customized}</button>` : nothing}
+      </div>
+      ${addable ? html`<button class="add-chain" @click=${add}>${icon('plus')}Add chain ${q}</button>`
+      : S.enterChainId && !q ? nothing
+      : !shown.length ? html`<div class="empty-chains muted" role="status">${S.enterChainId ? 'Enter a positive numeric chain ID.' : 'No matching chains'}</div>`
+      : html`<ul class="settings-list">${shown.map(id => settingsChain(id, custom(id)))}</ul>`}
+      ${customized && !S.enterChainId ? html`<div class="reset-chains">${S.resetting
+        ? html`<span>Reset ${plural(customized, 'customized chain')}?</span>
+          <button class="ghost cancel-reset" @click=${() => { S.resetting = false; update(); focusAfterRender('.reset-all') }}>Cancel</button>
+          <button class="bad-btn" @click=${resetAllChains}>Reset all</button>`
+        : html`<button class="ghost reset-all" @click=${() => { S.resetting = true; update(); focusAfterRender('.cancel-reset') }}>${icon('undo')}Reset all chains</button>`}
+      </div>` : nothing}
+    </section>
   </section>`
 }
 
-/** Connected: the address (with copy) and Disconnect. Otherwise the wallets this browser has. */
-const walletMenu = () => html`<div class="menu" role="menu">${S.account
-  ? html`<div class="row">${addr(S.account)}</div><button class="ghost" role="menuitem" @click=${disconnect}>Disconnect</button>`
+/** Wallets announce themselves through the browser. Keep focus inside the open menu until selection, Escape or Tab. */
+const walletMenu = () => html`<div class="menu" role="menu" aria-label="Wallet">${S.account
+  ? html`<div class="row">${avatar(S.account)}${addr(S.account, {})}</div><button class="ghost danger" role="menuitem" @click=${disconnect}>${icon('disconnect')}Disconnect</button>`
   : S.wallets.length ? S.wallets.map(w => html`<button class="ghost" role="menuitem" @click=${() => connect(w)}><img src=${w.info.icon} alt="">${w.info.name}</button>`)
-  : html`<div class="muted small">No browser wallet found</div>`}</div>`
+  : html`<div class="muted small" role="status">No browser wallet found</div>`}</div>`
 
-/** Connect, the connected account, and Disconnect, in the header. A signing link's progress card and Proposers also offer Connect. */
+/** The same trigger in the header and at the point of signing. */
 function walletButton(at: MenuAt = 'header') {
-  return html`<span class=${at === 'card' ? 'wallet in-card' : 'wallet'}>
+  const open = S.walletMenu === at
+  return html`<span class=${at === 'card' ? 'wallet in-card' : 'wallet'} data-wallet=${at}>
     ${S.account
-      ? html`<button class="account" aria-haspopup="menu" aria-expanded=${S.walletMenu === at} @click=${() => { S.walletMenu = S.walletMenu === at ? false : at; update() }}><i class="dot"></i><span class="mono">${short(S.account)}</span></button>`
-      : html`<button class=${at === 'header' ? nothing : 'glint'} aria-haspopup="menu" aria-expanded=${S.walletMenu === at} @click=${() => connect(undefined, at)}>Connect wallet</button>`}
-    ${S.walletMenu === at ? walletMenu() : nothing}
+      ? html`<button class="account" aria-haspopup="menu" aria-expanded=${open} @click=${() => toggleWallet(at)}>
+          ${avatar(S.account)}<span class="mono">${short(S.account)}</span>${icon('down')}</button>`
+      : html`<button class=${at === 'header' ? 'connect' : 'glint connect'} aria-haspopup="menu" aria-expanded=${open} ?disabled=${S.connecting}
+          @click=${() => connect(undefined, at)}>${S.connecting ? html`<i class="spin"></i>Connecting…` : html`${icon('wallet')}Connect wallet`}</button>`}
+    ${open ? walletMenu() : nothing}
   </span>`
 }
 
+function home(e: MouseEvent) {
+  if (e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return
+  e.preventDefault()
+  if (S.settingsOpen) return void closeSettings()
+  if (S.mode === 'compose') return void (S.stage > 1 ? goTo(1) : document.querySelector<HTMLInputElement>('[data-address="0"]')?.focus())
+  if (S.mode === 'proposers') return leaveProposers(1)
+  history.pushState({ stage: 1 }, '', location.pathname + location.search); route()
+}
+
 function view(): TemplateResult {
+  const wide = !S.settingsOpen && (S.mode === 'batch' || S.mode === 'compose' && S.stage === 3)
+  const welcome = !S.settingsOpen && S.mode === 'compose' && S.stage === 1 && initial()
   return html`
-  <header>
-    <a class="brand grow" href=${location.pathname + location.search} @click=${(e: Event) => { e.preventDefault(); if (S.mode === 'compose') return void (S.stage > 1 && goTo(1)); if (S.mode === 'proposers') return leaveProposers(1); history.pushState({ stage: 1 }, '', location.pathname + location.search); route() }}>Safe Sync</a>
-    ${S.settingsOpen ? nothing : html`<button class="ghost icon-btn" aria-label="Settings" data-tip="Settings" @click=${openSettings}>
-      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-    </button>`}
+  <header><div class="topbar">
+    <a class="brand" href=${location.pathname + location.search} @click=${home}><img src=${markUrl} width="34" height="34" alt="">Safe Sync</a>
+    <span class="grow"></span>
+    ${S.settingsOpen ? nothing : html`<button class="ghost icon-btn" aria-label="Settings" data-tip="Settings" @click=${openSettings}>${icon('settings')}</button>`}
     ${walletButton()}
-  </header>
-  <main class=${S.settingsOpen || S.mode !== 'batch' ? 'narrow' : ''}>${S.settingsOpen ? settingsView() : S.mode === 'batch' ? batchView() : S.mode === 'proposers' ? html`${stageBar(2, true)}${proposersView()}` : composeView()}</main>
-  ${S.dropping ? html`<div class="drop-over" aria-hidden="true"><span>${shareIcon('download')}Drop to open</span></div>` : nothing}`
+  </div></header>
+  ${S.walletError ? html`<div class="wallet-error" role="alert">${icon('alert')}<span class="grow">${S.walletError}</span>
+    <button class="ghost icon-btn" aria-label="Dismiss wallet error" @click=${() => { S.walletError = ''; update() }}>${icon('close')}</button></div>` : nothing}
+  <main class=${wide ? 'wide' : welcome ? 'start' : ''}>
+    ${S.settingsOpen ? settingsView() : S.mode === 'batch' ? batchView() : S.mode === 'proposers' ? html`${stageBar(2, true)}${proposersView()}` : composeView()}
+  </main>
+  ${S.dropping ? html`<div class="drop-over" aria-hidden="true"><span>${icon('upload')}${inBuilder() ? 'Drop JSON or a batch file' : 'Drop to open'}</span></div>` : nothing}`
 }
 
 function route() {

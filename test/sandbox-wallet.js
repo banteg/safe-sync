@@ -60,10 +60,29 @@
   announce()
 
   const box = document.createElement('div')
-  // Bottom-left: the app keeps its main buttons on the right.
-  box.style.cssText = 'position:fixed;left:12px;bottom:12px;z-index:99;background:#f0b45a;color:#1b1300;border-radius:10px;padding:8px 12px;font:13px system-ui;box-shadow:0 6px 20px rgba(0,0,0,.25);display:flex;gap:12px;align-items:center;flex-wrap:wrap;max-width:calc(100vw - 24px)'
-  box.innerHTML = '<b>Sandbox wallet</b><label style="display:flex;gap:6px;align-items:center">Signing as <select></select></label>'
-    + '<label style="display:flex;gap:6px;align-items:center"><input type="checkbox" style="width:auto"> Reject next request</label>'
+  // A small, distinct developer strip. It reserves its own space so the app's controls stay reachable.
+  box.className = 'sandbox-wallet'
+  box.innerHTML = `<style>
+    .sandbox-wallet {
+      font: 500 13px var(--sans, system-ui); position: fixed; bottom: 0; left: 0; right: 0; z-index: 99;
+      background: #fff1d2; color: #623f08; border-top: 1px solid #edcd89;
+      display: flex; align-items: center; justify-content: center; gap: 16px; flex-wrap: wrap;
+      padding: 7px 12px max(7px, env(safe-area-inset-bottom));
+    }
+    .sandbox-wallet label { display: flex; align-items: center; gap: 7px; cursor: pointer; }
+    .sandbox-wallet select { font-size: 13px; color: inherit; background: #fffaf0; border-color: #e0c07e; padding: 6px; width: auto; max-width: 40vw; }
+    .sandbox-wallet input { margin: 0; width: 16px; height: 16px; accent-color: #9e5a01; }
+    @media (max-width: 610px) {
+      .sandbox-wallet { gap: 8px; padding-inline: 6px; font-size: 12px; flex-wrap: nowrap; }
+      .sandbox-wallet span { display: none; }
+      .sandbox-wallet select { font-size: 12px; }
+      .sandbox-wallet label { gap: 4px; white-space: nowrap; }
+    }
+    @media (max-width: 370px) { .sandbox-wallet select { max-width: 35vw; } }
+    [data-theme="dark"] .sandbox-wallet { background: #312616; color: #ffd18c; border-color: #634e2c; }
+    [data-theme="dark"] .sandbox-wallet select { background: #47351c; border-color: #73562a; }
+  </style><b>Sandbox<span> wallet</span></b><select aria-label="Sandbox account"></select>
+    <label><input type="checkbox" aria-label="Reject next request">Reject next<span>request</span></label>`
   const select = box.querySelector('select')
   for (const a of cfg.accounts) select.add(new Option(`${a.label} · ${a.address.slice(0, 6)}…${a.address.slice(-4)}`, a.address))
   select.value = account
@@ -72,7 +91,11 @@
   // Outside <body>, which the app renders into, with room below the page so it never covers the app's buttons.
   addEventListener('DOMContentLoaded', () => {
     document.documentElement.appendChild(box)
-    const room = () => (document.documentElement.style.paddingBottom = box.offsetHeight + 24 + 'px')
-    room(); addEventListener('resize', room)
+    const room = () => {
+      const root = document.documentElement.style
+      root.setProperty('--sandbox-room', box.offsetHeight + 'px')
+      root.paddingBottom = 'var(--sandbox-room)'
+    }
+    room(); new ResizeObserver(room).observe(box)
   })
 })()
