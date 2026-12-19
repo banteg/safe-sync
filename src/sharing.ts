@@ -173,7 +173,11 @@ function lines(rs: RawSig[]): string {
   const ns = rs.map(r => r.line)
   return ns.length === 1 ? `Line ${ns[0]}` : `Lines ${ns.slice(0, 2).join(', ')}${ns.length > 2 ? ` and ${ns.length - 2} more` : ''}`
 }
-const breathe = () => new Promise<void>(r => setTimeout(r, 0))
+// Recovery is CPU work even though the API is async. Let input and paint run between slices,
+// including on slower phones where a fixed number of recoveries can take hundreds of ms.
+const scheduler = (globalThis as { scheduler?: { yield?: () => Promise<void> } }).scheduler
+const breathe = () => scheduler?.yield?.() ?? new Promise<void>(r => setTimeout(r, 0))
+const SLICE_MS = 12
 
 /**
  * Raw signatures, bound to rows: those with a safeTxHash to every row with it; those without, by recovery, to the rows
@@ -226,12 +230,11 @@ async function bindRaw(b: Batch, raw: readonly RawSig[], owners?: readonly (read
   if (unread) throw new Error(`${lines(bare)}: a signature on its own can't be matched until every Safe's owners are read. ${USE_LINK}`)
   if (bare.length * rowsOf.size > MAX_MATCH) throw new Error(`${lines(bare)}: too many transactions here to match a signature on its own. ${USE_LINK}`)
   const miss: RawSig[] = [], twice: RawSig[] = []
-  let work = 0
+  let start = performance.now()
   for (const r of bare) {
     const hit: Hex[] = []
     for (const [h, rows] of rowsOf) {
-      work++
-      if (work % 64 === 0) await breathe() // a long match leaves the page responsive
+      if (performance.now() - start >= SLICE_MS) { await breathe(); start = performance.now() }
       const who = (await sigOwner(h, r.sig).catch(() => undefined))?.toLowerCase()
       if (who && rows.some(i => sets[i]?.has(who))) hit.push(h)
     }
@@ -318,7 +321,9 @@ export type Merge = { added: Proof[]; duplicate: number; notOwner: number; inval
  */
 export async function mergeSigs(hashes: Hex[], owners: (readonly Address[] | undefined)[], held: Held[], sigs: [number, Hex][]): Promise<Merge> {
   const m: Merge = { added: [], duplicate: 0, notOwner: 0, invalid: 0, pending: 0 }
+  let start = performance.now()
   for (const [i, raw] of sigs) {
+    if (performance.now() - start >= SLICE_MS) { await breathe(); start = performance.now() }
     const sig = raw.toLowerCase() as Hex
     const owner = i < hashes.length && /^0x[0-9a-f]{130}$/.test(sig) ? await sigOwner(hashes[i], sig).catch(() => undefined) : undefined
     if (!owner) { m.invalid++; continue }
@@ -335,7 +340,9 @@ export async function mergeSigs(hashes: Hex[], owners: (readonly Address[] | und
 /** Once a row's owners are read: the signatures of anyone who isn't one are dropped. Returns how many. */
 export function keepOwners(owners: readonly Address[], held: Held): number {
   let n = 0
-  for (const k of [...held.keys()]) if (!owners.some(o => o.toLowerCase() === k)) held.delete(k), n++
+  if (!held.size) return n
+  const current = new Set(owners.map(o => o.toLowerCase()))
+  for (const k of held.keys()) if (!current.has(k)) held.delete(k), n++
   return n
 }
 

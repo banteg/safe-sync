@@ -6,7 +6,7 @@ import { afterAll, beforeAll, expect, test } from 'bun:test'
 import { deflateRawSync, inflateRawSync } from 'node:zlib'
 import { concat, createWalletClient, encodeFunctionData, http, keccak256, pad, publicActions, toHex, type Address, type Hex } from 'viem'
 import {
-  batchId, batchKey, client, config, decodeBatch, encodeBatch, execData, executedAt, executionOutcome, MAX_LINK, normalizeSig, pack, packSigs, parseActions, prepareTarget, readSafe,
+  batchId, batchKey, client, config, decodeBatch, decodeLink, encodeBatch, execData, executedAt, executionOutcome, MAX_LINK, normalizeSig, pack, packSigs, parseActions, prepareTarget, readSafe,
   SAFE_ABI, safeTxHash, sigOwner, unpack, walletTypedData, ZERO, type Batch, type Tx,
 } from '../src/safe'
 import * as svc from '../src/service'
@@ -36,10 +36,24 @@ function earlier(b: Batch): Promise<string> {
   return pack(JSON.stringify({ v: b.signing ? 2 : 1, ...(b.signing ? { m: b.signing } : {}), title: b.title, created: b.created, labels: b.labels, src: b.src, p, t }))
 }
 
+test('hash reuse is limited to frozen transactions, and a nonce or payload change always gets its own hash', () => {
+  const draft = tx(1), frozen = Object.freeze({ ...draft })
+  const first = safeTxHash(draft)
+  expect(safeTxHash(frozen)).toBe(first)
+  draft.nonce++
+  const second = safeTxHash(draft)
+  expect(second).not.toBe(first)
+  expect(second).toBe(safeTxHash({ ...frozen, nonce: draft.nonce }))
+  draft.data = '0x1234'
+  expect(safeTxHash(draft)).not.toBe(second)
+  expect(safeTxHash(frozen)).toBe(first)
+})
+
 test('a link is packed bytes with its signing mode in its header; the JSON links of versions 1 and 2 still open, as the same batch with the same fingerprint', async () => {
   const plain = await encodeBatch(base)
   expect([...linkBytes(plain).slice(0, 2)]).toEqual([3, 0]) // version 3, the Safe service
   expect(await decodeBatch(plain)).toEqual(base)
+  expect(await decodeLink(plain)).toEqual({ batch: base, legacy: false })
   expect('signing' in (await decodeBatch(plain))).toBe(false)
   // The fingerprint an ordinary link has always had.
   expect(batchId(base)).toBe(keccak256(toHex(base.txs.map(safeTxHash).join(''))).slice(2, 10).replace(/(.{4})/, '$1-'))
@@ -54,6 +68,7 @@ test('a link is packed bytes with its signing mode in its header; the JSON links
   // A link made before version 3 opens as the batch it always was, and is far longer for what it says.
   for (const b of [base, { ...base, signing: 'link' as const }, { ...base, signing: 'onchain' as const }]) {
     const old = await earlier(b), back = await decodeBatch(old)
+    expect(await decodeLink(old)).toEqual({ batch: b, legacy: true })
     expect(JSON.parse(await unpack(old)).v).toBe(b.signing ? 2 : 1)
     expect(back).toEqual(b)
     expect(batchId(back)).toBe(batchId(b))

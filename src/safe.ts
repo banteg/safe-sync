@@ -692,7 +692,16 @@ const SAFE_TX_TYPES = {
 const message = (tx: Tx) => ({ to: tx.to, value: BigInt(tx.value), data: tx.data, operation: tx.operation, safeTxGas: 0n, baseGas: 0n, gasPrice: 0n, gasToken: ZERO, refundReceiver: ZERO, nonce: BigInt(tx.nonce) })
 const domain = (tx: Tx) => ({ chainId: tx.chainId, verifyingContract: tx.safe })
 
-export const safeTxHash = (tx: Tx): Hex => hashTypedData({ domain: domain(tx), types: SAFE_TX_TYPES, primaryType: 'SafeTx', message: message(tx) })
+// Opened transactions have only primitive fields and are frozen. Reuse their exact hashes for the
+// fingerprint, row and signature bundles. Drafts can still change nonce, so always recompute those.
+const hashes = new WeakMap<Tx, Hex>()
+export function safeTxHash(tx: Tx): Hex {
+  const previous = hashes.get(tx)
+  if (previous) return previous
+  const hash = hashTypedData({ domain: domain(tx), types: SAFE_TX_TYPES, primaryType: 'SafeTx', message: message(tx) })
+  if (Object.isFrozen(tx)) hashes.set(tx, hash)
+  return hash
+}
 /** What a Ledger shows when it cannot clear-sign: compare these with the device screen. */
 export const domainHash = (tx: Tx): Hex => hashDomain({ domain: domain(tx), types: { EIP712Domain: [{ name: 'chainId', type: 'uint256' }, { name: 'verifyingContract', type: 'address' }] } })
 export const messageHash = (tx: Tx): Hex => hashStruct({ data: message(tx), primaryType: 'SafeTx', types: SAFE_TX_TYPES })
@@ -1003,8 +1012,13 @@ function readBatch(bytes: Uint8Array): Batch {
 }
 
 export async function decodeBatch(s: string): Promise<Batch> {
+  return (await decodeLink(s)).batch
+}
+
+/** Only links from the old JSON formats need repacking before sharing. */
+export async function decodeLink(s: string): Promise<{ batch: Batch; legacy: boolean }> {
   const bytes = await inflate(s)
-  if (bytes[0] === 3) return readBatch(bytes)
+  if (bytes[0] === 3) return { batch: readBatch(bytes), legacy: false }
   if (bytes[0] !== 0x7b) throw new Error('Unsupported batch version') // versions 1 and 2 are JSON: {
   const j: Packed = JSON.parse(new TextDecoder().decode(bytes))
   if (j.v !== 1 && j.v !== 2) throw new Error('Unsupported batch version')
@@ -1018,7 +1032,8 @@ export async function decodeBatch(s: string): Promise<Batch> {
     if (!/^0x([0-9a-f]{2})*$/i.test(d)) throw new Error('Bad calldata')
     return { chainId, safe: sa, nonce, to: to === 'self' ? sa : getAddress(to), value, data: d as Hex, operation }
   })
-  return { title: String(j.title ?? ''), created: Number(j.created), labels: j.labels ?? {}, src: j.src ?? null, txs, ...(j.v === 2 ? { signing: j.m } : {}) }
+  const batch = { title: String(j.title ?? ''), created: Number(j.created), labels: j.labels ?? {}, src: j.src ?? null, txs, ...(j.v === 2 ? { signing: j.m } : {}) }
+  return { batch, legacy: true }
 }
 
 /**

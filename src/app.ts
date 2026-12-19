@@ -7,7 +7,7 @@ import { CHAINS } from './chains'
 import { LOGO } from './logos'
 import { icon, avatar } from './icons'
 import {
-  batchId, batchKey, chainName, chainOf, client, config, decodeBatch, delegateHash, delegateTypedData, describe, domainHash, encodeBatch, execData,
+  batchId, batchKey, chainName, chainOf, client, config, decodeBatch, decodeLink, delegateHash, delegateTypedData, describe, domainHash, encodeBatch, execData,
   executedAt, executionOutcome, type Executed, findSafe, isStale, linesFromTx, linesFromTxBuilder, messageHash, msg, normalizeSig, onchainHash, parseActions, parseProposersPath, pickNonce, prepareTarget,
   type ProposerChanges, proposersPath, readSafe, resolveNames, revertData, revertReason, SAFE_ABI, safeTxHash, settingsFrom, short, sigOwner, SIGNINGS, signingOf, totpNow, txBuilderFrom,
   walletTypedData, ZERO,
@@ -132,7 +132,7 @@ const S = {
   batch: null as Batch | null, encoded: '', id: '', rows: [] as Row[], loadError: '', pasted: '', // encoded: the batch's part of its link, as opened
   // A link batch: whether the address bar holds every signature here ('behind': too long for it), whether it's updated yet
   // (not before the signatures it was opened with are merged), merges under way, and what the last one did.
-  bar: 'ok' as 'ok' | 'behind', urlReady: false, merging: 0, mergeNote: '', mergeError: false, mergeAdded: 0,
+  bar: 'ok' as 'ok' | 'behind', urlReady: false, urlLength: 0, merging: 0, mergeNote: '', mergeError: false, mergeAdded: 0,
   wallets: [] as Wallet[], provider: null as any, account: null as Address | null, walletMenu: false as false | MenuAt,
   delegations: {} as Record<string, DelegationLookup>, // keyed "account:chainId"
   signing: false, executing: false, waiting: false, current: null as Row | null, execQueue: [] as Row[], gas: {} as Record<string, Gas>, // gas keyed "account:safeTxHash"
@@ -849,7 +849,8 @@ function saveLink() {
 // says who approved. What this browser sent and the chain hasn't confirmed yet is, so a reload goes on waiting for it
 // instead of approving twice.
 const sigKey = (r: { hash: Hex }) => `safesync:sig:${r.hash}`
-const proofKey = (h: Hex, owner: string) => `safesync:link-proof:${h}:${owner}`
+const proofPrefix = 'safesync:link-proof:'
+const proofKey = (h: Hex, owner: string) => `${proofPrefix}${h}:${owner}`
 const oldProofKey = (h: Hex) => `safesync:link-sig:${h}` // where an earlier version kept a link batch's signatures: still read
 /** Keeps a row's signatures in this browser. When it won't store them, the row says so: they're only in this page. */
 function saveSigs(r: Row) {
@@ -865,14 +866,25 @@ function saveSigs(r: Row) {
   r.unsaved = !ok
 }
 /** Stored signatures these rows haven't already recovered, from any tab or an earlier visit. */
-function keptSigs(rows: Row[]): [number, Hex][] {
-  let keys: string[] = []
-  try { keys = Object.keys(localStorage) } catch {}
+function keptSigs(rows: Row[], changed?: Set<string>): [number, Hex][] {
+  // Index once, even when the same transaction is in several rows. A peer tab tells us which
+  // keys changed, so only opening a batch or returning to the tab needs a full scan.
+  const keys = new Map<string, string[]>(rows.map(r => [r.hash, []]))
+  try {
+    for (const k of changed ?? Object.keys(localStorage)) {
+      if (!k.startsWith(proofPrefix)) continue
+      const end = k.indexOf(':', proofPrefix.length)
+      if (end > 0) keys.get(k.slice(proofPrefix.length, end))?.push(k)
+    }
+  } catch {}
   return rows.flatMap((r, i) => {
+    const own = keys.get(r.hash)!, legacy = oldProofKey(r.hash)
+    const old = !changed || changed.has(legacy) ? store.get<Record<string, { sig?: unknown }>>(legacy, {}) : {}
+    if (!own.length && !Object.keys(old).length) return []
     const known = new Set<string>(Object.values(r.sigs).map(x => x.sig))
     const stored = [
-      ...keys.filter(k => k.startsWith(proofKey(r.hash, ''))).map(k => store.get<unknown>(k, '')),
-      ...Object.values(store.get<Record<string, { sig?: unknown }>>(oldProofKey(r.hash), {})).map(x => x?.sig),
+      ...own.map(k => store.get<unknown>(k, '')),
+      ...Object.values(old).map(x => x?.sig),
     ]
     return stored
       .filter((x): x is Hex => typeof x === 'string' && /^0x[0-9a-fA-F]{130}$/.test(x))
@@ -912,8 +924,10 @@ async function openBatch(fragment: string, from: 'link' | 'file' = 'link') {
   stop()
   const dot = fragment.indexOf('.'), given = dot < 0 ? fragment : fragment.slice(0, dot), signed = dot < 0 ? undefined : fragment.slice(dot + 1)
   try {
-    const batch = await decodeBatch(given), mode = signingOf(batch), encoded = await shortest(batch, given)
+    const { batch, legacy } = await decodeLink(given), mode = signingOf(batch)
+    const encoded = legacy ? await shortest(batch, given) : given
     if (my !== opened) return
+    batch.txs.forEach(Object.freeze)
     activeFile = from !== 'file' && !location.hash && typeof history.state?.file === 'string' ? history.state.file : undefined
     S.batch = batch; S.encoded = encoded; S.id = batchId(batch); S.mode = 'batch'; S.loadError = ''; S.notice = ''
     S.bar = 'ok'; S.urlReady = false; S.mergeNote = ''; S.mergeError = false; S.mergeAdded = 0; S.pasted = ''; S.adding = false; S.toSend = store.get(unsentKey(), false); S.manualCopy = ''; S.shareCopied = ''; S.viewing = null; S.allCalls.clear(); shown = my; lastRead = Date.now()
@@ -970,8 +984,8 @@ async function loadRow(r: Row) {
     for (const [owner, tx] of Object.entries(r.approving ?? {})) r.sigs[owner] ? releaseApproval(r, owner, tx) : watchApproval(r, owner, tx)
     r.svc = 'off'
   } else if (r.mode === 'link') {
-    // Read, the owners decide: anyone else's signature goes. Not read, every signature stays, waiting for the check.
-    await verify(r)
+    // Link proofs enter this row only after recovery over r.hash in mergeSigs or signAll, including
+    // those from storage. The new information here is ownership. Check it again on every read.
     if (r.owners) {
       const held: Held = new Map(Object.entries(r.sigs).map(([k, x]) => [k, { owner: x.owner, sig: x.sig }]))
       if (keepOwners(r.owners, held)) { for (const k of Object.keys(r.sigs)) if (!held.has(k)) delete r.sigs[k]; syncUrl() }
@@ -1098,6 +1112,7 @@ function signedUrl(): string {
 function syncUrl() {
   if (shown !== opened || S.mode !== 'batch' || !S.batch || signingOf(S.batch) !== 'link' || !S.urlReady) return
   const url = signedUrl()
+  S.urlLength = url.length
   if (activeFile) filePages.set(activeFile, url.slice(url.indexOf('#') + 1))
   if (location.href !== url) {
     try { history.replaceState(history.state, '', url) } catch { /* This browser cannot update the address bar. */ }
@@ -1175,12 +1190,13 @@ function mergeInto(collect: (b: Batch, rows: Row[]) => Promise<{ lists: [number,
       return false
     }
     // Added to what the rows hold now, never in place of it: a signature made meanwhile stays.
+    let dirty = false
     rows.forEach((r, i) => {
       let changed = false
       for (const [k, x] of held[i]) if (!r.sigs[k] || x.sig < r.sigs[k].sig) { r.sigs[k] = { ...x, posted: false }; changed = true }
-      if (changed) saveSigs(r)
+      if (changed) { saveSigs(r); dirty = true }
     })
-    syncUrl()
+    if (dirty) syncUrl()
     const said = say(total, rows, problems)
     const accepted = !problems.length && !total.notOwner && !total.invalid
     if (said !== undefined && current()) { S.mergeAdded = said.added; S.mergeNote = said.note; S.mergeError = !accepted }
@@ -1210,8 +1226,21 @@ function addKept() {
   const sigs = keptSigs(S.rows)
   if (sigs.length) return mergeInto(async () => ({ lists: [sigs], problems: [] }), () => undefined)
 }
+const peerChanges = new WeakMap<Row[], Set<string>>()
 window.addEventListener('storage', ({ key }) => {
-  if (key && S.rows.some(r => key.startsWith(proofKey(r.hash, '')) || key === oldProofKey(r.hash))) addKept()
+  if (!key || S.mode !== 'batch' || S.batch?.signing !== 'link') return
+  const rows = S.rows
+  if (!rows.some(r => key.startsWith(proofKey(r.hash, '')) || key === oldProofKey(r.hash))) return
+  const pending = peerChanges.get(rows)
+  if (pending) return void pending.add(key)
+  const keys = new Set([key])
+  peerChanges.set(rows, keys)
+  // Block Copy link immediately, but collect a burst of peer writes together before recovering.
+  void mergeInto(async () => {
+    await new Promise(resolve => setTimeout(resolve, 0))
+    peerChanges.delete(rows)
+    return { lists: [keptSigs(rows, keys)], problems: [] }
+  }, () => undefined)
 })
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return
@@ -2837,7 +2866,7 @@ type ExecFlow = { connect: StepAt; execute: StepAt; action: unknown }
 function signaturePanel(needsSignature: boolean, flow?: Flow, exec?: ExecFlow) {
   const share = flow?.share
   const rows = S.rows, held = rows.reduce((n, r) => n + Object.keys(r.sigs).length, 0)
-  const blocked = !S.urlReady || !!S.merging, long = S.urlReady && signedUrl().length > MAX_MESSAGE
+  const blocked = !S.urlReady || !!S.merging, long = S.urlReady && S.urlLength > MAX_MESSAGE
   const sigLabel = held === 1 ? 'Copy signature' : 'Copy signatures'
   // What the link carries is what sets it apart from the button beside it, which copies the signatures alone.
   const linkTip = held ? `Copy link with ${held === 1 ? 'signature' : 'signatures'}` : 'Copy link'
