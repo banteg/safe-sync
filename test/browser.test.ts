@@ -438,6 +438,52 @@ test.skipIf(!enabled)('owner calls use the common verified ABI review and group 
   await leave(p)
 }, 45_000)
 
+test.skipIf(!enabled)('a full v1 ABI cache is scanned once, kept usable and evicted oldest first across new writes', async () => {
+  const p = await chrome.page(), abi = parseAbi(['function run(uint256 amount)'])
+  const data = encodeFunctionData({ abi, functionName: 'run', args: [10n] })
+  const txs = [ONE, TWO, THREE].map((chainId): Tx => ({ chainId, safe: sb.team, to: A4.address, data, nonce: 0, operation: 0, value: '0' }))
+  const key = (id: number) => id + ':' + A4.address.toLowerCase()
+  await p.go(app)
+  await p.js(`await new Promise((resolve, reject) => {
+    const req = indexedDB.open('safesync-verified', 1)
+    req.onupgradeneeded = () => {
+      const st = req.result.createObjectStore('abi')
+      for (let i = 0; i < 299; i++) st.put({ r: { at: i }, size: 16 }, 'old' + i)
+      const r = { chainId: ${ONE}, address: '${A4.address}', name: 'Cached', match: 'exact_match', at: Date.now(), fns: ${JSON.stringify(abi)} }
+      st.put({ r, size: JSON.stringify(r).length }, '${key(ONE)}')
+    }
+    req.onsuccess = () => { req.result.close(); resolve() }
+    req.onerror = () => reject(req.error)
+  })`)
+  await p.cdp('Page.addScriptToEvaluateOnNewDocument', { source: `
+    window.scans = 0
+    const cursor = IDBObjectStore.prototype.openCursor
+    IDBObjectStore.prototype.openCursor = function (...args) {
+      if (this.name === 'abi') window.scans++
+      return cursor.apply(this, args)
+    }` })
+  const asked = await fakeSourcify(p, (chainId, address) => ({ body: { chainId, address, abi, runtimeMatch: 'exact_match' } }))
+  const url = app + '#' + await encodeBatch({ title: 'Cache', created: Date.now(), labels: {}, src: null, signing: 'link', txs })
+  await p.go(url)
+  await p.until("document.querySelector('.calls .verified') && !document.querySelector('.calls .busy')", 'the cached and new ABIs')
+  expect(asked.map(a => a.url.pathname.split('/')[4]).sort()).toEqual([String(TWO), String(THREE)].sort())
+  expect(await p.js('return window.scans')).toBe(1)
+  const keys = await p.js(`
+    const ask = req => new Promise((resolve, reject) => { req.onsuccess = () => resolve(req.result); req.onerror = () => reject(req.error) })
+    const db = await ask(indexedDB.open('safesync-verified'))
+    const tx = db.transaction(['abi', 'sizes'])
+    const keys = await Promise.all(['abi', 'sizes'].map(name => ask(tx.objectStore(name).getAllKeys())))
+    db.close()
+    return keys`)
+  expect(keys[0]).toEqual(keys[1])
+  expect(keys[0]).toEqual([...txs.map(t => key(t.chainId)), ...Array.from({ length: 297 }, (_, i) => 'old' + (i + 2))].sort())
+  await p.go(url)
+  await p.until("document.querySelector('.calls .verified') && !document.querySelector('.calls .busy')", 'the persisted ABIs')
+  expect(asked).toHaveLength(2)
+  expect(await p.js('return window.scans')).toBe(0)
+  await leave(p)
+}, 30_000)
+
 test.skipIf(!enabled)('a slow Sourcify: each call reads Decoding… with no warning until it answers, four contracts at a time, then each call verified or marked unknown', async () => {
   sb.service.requests.length = 0
   const MULTISEND = '0x40A2aCCbd92BCA938b02010E17A5b8929b49130D'

@@ -61,14 +61,15 @@ const retryAfter = (h: string | null) => {
 async function body(res: Response, max: number): Promise<any> {
   if (Number(res.headers.get('content-length') ?? 0) > max) throw new Failed('Its answer is too large')
   if (!res.body) { const t = await res.text(); if (t.length > max) throw new Failed('Its answer is too large'); return JSON.parse(t) }
-  const reader = res.body.getReader(), parts: Uint8Array[] = []
+  const reader = res.body.getReader(), decoder = new TextDecoder()
+  let text = ''
   for (let n = 0; ;) {
     const { done, value } = await reader.read()
     if (done) break
     if ((n += value.length) > max) { await reader.cancel().catch(() => {}); throw new Failed('Its answer is too large') }
-    parts.push(value)
+    text += decoder.decode(value, { stream: true })
   }
-  return JSON.parse(new TextDecoder().decode(await new Blob(parts as BlobPart[]).arrayBuffer()))
+  return JSON.parse(text + decoder.decode())
 }
 /**
  * One GET of a contract's record: undefined when Sourcify has none. Only the chain id, the address and the fields go:
@@ -157,14 +158,32 @@ function routeOf(j: any, chainId: number, address: Address): Route {
 
 // IndexedDB, so a large ABI never crowds out what localStorage keeps (signatures). Bounded by count and size; anything
 // it can't do (a private window, no IndexedDB) just leaves the cache in memory.
-const DB = { name: 'safesync-verified', store: 'abi', maxEntries: 300, maxBytes: 8 << 20 }
+const DB = { name: 'safesync-verified', store: 'abi', sizes: 'sizes', maxEntries: 300, maxBytes: 8 << 20 }
+type Size = { k: string; at: number; size: number }
 let db: Promise<IDBDatabase | undefined> | undefined
 function open(): Promise<IDBDatabase | undefined> {
   return (db ??= new Promise(resolve => {
     try {
-      const rq = indexedDB.open(DB.name, 1)
-      rq.onupgradeneeded = () => rq.result.createObjectStore(DB.store)
-      rq.onsuccess = () => resolve(rq.result)
+      const rq = indexedDB.open(DB.name, 2)
+      rq.onupgradeneeded = e => {
+        const sizes = rq.result.createObjectStore(DB.sizes, { keyPath: 'k' })
+        if (!e.oldVersion) { rq.result.createObjectStore(DB.store); return }
+        // Index a v1 cache once. Subsequent evictions read only these small records, never every ABI.
+        const scan = rq.transaction!.objectStore(DB.store).openCursor()
+        scan.onsuccess = () => {
+          const x = scan.result
+          if (!x) return
+          sizes.put({ k: x.key, at: x.value?.r?.at ?? 0, size: x.value?.size ?? 0 })
+          x.continue()
+        }
+      }
+      rq.onsuccess = () => {
+        const d = rq.result
+        d.onversionchange = () => { d.close(); db = undefined }
+        // An older tab can block the upgrade. Use memory while it's open, then resume caching.
+        db = Promise.resolve(d)
+        resolve(d)
+      }
       rq.onerror = () => resolve(undefined)
       rq.onblocked = () => resolve(undefined)
     } catch { resolve(undefined) }
@@ -182,22 +201,34 @@ async function diskGet(k: string, chainId: number, address: Address): Promise<Re
   if (!fns.every(Boolean)) return
   return { chainId, address: getAddress(address), name: typeof r.name === 'string' && (!r.name || IDENT.test(r.name)) ? r.name : '', match: r.match, at: r.at, fns }
 }
+// Results that arrive while the eviction metadata is being read share one read and one transaction.
+const writes = new Map<string, { r: Record; size: number }>()
 async function diskPut(k: string, r: Record) {
   const d = await open()
   if (!d) return
+  const size = JSON.stringify(r).length
+  if (size > DB.maxBytes) return
+  const writing = writes.size > 0
+  writes.set(k, { r, size })
+  if (writing) return
   try {
-    const size = JSON.stringify(r).length, st = d.transaction(DB.store, 'readwrite').objectStore(DB.store)
-    await ask(st.put({ r, size }, k))
-    const all: { k: string; at: number; size: number }[] = []
-    await new Promise<void>((resolve, reject) => {
-      const c = st.openCursor()
-      c.onsuccess = () => { const x = c.result; if (!x) return resolve(); all.push({ k: String(x.key), at: x.value?.r?.at ?? 0, size: x.value?.size ?? 0 }); x.continue() }
-      c.onerror = () => reject(c.error)
-    })
+    const tx = d.transaction([DB.store, DB.sizes], 'readwrite')
+    const st = tx.objectStore(DB.store), sizes = tx.objectStore(DB.sizes)
+    const previous: Size[] = await ask(sizes.getAll())
+    const all = previous.filter(x => !writes.has(x.k))
+    for (const [k, { r, size }] of writes) {
+      const entry = { k, at: r.at, size }
+      all.push(entry)
+      st.put({ r }, k)
+      sizes.put(entry)
+    }
     all.sort((a, b) => b.at - a.at) // newest first; the oldest go
     let bytes = 0
-    for (const [i, x] of all.entries()) if ((bytes += x.size) > DB.maxBytes || i >= DB.maxEntries) st.delete(x.k)
-  } catch {}
+    for (const [i, x] of all.entries()) if ((bytes += x.size) > DB.maxBytes || i >= DB.maxEntries) {
+      st.delete(x.k)
+      sizes.delete(x.k)
+    }
+  } catch {} finally { writes.clear() }
 }
 
 // ---- looking up

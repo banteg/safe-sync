@@ -263,6 +263,17 @@ test('no answer in time, an answer too large, and many contracts at once stay wi
   expect(many.every(a => 'fn' in verified.explain(CHAIN, a, data))).toBe(true)
 })
 
+test('a multi-byte source character can straddle response chunks', async () => {
+  const content = '/* λ 🌊 */', bytes = new TextEncoder().encode(JSON.stringify(record(VAULT, { sources: { 'A.sol': { content } } })))
+  verified.net.fetch = async () => new Response(new ReadableStream({
+    start(controller) {
+      for (const b of bytes) controller.enqueue(Uint8Array.of(b))
+      controller.close()
+    },
+  }))
+  expect((await verified.source(CHAIN, VAULT)).files).toEqual([{ name: 'A.sol', content }])
+})
+
 test('source code: fetched once per contract when asked, every file kept apart, and tried again after a failure', async () => {
   let fail = true
   answer = url => {
