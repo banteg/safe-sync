@@ -97,6 +97,39 @@ ui('Action aligns all six icons and text lines at narrow, wide and breakpoint wi
   expect(await p.js(measureChoices)).toEqual([])
 }, 30_000)
 
+ui('Network names, warnings and signature counts share the available width without breaking words', async () => {
+  const p = await load()
+  // Keep the real warning and checkbox from the three-chain fixture. Exercise longer labels and counts too.
+  await p.js(`
+    const grid = document.querySelector('.network-grid')
+    const warning = grid.querySelector('.network.drift')
+    grid.replaceChildren(...['Creditcoin', 'Arbitrum Nova', 'Base Sepolia', 'ETH Sepolia'].map((name, i) => {
+      const button = warning.cloneNode(true)
+      button.querySelector('.network-text > span').textContent = name
+      button.querySelector('.network-count > span').textContent = i ? '5/9' : '12/23'
+      return button
+    }))
+    await document.fonts.ready
+  `)
+  for (const width of [320, 375, 460, 461, 610, 611, 625, 720, 820, 821, 837, 1280]) {
+    await resize(p, width)
+    const issues = await p.js(`
+      const issues = []
+      for (const button of document.querySelectorAll('.network')) {
+        const name = button.querySelector('.network-text > span')
+        const range = document.createRange()
+        range.selectNodeContents(name)
+        if (range.getClientRects().length > (innerWidth <= 460 ? name.textContent.split(' ').length : 1)) issues.push(name.textContent)
+        const count = button.querySelector('.network-count').getBoundingClientRect()
+        const tick = button.querySelector('.tick').getBoundingClientRect()
+        if (count.right > tick.left || button.scrollWidth > button.clientWidth + 1) issues.push('overflow ' + name.textContent)
+      }
+      return issues
+    `)
+    expect({ width, issues }).toEqual({ width, issues: [] })
+  }
+}, 30_000)
+
 ui('Discovery distinguishes a threshold-only change, supports bulk selection and guards incomplete owner edits', async () => {
   const p = await load()
   expect(await p.js("return [...document.querySelectorAll('.network.drift')].map(b => b.dataset.tip)")).toEqual([expect.stringContaining('different threshold')])
@@ -330,6 +363,7 @@ ui('The compact file controls import a payload, reopen a batch and add signature
   await click(p, '.share-review a')
   await p.until("document.querySelector('.fingerprint')", 'the signing page')
   const fingerprint = await p.js("return document.querySelector('.fingerprint').textContent")
+  expect(await p.js("return document.querySelector('.fingerprint').ariaLabel")).toContain(fingerprint)
   await p.click('Connect wallet')
   await p.until(p.button('Sign 3'), 'the three local calls', 5000)
   await p.click('Sign 3')
