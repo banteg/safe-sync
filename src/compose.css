@@ -58,14 +58,15 @@
 .chain-group { display: grid; gap: 5px; }
 .chain-tools { display: flex; justify-content: space-between; align-items: center; font-size: 13px; color: var(--muted); }
 .chain-tools button { margin-right: -8px; }
-.network-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px; align-items: stretch; }
-.network { padding: 5px 8px; gap: 7px; justify-content: flex-start; text-align: left; min-height: 35px; }
-.network .logo { width: 18px; height: 18px; }
+/* Leave room for the logo, name, signature count, drift warning and checkbox together. */
+.network-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(187px, 1fr)); gap: 5px; align-items: stretch; }
+.network { padding: 5px 6px; gap: 5px; justify-content: flex-start; text-align: left; min-height: 35px; }
+.network .logo { width: 17px; height: 17px; }
 .network:not(.on) .logo { opacity: .7; filter: grayscale(.85); }
-.network-text { flex: 1; display: flex; gap: 4px; justify-content: space-between; align-items: center; font-weight: 550; color: var(--muted); }
+.network-text { flex: 1; display: flex; align-self: stretch; gap: 3px; justify-content: space-between; align-items: center; font-weight: 550; color: var(--muted); }
 .on .network-text { color: var(--fg); }
-.network-count { display: inline-flex; align-items: center; gap: 3px; flex: none; font: 470 12px/1.35 var(--mono); color: var(--muted); font-variant-numeric: tabular-nums; }
-.network-count .icon { order: -1; width: 13px; height: 13px; stroke-width: 2.1; }
+.network-count { display: inline-flex; align-items: center; gap: 2px; flex: none; font: 470 12px/1.35 var(--mono); color: var(--muted); font-variant-numeric: tabular-nums; }
+.network-count .icon { order: -1; width: 12px; height: 12px; stroke-width: 2.1; }
 .tick { display: grid; flex: none; place-items: center; width: 15px; height: 15px; margin-left: auto; border-radius: 2px; border: 1px solid var(--edge); }
 .tick .icon { width: 13px; height: 13px; stroke-width: 2.6; }
 .on .tick { background: transparent; border-color: var(--selected); color: var(--accent); }
@@ -91,9 +92,6 @@ details[open] > summary .icon:last-child { transform: rotate(180deg); }
 .delta > div > div + div { margin-top: 3px; }
 .add-address { color: var(--accent); margin-left: -10px; }
 
-@media (max-width: 820px) {
-  .network-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-}
 @media (max-width: 610px) {
   .stages { gap: 7px; }
   .stage { gap: 6px; font-size: 12.5px; padding-inline: 2px; }
@@ -101,7 +99,6 @@ details[open] > summary .icon:last-child { transform: rotate(180deg); }
   .welcome { padding: 18px var(--pad) 10px; gap: 16px; }
   .intro h1 { font-size: 21px; margin-top: 14px; }
   .network-map { width: min(100%, 280px); }
-  .network-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .safe-input, .welcome .safe-input { padding: 3px 4px 3px 8px; }
   .discovery .footer .primary { flex: 1; }
   .continue-count { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
@@ -110,19 +107,18 @@ details[open] > summary .icon:last-child { transform: rotate(180deg); }
   .delta { grid-template-columns: minmax(0, 1fr); gap: 4px; }
 }
 @media (max-width: 460px) {
+  .network-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .network { gap: 7px; padding: 5px 7px; }
   .network-text { flex-direction: column; align-items: start; gap: 0; }
   .network-count .icon { order: 0; }
   .safe-input .avatar, .safe-input > .icon { display: none; }
   .safe-input .paste { padding-inline: 8px; }
   .safe-input .paste .icon { display: none; }
-  .network-text { font-size: 12.5px; }
 }
 @media (max-width: 370px) {
   .stages { gap: 2px; }
   .stage { gap: 5px; }
   .network { padding: 5px 6px; gap: 6px; }
-  .network .logo { width: 17px; height: 17px; }
   .discovery .footer .primary { padding-inline: 9px; }
   .discovery .add-address { font-size: 12px; gap: 3px; }
 }
