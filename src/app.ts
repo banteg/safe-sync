@@ -2556,9 +2556,10 @@ function ownersEditor() {
       <span class="actions">
         ${editing || removed ? html`<button class="ghost" data-undo=${i} aria-label=${person ? `Undo change to ${person}` : 'Undo adding owner'}
           @click=${() => undo(r, i)}>${icon('undo')}Undo</button>`
-        : html`<button class="ghost" data-swap=${i} aria-label=${`Swap ${person}`} @click=${() => swap(r, i)}>${icon('swap')}Swap</button>
-          <button class="ghost danger" aria-label=${`Remove ${person}`} @click=${() => { r.to = null; changed(); focusAfterRender(`[data-undo="${i}"]`) }}>
-            ${icon('trash')}<span>Remove</span></button>`}
+        : html`<button class="ghost icon-btn" data-swap=${i} data-tip="Swap owner" aria-label=${`Swap ${person}`}
+            @click=${() => swap(r, i)}>${icon('swap')}</button>
+          <button class="ghost icon-btn danger" data-tip="Remove owner" aria-label=${`Remove ${person}`}
+            @click=${() => { r.to = null; changed(); focusAfterRender(`[data-undo="${i}"]`) }}>${icon('trash')}</button>`}
       </span>
     </div>`
   }
@@ -3010,7 +3011,7 @@ function preparationRow(p: Prep, i: number, labels: Record<string, string>) {
       : k === 'loading' ? html`<span class="muted">Checking…</span>`
       : k === 'synced' ? html`<span class="muted">Already in sync</span>`
       : html`${queued ? queueView(p) : p.same ? html`<span class="muted">Already queued · signatures included</span>`
-          : p.sim?.ok ? html`<span class="good" data-tip=${`Estimated gas · ${p.sim.gas.toLocaleString('en-US')}`}>Simulated</span>` : nothing}
+          : p.sim?.ok ? html`<span class="muted" data-tip=${`Estimated gas · ${p.sim.gas.toLocaleString('en-US')}`}>Simulated</span>` : nothing}
         ${p.sim && !p.sim.ok && !p.sim.definite ? html`<div class="warn">${p.sim.error}</div>` : nothing}`}
       ${p.notes.length ? html`<div class=${p.notes.some(x => x.startsWith('⚠')) ? 'warn' : 'muted'}>${p.notes.join(' · ')}</div>` : nothing}
     </td>

@@ -142,6 +142,31 @@ ui('Discovery distinguishes a threshold-only change, supports bulk selection and
   const owners = "return [...document.querySelectorAll('.owners .owner .person')].map(el => el.textContent)"
   const initial = await p.js(owners)
   expect(initial.length).toBeGreaterThan(0)
+  await p.cdp('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 })
+  for (const width of [320, 390, 561, 810, 1280]) {
+    await resize(p, width)
+    const aligned = await p.js(`
+      const logos = [...document.querySelectorAll('.scope .logo')].map(el => el.getBoundingClientRect()).filter(r => r.width)
+      const actions = [...document.querySelectorAll('.owner .actions .icon-btn')]
+      const ref = document.querySelector('.reference-select').getBoundingClientRect()
+      const threshold = document.querySelector('.reference .check select').getBoundingClientRect()
+      if (innerWidth > 560 && (ref.top !== threshold.top || ref.height !== threshold.height)) return false
+      return (innerWidth <= 560 || logos.length === 3) && logos.every((r, i) => !i || r.left > logos[i - 1].right) &&
+        actions.length === ${initial.length * 2} && actions.every((el, i) => {
+          const r = el.getBoundingClientRect(), icon = el.querySelector('.icon').getBoundingClientRect()
+          return r.width >= 38 && r.height >= 38 && icon.width > 0 && el.dataset.tip &&
+            el.getAttribute('aria-label').startsWith(i % 2 ? 'Remove 0x' : 'Swap 0x') &&
+            Math.abs(r.left + r.width / 2 - icon.left - icon.width / 2) < 1 &&
+            Math.abs(r.top + r.height / 2 - icon.top - icon.height / 2) < 1
+        })
+    `)
+    expect({ width, aligned }).toEqual({ width, aligned: true })
+  }
+  await p.cdp('Emulation.setTouchEmulationEnabled', { enabled: false })
+  await click(p, '.owner .danger')
+  expect(await p.js("return document.activeElement.textContent.trim()")).toBe('Undo')
+  await click(p, '[data-undo="0"]')
+  expect(await p.js(owners)).toEqual(initial)
   await p.js("const select = document.querySelector('.reference-select select'); select.selectedIndex = 2; select.dispatchEvent(new Event('change'))")
   expect(await p.js("return document.querySelector('select[aria-label=Threshold]').value")).toBe('1')
   await click(p, '.undo-reference button')
