@@ -2,6 +2,8 @@
 
 To use the app, read [the agent guide](https://safe-sync.wavey.info/llms.txt) or its local copy in `docs/agents.md`.
 
+For interface changes, follow the [UI copy guidelines](AGENTS.md#ui-copy).
+
 ## Checking a change in the browser
 
 - Only for changes you can see: one quick look at the screen that changed. Logic is `bun test`'s job
