@@ -2571,13 +2571,14 @@ function reviewContent(txs: Tx[], labels: Record<string, string>, reviewed: Retu
 
 /** Use a shared function name or call count only when it describes every transaction in the batch. */
 function titleFor(txs: Tx[]): string {
+  const safes = new Set(txs.map(keyOf)).size
+  const scope = safes > 1 ? ` on ${plural(safes, 'Safe')}` : ''
+  if (safes !== txs.length) return plural(txs.length, 'transaction') + scope
   const actions = new Set(txs.map(tx => {
     const calls = reviewOf(tx).list
     return calls.length === 1 && calls[0].from && !calls[0].op ? `Call ${calls[0].fn}` : plural(calls.length, 'call')
   }))
-  const safes = new Set(txs.map(keyOf)).size
-  if (safes !== txs.length) return `${plural(txs.length, 'transaction')} on ${plural(safes, 'Safe')}`
-  return actions.size === 1 ? `${[...actions][0]} on ${plural(safes, 'Safe')}` : `Transactions on ${plural(safes, 'Safe')}`
+  return (actions.size === 1 ? [...actions][0] : 'Transactions') + scope
 }
 
 /** Use familiar network names in controls, and preserve the chain's registered name and ID in details. */

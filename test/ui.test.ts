@@ -527,7 +527,7 @@ ui('Phone actions stay aligned from connect to copy and a recipient can forward 
     const jump = header.querySelector('h1 button[aria-controls="calls-heading"]')
     const details = header.querySelector('button[aria-label="Batch details"]')
     return [header.innerText.trim(), jump?.ariaLabel, details?.ariaExpanded, header.querySelector('.batch-meta').offsetHeight]
-  `)).toEqual(['1 call on 1 Safe', '1 call on 1 Safe. Review calls', 'false', 0])
+  `)).toEqual(['1 call', '1 call. Review calls', 'false', 0])
   await p.click('Connect wallet')
   await p.until(p.button('Sign transaction'), 'one transaction to sign')
   expect(await phoneFlow(p, ['Sign', 'Copy link'], 'Sign')).toEqual(start)

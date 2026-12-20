@@ -566,6 +566,7 @@ test.skipIf(!enabled)('owner calls use the common verified ABI review and group 
   // Ordinary signing links look up contracts automatically, even before connecting a wallet.
   await p.go(`${app}#${await encodeBatch(batch)}`)
   await p.until("document.querySelectorAll('.change .verified').length === 4 && document.querySelector('.change .undecoded')", 'each distinct interpretation and one unknown call')
+  expect(await p.js("return document.querySelector('.review-jump').innerText")).toBe('5 transactions on 4 Safes')
   expect(await p.js(`return !!${p.button('Connect wallet')}`)).toBe(true)
   await expectNoReviewWideLookupUi(p)
   const marks = await summaries(p), groups = marks.map(s => s.text)
@@ -1706,6 +1707,7 @@ test.skipIf(!enabled)('a signing link puts the workflow and signature status bef
   await p.go(`${app}#${await encodeBatch({ title: 'Reserves', created: Date.now(), txs: [tx], labels: {}, src: null, signing: 'link' })}`)
   const rows = `[...document.querySelectorAll('.calls > li')].map(li => li.innerText.replace(/\\s+/g, ' '))`
   await p.until(`document.querySelectorAll('.calls .verified').length === 12`, 'all twelve calls, decoded')
+  expect(await p.js("return document.querySelector('.review-jump').innerText")).toBe('12 calls')
   const url = await here(p)
   await p.js("document.querySelector('.review-jump').click()")
   await p.until(`document.activeElement.id === 'calls-heading' &&
