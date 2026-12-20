@@ -2222,7 +2222,6 @@ const SELECTOR_TIP = "Not decoded: no verified ABI explains these exact bytes. C
 
 // A link draft can still be protected at Review. Once opened, only access-code batches need consent.
 const lookupAllowed = () => S.allowLookup || (S.mode === 'batch' ? !S.privatePage : S.d.signing !== 'link')
-const targetOf = (s: Step, tx: Tx): Address => s.target === 'self' ? tx.safe : s.target
 // A transaction's payload is fixed once it reaches Review. A nonce change creates a new tx.
 // Wallet, signature and network progress mustn't unpack every MultiSend and re-decode every ABI.
 const reviews = new WeakMap<Tx, { list: Step[]; key: string; deferred: boolean; current: () => boolean }>()
@@ -2236,7 +2235,7 @@ function reviewOf(tx: Tx) {
   let deferred = false
   for (const s of allSteps(list)) {
     if (s.look?.state === 'idle') {
-      const to = targetOf(s, tx), key = to + s.data.slice(0, 10)
+      const to = s.target, key = to + s.data.slice(0, 10)
       // Use fresh local ABIs even before consent. A cache miss must not start a network request.
       if (!requested.has(key)) verified.want(tx.chainId, to, s.data, allowed)
       requested.add(key)
@@ -2247,12 +2246,13 @@ function reviewOf(tx: Tx) {
     }
   }
   // Group only identical signed operations. A direct CALL must never look like a wrapped batch.
-  const key = JSON.stringify([tx.operation, tx.operation ? tx.to : null, tx.value, list.map(s => callKey(s, tx.safe))])
+  const key = JSON.stringify([tx.operation, tx.to, tx.value, list.map(s => callKey(s, tx.safe))],
+    (_, value) => typeof value === 'bigint' ? value.toString() : value)
   const result = { list, key, deferred, current: () => allowed === lookupAllowed() && current() }
   reviews.set(tx, result)
   return result
 }
-const retryLookup = (s: Step, tx: Tx) => verified.lookup(tx.chainId, targetOf(s, tx), s.data, lookupAllowed(), true)
+const retryLookup = (s: Step, tx: Tx) => verified.lookup(tx.chainId, s.target, s.data, lookupAllowed(), true)
 const lookupChoice = () => html`<button class="ghost text-btn" data-tip="Sourcify receives only chain IDs and contract addresses."
   @click=${() => { S.allowLookup = true; verified.beginReview(); update() }}>Decode with Sourcify</button>`
 const decoding = (s: Step) => s.look?.state === 'idle' || s.look?.state === 'loading'
@@ -2379,7 +2379,6 @@ function argView(p: AbiParameter, v: unknown, c: ArgCtx): unknown {
   }
   const s = String(v)
   if (p.type === 'address') {
-    if (eq(s, c.safe)) return html`<b data-tip=${s}>this Safe</b>`
     return c.full ? html`<span class="addr"><span class="mono wrap" style=${addressStyle(s)}>${fullAddress(s)}</span>${copyButton(s)}</span>${c.labels[s.toLowerCase()] ? html` <span class="label">(${c.labels[s.toLowerCase()]})</span>` : nothing}` : tapAddr(s, c.labels)
   }
   if (p.type === 'string') return html`<bdi class="mono wrap">${JSON.stringify(s).replace(/[\p{Cf}\p{Zl}\p{Zp}]/gu, c => `\\u{${c.codePointAt(0)!.toString(16)}}`)}</bdi>`
@@ -2388,8 +2387,8 @@ function argView(p: AbiParameter, v: unknown, c: ArgCtx): unknown {
 }
 
 /** Only the previous owner in a verified Safe self-call uses this address as a list marker. */
-function startsOwnerList(s: Step) {
-  if (!s.from || s.target !== 'self' || s.op !== 0 || s.args[0]?.name !== 'prevOwner' || s.args[0].value !== SENTINEL) return false
+function startsOwnerList(s: Step, safe: string) {
+  if (!s.from || !eq(s.target, safe) || s.op !== 0 || s.args[0]?.name !== 'prevOwner' || s.args[0].value !== SENTINEL) return false
   const types = s.args.map(a => a.param.type).join(',')
   return (s.fn === 'swapOwner' && types === 'address,address,address')
     || (s.fn === 'removeOwner' && types === 'address,address,uint256')
@@ -2398,7 +2397,7 @@ function startsOwnerList(s: Step) {
 function argumentsView(s: Step, c: ArgCtx) {
   return html`<dl class="args">${s.args.map((a, i) => !c.full && s.nested?.index === i ? nothing : html`
     <dt>${a.name}${c.full ? html` <span class="small">${a.param.type}</span>` : nothing}</dt>
-    <dd>${argView(a.param, a.value, c)}${!i && startsOwnerList(s) ? html` <span class="muted owner-start">Start of owner list</span>` : nothing}</dd>`)}
+    <dd>${argView(a.param, a.value, c)}${!i && startsOwnerList(s, c.safe) ? html` <span class="muted owner-start">Start of owner list</span>` : nothing}</dd>`)}
   </dl>
   ${s.predictedAddress ? html`<div class="prediction"><span class="muted">Predicted address</span> <span>${argView({ type: 'address' }, s.predictedAddress, c)}</span></div>` : nothing}`
 }
@@ -2410,7 +2409,7 @@ function steps(tx: Tx, labels: Record<string, string>, retryInDetails = false, l
   const c: ArgCtx = { safe: tx.safe, labels, full: true }
   return html`<ol class="steps">${list.map((s, n) => html`<li>
     ${s.raw ? html`${decoding(s) ? busyLine('Decoding…') : html`<b class=${s.look?.state === 'deferred' ? 'muted' : 'bad'} data-tip=${s.look?.why ?? SELECTOR_TIP}>Not decoded</b>`} <span class="muted">selector</span> <span class="mono">${s.raw.slice(0, 10)}</span>` : html`<span class="fn">${s.fn}</span>`}
-    <span class="muted">on</span> <b>${s.target === 'self' ? 'this Safe' : argView({ type: 'address' }, s.target, c)}</b>
+    <span class="muted">on</span> <b>${argView({ type: 'address' }, s.target, c)}</b>
     ${s.op === 1 ? html`<span class="bad"> DELEGATECALL</span>` : nothing}
     ${s.value ? html` <span class="muted">with</span> ${s.value.toString()} wei` : nothing}
     ${failurePolicy(s)}
@@ -2432,9 +2431,8 @@ const actionsView = (tx: Tx, labels: Record<string, string>, retryInDetails: boo
 
 function callKey(s: Step, safe: Address): unknown {
   const from = s.from && [s.from.called.address, s.from.called.match, s.from.impl?.address, s.from.impl?.match]
-  // Identical calldata can show an address as “this Safe” for just one signer. Compare the displayed arguments too.
-  const args = JSON.stringify(s.args, (_, v) => typeof v === 'bigint' ? v.toString() : typeof v === 'string' && eq(v, safe) ? 'self' : v)
-  return [s.target, s.op, String(s.value), s.data, s.fn, args, from, s.look?.state, s.look?.why,
+  // Even identical bytes can have different verified inputs or a Safe-specific owner list annotation.
+  return [s.target, s.op, s.value, s.data, s.fn, s.args, startsOwnerList(s, safe), from, s.look?.state, s.look?.why,
     s.allowFailure, s.nestedError, s.nested?.calls.map(child => callKey(child, safe))]
 }
 
@@ -2450,8 +2448,6 @@ function nestedToggle(name: string, calls: Step[]) {
     ${icon('next')}<span class="fn">${name}</span>${unknown ? html`<span class="fold-status warn" aria-hidden="true">${icon('alert')}${unknown}</span>` : nothing}${pending ? html`<i class="fold-status spin"></i>` : nothing}
   </button>`
 }
-
-const callTarget = (s: Step, labels: Record<string, string>) => s.target === 'self' ? html`this Safe` : tapAddr(s.target, labels)
 
 function callSummary(s: Step, labels: Record<string, string>, safe: Address, mark?: TemplateResult) {
   const value = s.value ? html` <span class="muted">with</span> ${s.value.toString()} wei` : nothing
@@ -2487,7 +2483,7 @@ function callList(list: Step[], txs: Tx[], labels: Record<string, string>, share
       <div class="call">
         <div class="call-line">${callSummary(s, labels, txs[0].safe, mark)}
           ${s.look?.state === 'error' ? html`<button class="ghost" @click=${() => txs.forEach(tx => void retryLookup(s, tx))}>Retry lookup</button>` : nothing}</div>
-        ${sharedTarget ? nothing : html`<div class="on"><span class="muted">on</span> <span>${callTarget(s, labels)}</span></div>`}
+        ${sharedTarget ? nothing : html`<div class="on"><span class="muted">on</span> <span>${tapAddr(s.target, labels)}</span></div>`}
         ${details}
         ${!S.raw && s.nested ? callList(s.nested.calls, txs, labels, s.fn === 'multicall', path + '.') : nothing}
       </div>
@@ -2552,7 +2548,7 @@ function reviewContent(txs: Tx[], labels: Record<string, string>, reviewed: Retu
     }
     return html`<div class="change">
       ${S.mode === 'batch' && !one && groups.size === 1 && !repeated ? nothing : html`<div class="calls-head">
-        <span class="grow"><b>${plural(n, 'call')}</b>${one ? html` <span class="muted">on</span> ${callTarget(g.lines[0], labels)}` : nothing}</span>
+        <span class="grow"><b>${plural(n, 'call')}</b>${one ? html` <span class="muted">on</span> ${tapAddr(g.lines[0].target, labels)}` : nothing}</span>
         ${groups.size > 1 || repeated ? html`<div class="targets">${[...scopes].map(([safe, rows]) => html`
           ${safes.size > 1 ? html`<span class="target-safe">${tapAddr(safe, labels)}</span>` : nothing}
           <span class="chips">${rows.map(tx => repeated ? html`<span>${chainChip(tx.chainId)} nonce ${tx.nonce}</span>` : chainChip(tx.chainId))}</span>

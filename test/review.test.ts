@@ -38,7 +38,7 @@ const asking = (explain?: Explainer) => {
 /** The same bytes to the Safe and to another contract are the same step, apart from the target. */
 const sameEitherWay = (data: Hex, explain?: Explainer, value = '0'): Step => {
   const [self] = describe(call(data, { to: SAFE, value }), explain), [other] = describe(call(data, { value }), explain)
-  expect(self.target).toBe('self')
+  expect(self.target).toBe(SAFE)
   expect<Step>({ ...self, target: VAULT }).toEqual(other)
   return self
 }
@@ -47,10 +47,10 @@ test('without an explainer nothing is decoded: not an owner change on the Safe, 
   const transfer = encodeFunctionData({ abi: ABI, functionName: 'transfer', args: [SAFE, 5n] })
   for (const data of [swap, threshold, configure, transfer, '0x12345678' as Hex]) {
     const s = sameEitherWay(data)
-    expect(s).toEqual({ target: 'self', op: 0, value: 0n, data, fn: `unknown ${data.slice(0, 10)}`, args: [], raw: data, look: { state: 'idle', why: 'Not looked up on Sourcify yet' } })
+    expect(s).toEqual({ target: SAFE, op: 0, value: 0n, data, fn: `unknown ${data.slice(0, 10)}`, args: [], raw: data, look: { state: 'idle', why: 'Not looked up on Sourcify yet' } })
   }
   // Only a call without calldata says what it is by itself, and it says the same either way.
-  expect(sameEitherWay('0x', undefined, '7')).toEqual({ target: 'self', op: 0, value: 7n, data: '0x', fn: 'send native', args: [] })
+  expect(sameEitherWay('0x', undefined, '7')).toEqual({ target: SAFE, op: 0, value: 7n, data: '0x', fn: 'send native', args: [] })
   expect(sameEitherWay('0x').fn).toBe('(empty call)')
 })
 
@@ -153,11 +153,11 @@ test('aggregate calls resolve each target independently and preserve values, fla
   const children = describe(call(aggregate), explain)[0].nested!.calls
   expect(asked).toEqual([[VAULT, aggregate], [SAFE, swap], [VAULT, swap]])
   expect(children.map(c => [c.target, c.fn, c.value, c.allowFailure, c.from])).toEqual([
-    ['self', 'swapOwner', 0n, false, proxy], [VAULT, 'unknown 0xe318b52b', 2n ** 100n, true, undefined],
+    [SAFE, 'swapOwner', 0n, false, proxy], [VAULT, 'unknown 0xe318b52b', 2n ** 100n, true, undefined],
     [NEW, 'send native', 7n, false, undefined],
   ])
   const positional = encodeFunctionData({ abi: wrappers, functionName: 'tryAggregate', args: [true, [[SAFE, threshold]]] })
-  expect(describe(call(positional), explain)[0].nested).toMatchObject({ index: 1, calls: [{ target: 'self', fn: 'changeThreshold' }] })
+  expect(describe(call(positional), explain)[0].nested).toMatchObject({ index: 1, calls: [{ target: SAFE, fn: 'changeThreshold' }] })
 })
 
 test('Safe execution keeps operation and value and only unpacks an exact nested MultiSend', () => {
@@ -218,13 +218,13 @@ test("MultiSend's inner calls each go through the explainer, the Safe's own as a
   const steps = describe(batch, explain)
   expect(asked).toEqual(inner.map(c => [c.to, c.data]))
   expect(steps.map(s => [s.fn, s.op, s.target, s.value, s.from, s.raw])).toEqual([
-    ['configureReserve', 0, VAULT, 0n, vault, undefined], ['swapOwner', 0, 'self', 0n, proxy, undefined], ['unknown 0x12345678', 0, 'self', 0n, undefined, '0x12345678'],
+    ['configureReserve', 0, VAULT, 0n, vault, undefined], ['swapOwner', 0, SAFE, 0n, proxy, undefined], ['unknown 0x12345678', 0, SAFE, 0n, undefined, '0x12345678'],
     ['unknown 0xe318b52b', 0, VAULT, 0n, undefined, swap], ['unknown 0xdeadbeef', 0, VAULT, 5n, undefined, '0xdeadbeef'],
   ])
   // An inner call is the same step as that call made alone.
   for (const [i, c] of inner.entries()) expect(steps[i]).toEqual(describe(call(c.data, { to: c.to, value: String(c.value) }), explain)[0])
   // Without an explainer, every inner call with calldata stays undecoded: owner changes too.
-  expect(describe(batch).map(s => [s.target, s.raw, s.look?.state])).toEqual(inner.map(c => [c.to === SAFE ? 'self' : c.to, c.data, 'idle']))
+  expect(describe(batch).map(s => [s.target, s.raw, s.look?.state])).toEqual(inner.map(c => [c.to, c.data, 'idle']))
 
   const whole = (packed: Hex) => {
     const data = encodeFunctionData({ abi: ABI, functionName: 'multiSend', args: [packed] })

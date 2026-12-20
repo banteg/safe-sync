@@ -1318,12 +1318,11 @@ export type Arg = { name: string; param: AbiParameter; value: unknown }
 /**
  * One call, decoded from its exact bytes only by `explain` (the called contract's verified ABI), and `from` says where
  * that ABI came from. A call to the Safe itself is no exception: owner changes included, it is decoded, or not, exactly
- * as the same bytes to any other contract would be. `target` is 'self' for a call to the Safe (its address is the
- * transaction's `safe`, which is what `explain` is asked about); that label is all that differs. `raw`: not decoded, so
+ * as the same bytes to any other contract would be. Keep the actual target even across grouped summaries. `raw`: not decoded, so
  * only its selector, target and bytes say what it is, and `look` says why.
  */
 export type Step = {
-  target: Address | 'self'; op: number; value: bigint; data: Hex; fn: string; args: Arg[]; raw?: Hex; from?: Origin; look?: Look
+  target: Address; op: number; value: bigint; data: Hex; fn: string; args: Arg[]; raw?: Hex; from?: Origin; look?: Look
   // The original argument stays intact for Raw and the technical view. Only the summary replaces it with its calls.
   nested?: { index: number; calls: Step[] }
   nestedError?: string
@@ -1395,7 +1394,7 @@ export function* allSteps(list: Step[]): Generator<Step> {
 export function describe(tx: Pick<Tx, 'to' | 'value' | 'data' | 'operation' | 'safe'>, explain?: Explainer): Step[] {
   let remaining = NESTED_CALLS
   const step = (to: Address, value: bigint, data: Hex, op: number, depth = 0): Step => {
-    const at = { target: same(to, tx.safe) ? 'self' as const : to, op, value, data }
+    const at = { target: to, op, value, data }
     if (data === '0x') return { ...at, fn: value ? 'send native' : '(empty call)', args: [] }
     const e = explain?.(to, data) ?? NOT_LOOKED_UP
     if (!('fn' in e)) return { ...at, fn: `unknown ${data.slice(0, 10)}`, args: [], raw: data, look: e }

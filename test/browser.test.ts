@@ -595,7 +595,7 @@ test.skipIf(!enabled)('owner calls use the common verified ABI review and group 
   const first = encodeFunctionData({ abi, functionName: 'swapOwner', args: [A0.address, A1.address, EXECUTOR.address] })
   const second = encodeFunctionData({ abi, functionName: 'swapOwner', args: [A4.address, A1.address, EXECUTOR.address] })
   const tx = (chainId: number, data: Hex): Tx => ({ chainId, safe, to: safe, data, nonce: 0, operation: 0, value: '0' })
-  // Two more Safes call the same external target with identical bytes. Only one address argument is “this Safe”.
+  // Two more Safes call the same target with identical bytes. One is also the first argument.
   const txs = [tx(ONE, first), { ...tx(ONE, second), nonce: 1 }, tx(TWO, first), { ...tx(ONE, first), safe: A0.address }, { ...tx(ONE, first), safe: A4.address }]
   const batch: Batch = { title: 'Review calldata', created: Date.now(), labels: {}, src: null, signing: 'link', txs }
   const p = await chrome.page()
@@ -613,15 +613,15 @@ test.skipIf(!enabled)('owner calls use the common verified ABI review and group 
   })
   // Ordinary signing links look up contracts automatically, even before connecting a wallet.
   await p.go(`${app}#${await encodeBatch(batch)}`)
-  await p.until("document.querySelectorAll('.change .verified').length === 4 && document.querySelector('.change .undecoded')", 'each distinct interpretation and one unknown call')
+  await p.until("document.querySelectorAll('.change .verified').length === 2 && document.querySelector('.change .undecoded')", 'each distinct interpretation and one unknown call')
   expect(await p.js("return document.querySelector('.review-jump').innerText")).toBe('5 transactions on 4 Safes')
   expect(await p.js(`return !!${p.button('Connect wallet')}`)).toBe(true)
   await expectNoReviewWideLookupUi(p)
   const marks = await summaries(p), groups = marks.map(s => s.text)
-  expect(groups).toHaveLength(5)
+  expect(groups).toHaveLength(3)
   // Only the summary whose call stays unknown is marked, and it says so in place of a function.
-  expect(marks.map(s => s.undecoded)).toEqual([false, false, true, false, false])
-  expect(marks.map(s => s.verified)).toEqual([1, 1, 0, 1, 1])
+  expect(marks.map(s => s.undecoded)).toEqual([false, false, true])
+  expect(marks.map(s => s.verified)).toEqual([1, 1, 0])
   expect(groups[0]).toContain('swapOwner✓ prevOwner')
   expect(groups[0]).toContain('nonce 0')
   expect(groups[1]).toContain('nonce 1')
@@ -629,14 +629,15 @@ test.skipIf(!enabled)('owner calls use the common verified ABI review and group 
   expect(groups[1]).toContain(A4.address)
   for (const group of groups.slice(0, 2)) {
     expect(group).toContain('oldOwner'); expect(group).toContain('newOwner')
-    expect(group).toContain('this Safe'); expect(group).not.toContain('Outgoing')
+    expect(group).toContain(`1 call on ${safe}`); expect(group).not.toContain('Outgoing')
   }
   expect(groups[2]).toContain(`Unknown call selector ${first.slice(0, 10)}`)
   expect(groups[2]).not.toContain('swapOwner')
   expect(groups.join(' ')).not.toContain('Decoding')
-  expect(groups[3]).toContain('prevOwner this Safe')
-  expect(groups[4]).toContain('prevOwner ' + A0.address)
-  expect(groups[4]).not.toContain('this Safe')
+  expect(groups[0]).toContain('prevOwner ' + A0.address)
+  expect(groups.join(' ')).not.toContain('this Safe')
+  expect(await p.js("return [...document.querySelector('.change').querySelectorAll('.target-safe .tap')].map(b => b.textContent)"))
+    .toEqual([safe, A0.address, A4.address])
   // Two contracts on ONE, plus its proxy resolution; one missing contract on TWO. Five Safes, still one request each.
   expect(requests.map(askedFor).sort()).toEqual([`${ONE} ${safe} abi,compilation.name`, `${ONE} ${safe} proxyResolution`, `${ONE} ${implementation} abi,compilation.name`, `${TWO} ${safe} abi,compilation.name`].sort())
   expectPrivate(requests, [first.slice(2, 10), first.slice(10), second.slice(10), safeTxHash(txs[0]).slice(2)])
@@ -659,6 +660,29 @@ test.skipIf(!enabled)('owner calls use the common verified ABI review and group 
   expect(requests.slice(4).map(askedFor)).toEqual(Array(3).fill(`${ONE} ${implementation} sources`))
   await leave(p)
 }, 45_000)
+
+test.skipIf(!enabled)('review uses literal Safe addresses for recipients, nested targets and grouped calls even without an ABI', async () => {
+  const p = await chrome.page(), tx = await noop(ONE)
+  const abi = parseAbi(['function transfer(address recipient, uint256 amount)', 'function aggregate((address target, bytes callData)[] calls)'])
+  const transfer = encodeFunctionData({ abi, functionName: 'transfer', args: [tx.safe, 10n ** 18n] })
+  const nested = encodeFunctionData({ abi, functionName: 'aggregate', args: [[{ target: tx.safe, callData: transfer }]] })
+  await fakeSourcify(p, (chainId, address) => ({ body: { chainId, address, runtimeMatch: 'exact_match', abi } }))
+  const txs = [tx, { ...tx, safe: A4.address, to: A4.address }, { ...tx, nonce: tx.nonce + 1, to: A1.address, data: nested }]
+  await p.go(`${app}#${await encodeBatch({ ...signingFixture(tx), txs })}`)
+  await p.until("document.querySelector('.inner-calls .verified')", 'the nested transfer')
+  const targets = "return [...document.querySelectorAll('.calls-head .grow .tap')].map(a => a.textContent)"
+  expect(await p.js(targets)).toEqual([tx.safe, A4.address, A1.address])
+  for (const sel of ['.inner-calls .args dd .tap', '.inner-calls .on .tap']) {
+    expect(await p.js(`const b = document.querySelector('${sel}'); b.click(); return [b.textContent, b.style.getPropertyValue('--address-hue')]`))
+      .toEqual([tx.safe, await p.js("return document.querySelector('.call-sources .tap').style.getPropertyValue('--address-hue')")])
+    expect(await p.copied()).toBe(tx.safe)
+  }
+  await checkNoOverflow(p)
+  await p.click('Raw')
+  expect(await p.js(targets)).toEqual([tx.safe, A4.address, A1.address])
+  expect(await p.js("return document.querySelector('.review-calls').innerText")).toContain(nested)
+  await leave(p)
+}, 30_000)
 
 test.skipIf(!enabled)('review labels a checked MultiSendCallOnly and only explains the sentinel on Safe owner operations', async () => {
   const lib = '0x40A2aCCbd92BCA938b02010E17A5b8929b49130D', head = '0x0000000000000000000000000000000000000001'
@@ -991,8 +1015,8 @@ test.skipIf(!enabled)("before any wallet: calls decoded by their contracts' veri
   expect(text).toContain('configureReserve✓ reserve')
   expect(text.replace(/,/g, '')).toContain('limit 372819')
   expect(text.replace(/,/g, '')).toContain('limit 372821')
-  expect(text).toMatch(/setRoutes✓ routes \[\(target 0x\w{40}, weight 3\), \(target this Safe, weight 9223372036854775808\)\] tag 0x/)
-  expect(text).toContain(`rebalance✓ amounts [1, ${big}] to this Safe`)
+  expect(text).toContain(`setRoutes✓ routes [(target ${PROXY}, weight 3), (target ${SAFE}, weight 9223372036854775808)] tag 0x`)
+  expect(text).toContain(`rebalance✓ amounts [1, ${big}] to ${SAFE}`)
   expect(text).toContain(`1 call on ${PROXY}`)
   // A contract Sourcify doesn't have stays unknown, marked on its own summary with its selector, target and bytes. One it
   // couldn't be asked about offers one Retry lookup, on that summary; nothing is said review-wide.
@@ -1032,7 +1056,7 @@ test.skipIf(!enabled)("before any wallet: calls decoded by their contracts' veri
   expect(asked).toHaveLength(7)
 
   kv = await details('OP Mainnet')
-  expect(kv).toContain(`rebalance on ${PROXY} amounts uint256[] [1, ${big}] to address this Safe`)
+  expect(kv).toContain(`rebalance on ${PROXY} amounts uint256[] [1, ${big}] to address ${SAFE}`)
   expect(kv).toContain(`Proxy ReserveProxy ${short(PROXY)} Match (metadata differs)`)
   expect(kv).toMatch(/Resolved \d\d:\d\d UTC/)
   expect(kv).toContain(`Implementation ReserveV2 ${short(IMPL)} Sourcify · Exact match`)
