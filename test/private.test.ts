@@ -17,12 +17,12 @@ test('pin the shorter private batch unless restoring row numbers would grow a si
   const proofs = [1, 2, 3].map(() => ({ i: 0, owner: safe, sig } as const))
   const limit = (await sealLink(await createAccess(batch), batch, encodeSigs(b, proofs))).length
   const budget = (body: string) => privateProofBudget(limit, body)
-  const pinned = fixedBatchEncoding(1, batch, longer, budget)
+  const pinned = fixedBatchEncoding(1, batch, [longer], budget)
   expect(pinned).toBe(longer)
   const signed = await sealLink(await createAccess(pinned), pinned, encodeSigs(b, proofs, budget(pinned)))
   expect(signed.length).toBeLessThan(limit)
-  expect(fixedBatchEncoding(1, batch, longer, body => privateProofBudget(limit + 20, body))).toBe(batch)
-  expect(fixedBatchEncoding(1, batch, longer, body => privateProofBudget(limit - 1, body))).toBe(batch)
+  expect(fixedBatchEncoding(1, batch, [longer], body => privateProofBudget(limit + 20, body))).toBe(batch)
+  expect(fixedBatchEncoding(1, batch, [longer], body => privateProofBudget(limit - 1, body))).toBe(batch)
 })
 
 test('the fixed batch choice agrees with checking every uniform signing round across message budgets', () => {
@@ -36,8 +36,24 @@ test('the fixed batch choice agrees with checking every uniform signing round ac
           const size = (left: number) => (indexed > left && compact <= left ? compact : indexed) - left
           if (size(room) > size(room - saved)) grows = true
         }
-        if (fixedBatchEncoding(rows, 'short', 'long', budget) !== (grows ? 'long' : 'short'))
+        if (fixedBatchEncoding(rows, 'short', ['long'], budget) !== (grows ? 'long' : 'short'))
           throw new Error(`Wrong encoding with ${rows} rows, ${saved} bytes saved and ${room} bytes free`)
+      }
+    }
+  }
+})
+
+test('adding v4 never grows a future protected link over the previous v3 choice', () => {
+  for (const extra of [1, 4, 22, 96, 256]) for (const saved of [1, 20, 91]) {
+    const room: Record<string, number> = { v4: extra, v3: 0, baseline: -saved }
+    for (let free = 0; free <= 3072; free++) {
+      const budget = (s: string) => free + room[s]
+      const previous = fixedBatchEncoding(1, 'v3', ['baseline'], budget)
+      const next = fixedBatchEncoding(1, 'v4', ['v3', 'baseline'], budget)
+      for (let n = 1; n <= 48; n++) {
+        const indexed = 35 + 67 * n, compact = 35 + 65 * n
+        const length = (left: number) => (indexed > left && compact <= left ? compact : indexed) - left
+        if (length(budget(next)) > length(budget(previous))) throw new Error('Protected link grew')
       }
     }
   }

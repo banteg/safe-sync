@@ -136,10 +136,12 @@ its nonce is current. Deleting a message cannot revoke a copy.
   For a one-click batch, **Batch details** (ⓘ) also lets you copy just the signature data.
 - **Large batches.** Safe Sync counts the full signing link against
   [Telegram's 4,096-character message limit](https://core.telegram.org/bots/api#sendmessage).
-  It compresses the calls in your browser. Opening an older one-click link can shorten it for
-  sharing without changing the transactions or signatures. An access code binds the exact batch bytes.
+  It compresses the calls in your browser. Repeated calls and contract deployments often shrink most.
+  Opening an older one-click link can shorten it for sharing without changing the transactions or
+  signatures. An access code binds the exact batch bytes.
   When every transaction has the same number of signatures, Safe Sync can omit repeated row numbers
-  to fit the message. These compact links require a current build. If the link still exceeds the limit,
+  to fit the message. Compact links require a current build. Reload an older tab or update a saved
+  copy of the app if it reports an unsupported batch version. If the link still exceeds the limit,
   use **Save file** beside **Connect** or **Sign**, or **Save signed file** after signing.
   Drop the file on Safe Sync to open it or merge its signatures.
 - **Optional encryption.** Select **Require code** in **Review** if a leaked link alone must be
@@ -273,11 +275,20 @@ same machine with the same browser.
 
 The v3 encoder compares up to eight raw DEFLATE streams in a fixed order. It tries calldata with
 and without ABI padding and Safe address substitution. Both compressors are pinned and bundled
-in the HTML. Inputs over the 64 KiB trial budget use one pass. The normal link limits still apply.
+in the HTML. Larger inputs keep the single-pass path and the normal link limits.
+
+For a single reviewed transaction under 64 KiB, `src/compact.ts` also tries v4. Equal-width
+MultiSend calls can share constant columns and store differences between calls. `src/operands.ts`
+reversibly groups possible bytecode operands, including literal values and false matches. This
+requires no contract code, ABI or lookup. A four-byte checksum catches accidental corruption.
+Before using a shorter encoding, the app decodes it and compares every transaction field, the
+creation time, signing method and full batch key. Existing links from v1 through v3 still open.
+
 Near the message limit, restoring row numbers can cost more than compression saves. Plain links
-compare complete URLs. Before creating an access code, Safe Sync keeps the original encoding if
-the shorter batch could produce a longer signed link on this host.
-`bun test test/compression.test.ts` checks the exact output and previous sizes on fixed examples.
+compare complete URLs. Before creating an access code, Safe Sync keeps the previous encoding if
+the shorter batch could produce a longer signed link on this host. Existing protected links keep
+their exact committed bytes. `bun test test/compact.test.ts test/compression.test.ts test/private.test.ts`
+checks fixed examples, byte limits, reversibility and the signing thresholds for switching formats.
 
 ## Host it
 

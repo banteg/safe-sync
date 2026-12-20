@@ -42,7 +42,7 @@ export function encodeSigs(b: Batch, proofs: Proof[], maxBytes = Infinity): stri
 
 /** Crossing the message limit switches the signature format. Saving a few batch bytes can bring
  * back more row numbers than they saved. Compare complete one-click URLs at that boundary. */
-export function signedBatchUrl(prefix: string, batch: Batch, proofs: Proof[], encoded: string, alternate: string): string {
+export function signedBatchUrl(prefix: string, batch: Batch, proofs: Proof[], encoded: string, alternates: readonly string[]): string {
   if (!proofs.length) return prefix + encoded
   const withProofs = (body: string) => {
     // Reserve the whole page URL, fragment and dot before counting unpadded base64url bytes.
@@ -50,22 +50,27 @@ export function signedBatchUrl(prefix: string, batch: Batch, proofs: Proof[], en
     return `${prefix}${body}.${encodeSigs(batch, proofs, budget)}`
   }
   const url = withProofs(encoded)
-  if (alternate && url.length <= MAX_MESSAGE && url.length + alternate.length - encoded.length > MAX_MESSAGE) {
-    const other = withProofs(alternate)
-    if (other.length < url.length) return other
-  }
-  return url
+  if (url.length > MAX_MESSAGE) return url
+  // Only the first longer body to cross the limit can win. Later bodies have
+  // less room and cannot qualify for any smaller signature representation.
+  const alternate = alternates.find(body => url.length + body.length - encoded.length > MAX_MESSAGE)
+  if (!alternate) return url
+  const other = withProofs(alternate)
+  return other.length < url.length ? other : url
 }
 
 /** An access code fixes the batch before the first signature. Only uniform sets can switch formats.
  * Check the largest whole number of signing rounds that fits with row numbers. Smaller rounds have
  * fewer row bytes to restore and are more likely to fit with row numbers in both encodings. */
-export function fixedBatchEncoding(rows: number, encoded: string, alternate: string, budget: (body: string) => number) {
-  if (!alternate) return encoded
-  const before = budget(alternate), after = budget(encoded)
-  const n = Math.floor((after - HEAD) / (rows * ENTRY)) * rows
-  const restoresRows = n > 0 && HEAD + n * ENTRY > before
-  return restoresRows && n * (ENTRY - SIG_BYTES) > after - before ? alternate : encoded
+export function fixedBatchEncoding(rows: number, encoded: string, alternates: readonly string[], budget: (body: string) => number) {
+  // Start with the original baseline, then consider the v3 winner, then v4.
+  // Each replacement must be safe for all future signing rounds.
+  return [encoded, ...alternates].reduceRight((prior, shorter) => {
+    const before = budget(prior), after = budget(shorter)
+    const n = Math.floor((after - HEAD) / (rows * ENTRY)) * rows
+    const restoresRows = n > 0 && HEAD + n * ENTRY > before
+    return restoresRows && n * (ENTRY - SIG_BYTES) > after - before ? prior : shorter
+  })
 }
 
 async function decodeSigs(s: string, rows: number): Promise<{ k: Hex; s: [number, Hex][] }> {

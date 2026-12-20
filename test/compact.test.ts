@@ -91,6 +91,12 @@ function frame(flags: number, ...tail: number[]) {
   return Uint8Array.from([...bytes, ...keccak256(bytes, 'bytes').subarray(0, 4)])
 }
 
+test('v4 address IDs stay fixed when the list of supported deployments changes', () => {
+  const targets = Array.from({ length: 9 }, (_, i) => readCompact(frame(0x81, (i + 2) << 3, 0)).txs[0].to)
+  expect(keccak256(concat(targets))).toBe('0x3532801cc4be1378b2e713ad6bc016adde99de05041805d86f78e43f8b1db8f4')
+  expect(() => readCompact(frame(0x81, 11 << 3, 0))).toThrow('target')
+})
+
 test('compact parsing enforces the transaction, call and column budgets before allocating', async () => {
   const valid = frame(0x81, 8, 0)
   expect(readCompact(valid).txs[0]).toEqual({ ...base, nonce: 0 })

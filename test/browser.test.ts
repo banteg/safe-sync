@@ -2359,7 +2359,8 @@ test.skipIf(!enabled)('a compact link opens in a fresh browser, merges v3 signat
 test.skipIf(!enabled)('a plain v3 batch can shrink under existing signatures but an access code pins its original bytes', async () => {
   const tx = { ...await noop(ONE, A1.address), data: `0x12345678${'ab'.repeat(512)}` as Hex }
   const b = signingFixture(tx), encoded = await encodeBatch(b)
-  const raw = inflateRawSync(Buffer.from(encoded, 'base64url'))
+  const raw = inflateRawSync(Buffer.from(await encodeBatch(b, 3), 'base64url'))
+  expect(raw[0]).toBe(3)
   const longer = deflateRawSync(raw, { level: 0 }).toString('base64url')
   expect(longer.length).toBeGreaterThan(encoded.length)
   const sigs = encodeSigs(b, [await ownerProof(tx, A0)])

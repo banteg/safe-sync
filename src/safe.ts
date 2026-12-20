@@ -12,7 +12,7 @@ import { call, estimateGas, getBalance, getBlock, getBlockNumber, getCode, getEn
 import { mainnet } from 'viem/chains'
 import { normalize } from 'viem/ens'
 import { CHAINS, type Chain } from './chains'
-import { readCompact } from './compact'
+import { compactBatches, readCompact } from './compact'
 import {
   checkCount, getData, hex, joinMultiSend, MAX_CALLS, MAX_TXS, putData, reader, sameBytes, spend, splitMultiSend, writer,
   type Inner, type Reader, type Room, type Writer,
@@ -1177,14 +1177,15 @@ function canOptimize(txs: Tx[]) {
   return true
 }
 
+const compress = (input: Uint8Array, level: 6 | 9, windowBits = 15) =>
+  deflateRaw(input, { level, windowBits, memLevel: 8, strategy: 0 })
+
 /** Compare raw DEFLATE streams, not uncompressed sizes. Unpadded base64url preserves that order.
  * Pin the encoders and break ties by trial order. Browser CompressionStream output varies by engine. */
-function compressBatch(b: Batch) {
+function compressV3(b: Batch) {
   validateBatch(b)
   const header = batchHeader(b), { bytes, replaced } = batchBytes(header, b.txs, 'shared')
   if (bytes.length > MAX_LINK) throw new Error('Too long')
-  const compress = (input: Uint8Array, level: 6 | 9, windowBits = 15) =>
-    deflateRaw(input, { level, windowBits, memLevel: 8, strategy: 0 })
   const baseline = compress(bytes, 6)
   let best: Uint8Array = baseline
   if (bytes.length <= TRIAL_BYTES && canOptimize(b.txs)) {
@@ -1206,34 +1207,60 @@ function compressBatch(b: Batch) {
   return { packed, baseline }
 }
 
-export async function encodeBatch(b: Batch): Promise<string> {
-  return compressBatch(b).packed
+/** Check the actual compressed output before replacing a reviewed batch. Compare every
+ * transaction field as well as the identity used for signing and merging. */
+async function checkedEncoding(batch: Batch, encoded: string) {
+  const back = await decodeBatch(encoded)
+  const matches = back.created === batch.created && signingOf(back) === signingOf(batch)
+    && back.txs.length === batch.txs.length && back.txs.every((t, i) => {
+      const tx = batch.txs[i]
+      return t.chainId === tx.chainId && t.nonce === tx.nonce && same(t.safe, tx.safe) && same(t.to, tx.to)
+        && t.operation === tx.operation && t.value === tx.value && (t.data === tx.data || same(t.data, tx.data))
+    })
+  if (!matches || batchKey(back) !== batchKey(batch)) throw new Error('The link does not match the reviewed transactions')
+  return encoded
 }
 
-/** The reviewed batch can have two useful encodings at the message limit. A longer batch can qualify
- * for shorter signatures. Never change a protected batch and never forward unreviewed sender data.
- * Only pass original for an already decoded, clean binary batch. */
-export async function encodeReviewedBatch(batch: Batch, original?: string, messageLimit = 0) {
-  const checked = async (encoded: string) => {
-    const back = await decodeBatch(encoded)
-    if (back.created !== batch.created || batchKey(back) !== batchKey(batch)) throw new Error('The link does not match the reviewed transactions')
-    return encoded
-  }
-  if (original && !canOptimize(batch.txs)) return { encoded: original, alternate: '' }
+/** Only replace a usable v3 or incoming link with a strictly shorter, verified encoding.
+ * A failed optional trial must never prevent sharing. */
+async function shorterCompact(b: Batch, length: number) {
   try {
-    const { packed, baseline } = compressBatch(batch)
-    const encoded = original && original.length <= packed.length ? original : await checked(packed)
-    let alternate = ''
-    if (batch.signing === 'link' && messageLimit) {
-      if (original && original.length > encoded.length && original.length < messageLimit) alternate = original
-      else {
-        const size = Math.ceil(baseline.length * 4 / 3)
-        if (size > encoded.length && size < messageLimit) alternate = await checked(base64url(baseline)).catch(() => '')
+    let best: Uint8Array | undefined
+    for (const bytes of compactBatches(b)) {
+      const streams = [compress(bytes, 9), deflateSync(bytes, { level: 9 })]
+      for (const stream of streams) if (!best || stream.length < best.length) best = stream
+    }
+    if (best && Math.ceil(best.length * 4 / 3) < length) return await checkedEncoding(b, base64url(best))
+  } catch { /* Keep the previous encoding. */ }
+}
+
+export async function encodeBatch(b: Batch, maxVersion: 3 | 4 = 4): Promise<string> {
+  const { packed } = compressV3(b)
+  return maxVersion === 3 ? packed : await shorterCompact(b, packed.length) ?? packed
+}
+
+/** Longer bodies can qualify for shorter signatures. Keep the original, v3 winner and
+ * prior baseline in ascending size order so the sharing code can compare complete URLs.
+ * Only pass original for an already decoded, clean, unprotected binary batch. */
+export async function encodeReviewedBatch(batch: Batch, original?: string, messageLimit = 0) {
+  const alternates: string[] = []
+  if (original && !canOptimize(batch.txs)) return { encoded: original, alternates }
+  try {
+    const { packed, baseline } = compressV3(batch)
+    const prior = original && original.length <= packed.length ? original : packed
+    const encoded = await shorterCompact(batch, prior.length)
+      ?? (prior === original ? original : await checkedEncoding(batch, packed))
+    if (batch.signing === 'link' && encoded.length < messageLimit) {
+      const options = [original ?? '', packed]
+      if (Math.ceil(baseline.length * 4 / 3) < messageLimit) options.push(base64url(baseline))
+      for (const body of options.sort((a, b) => a.length - b.length)) {
+        if (body.length <= encoded.length || body.length >= messageLimit || body.length === alternates.at(-1)?.length) continue
+        if (body === original || await checkedEncoding(batch, body).catch(() => false)) alternates.push(body)
       }
     }
-    return { encoded, alternate }
+    return { encoded, alternates }
   } catch (e) {
-    if (original) return { encoded: original, alternate: '' }
+    if (original) return { encoded: original, alternates: [] }
     throw e
   }
 }
