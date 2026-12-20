@@ -12,6 +12,11 @@ import { call, estimateGas, getBalance, getBlock, getBlockNumber, getCode, getEn
 import { mainnet } from 'viem/chains'
 import { normalize } from 'viem/ens'
 import { CHAINS, type Chain } from './chains'
+import { readCompact } from './compact'
+import {
+  checkCount, getData, hex, joinMultiSend, MAX_CALLS, MAX_TXS, putData, reader, sameBytes, spend, splitMultiSend, writer,
+  type Inner, type Reader, type Room, type Writer,
+} from './linkBytes'
 import type { Explained, Look, Origin } from './verified'
 
 export type Call = { to: Address; value: bigint; data: Hex }
@@ -962,7 +967,8 @@ export function execData(tx: Tx, sigs: { owner: Address; sig: Hex }[], threshold
 
 // A link is its batch, deflated, as base64url. Version 3 stores each distinct payload once and a MultiSend as
 // its calls. It can omit the Safe's own address (so many Safes can share one payload) and the zero padding in
-// ABI words. Sometimes DEFLATE does better with those bytes left in place. Versions 1 and 2 were JSON and
+// ABI words. Version 4 carries one transaction, with options for bytecode and repeated calls (compact.ts).
+// Sometimes DEFLATE does better with padding left in place. Versions 1 and 2 were JSON and
 // still open: 1 an ordinary link, 2 a link or on-chain batch with its mode in `m`. A link whose version or mode isn't
 // known is refused, never read as something else.
 type Packed = { v: 1 | 2; m?: Batch['signing']; title: string; created: number; labels: Record<string, string>; src: unknown; p: [string, string, string, number][]; t: [number, string, number, number][] }
@@ -971,13 +977,9 @@ type Packed = { v: 1 | 2; m?: Batch['signing']; title: string; created: number; 
 export const MAX_LINK = 1 << 20
 /** The most calldata a link's payloads, and then its transactions, may come to once their padding is back. */
 const MAX_DATA = 4 << 20
-const MAX_TXS = 256, MAX_CALLS = 4096
 const index = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0
 const validValue = (v: unknown): v is string => typeof v === 'string' && /^(0|[1-9]\d{0,77})$/.test(v) && BigInt(v) < 1n << 256n
 const validData = (d: unknown): d is Hex => typeof d === 'string' && d.length % 2 === 0 && /^0x[0-9a-fA-F]*$/.test(d)
-function checkCount(n: number) {
-  if (!n || n > MAX_TXS) throw new Error(`A batch needs 1 to ${MAX_TXS} transactions`)
-}
 
 /** Apply the same bounds to old links, new links and batches being shared. */
 function validateBatch(b: Batch): Batch {
@@ -1062,115 +1064,6 @@ async function inflate(s: string): Promise<Uint8Array> {
 // Safe, its value, its calldata, and where in that calldata the Safe's own address goes back.
 // Calldata: literal bytes (even header), or a selector and whole ABI words (odd header), each as how many zero
 // bytes lead it (or, from 0x40, trail it) and then the rest. A MultiSend is each call's operation, target, value and calldata.
-type Writer = ReturnType<typeof writer>
-type Reader = ReturnType<typeof reader>
-function writer() {
-  const out: number[] = []
-  const w = {
-    u8: (n: number) => void out.push(n),
-    int: (n: number) => {
-      if (!Number.isSafeInteger(n) || n < 0) throw new Error('Bad number')
-      do { const low = n % 128; n = Math.floor(n / 128); out.push(n ? low | 128 : low) } while (n)
-    },
-    bytes: (b: Uint8Array) => { for (const x of b) out.push(x) },
-    text: (s: string) => { const b = new TextEncoder().encode(s); w.int(b.length); w.bytes(b) },
-    /** A uint256 as its length and its bytes, without leading zeros. */
-    num: (v: bigint) => {
-      const h = v.toString(16), b = v ? hexToBytes(`0x${h.length % 2 ? '0' : ''}${h}`) : new Uint8Array()
-      if (v < 0n || b.length > 32) throw new Error('Bad number')
-      out.push(b.length); w.bytes(b)
-    },
-    done: () => Uint8Array.from(out),
-  }
-  return w
-}
-function reader(b: Uint8Array) {
-  let at = 0
-  const take = (n: number) => {
-    if (!Number.isSafeInteger(n) || n < 0 || n > b.length - at) throw new Error('Cut off')
-    return b.subarray(at, (at += n))
-  }
-  const r = {
-    take, u8: () => take(1)[0],
-    int: () => {
-      for (let v = 0, unit = 1, i = 0; i < 8; i++, unit *= 128) {
-        const x = take(1)[0]
-        v += (x & 127) * unit
-        if (x < 128) { if (!Number.isSafeInteger(v) || (i && !x)) break; return v }
-      }
-      throw new Error('Bad number')
-    },
-    text: () => new TextDecoder('utf-8', { fatal: true }).decode(take(r.int())),
-    num: () => { const n = take(1)[0]; if (n > 32 || (n && !b[at])) throw new Error('Bad number'); return big(take(n)) },
-    end: () => at === b.length,
-  }
-  return r
-}
-const hex = (b: Uint8Array & { toHex?: () => string }): Hex => b.toHex ? `0x${b.toHex()}` : bytesToHex(b)
-const big = (b: Uint8Array) => (b.length ? hexToBigInt(hex(b)) : 0n)
-const word = (v: bigint) => hexToBytes(toHex(v, { size: 32 }))
-const sameBytes = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((x, i) => x === b[i])
-/** Room left for calldata being rebuilt: checked before anything that size is made. */
-type Room = { left: number }
-const spend = (room: Room, n: number) => { if (!((room.left -= n) >= 0)) throw new Error('Too long') }
-
-function putData(w: Writer, d: Uint8Array, raw: boolean) {
-  const words = (d.length - 4) / 32
-  if (raw || words < 1 || !Number.isInteger(words)) { w.int(d.length * 2); return w.bytes(d) }
-  w.int(words * 2 + 1); w.bytes(d.subarray(0, 4))
-  for (let i = 4; i < d.length; i += 32) {
-    const x = d.subarray(i, i + 32)
-    let lead = 0, trail = 0
-    while (lead < 32 && !x[lead]) lead++
-    while (trail < 32 - lead && !x[31 - trail]) trail++
-    if (trail > lead) { w.u8(0x40 | trail); w.bytes(x.subarray(0, 32 - trail)) } else { w.u8(lead); w.bytes(x.subarray(lead)) }
-  }
-}
-function getData(r: Reader, room: Room): Uint8Array {
-  const head = r.int(), n = Math.floor(head / 2)
-  if (head % 2 === 0) { spend(room, n); return r.take(n) }
-  spend(room, 4 + 32 * n)
-  const d = new Uint8Array(4 + 32 * n)
-  d.set(r.take(4))
-  for (let i = 4; i < d.length; i += 32) {
-    const c = r.u8()
-    if (c <= 32) d.set(r.take(32 - c), i + c)
-    else if (c > 0x40 && c < 0x60) d.set(r.take(32 - (c & 31)), i)
-    else throw new Error('Bad calldata')
-  }
-  return d
-}
-
-type Inner = { op: number; to: Uint8Array; value: bigint; data: Uint8Array }
-const MULTISEND = [0x8d, 0x80, 0xff, 0x0a] // multiSend(bytes)
-/** multiSend(bytes) calldata as its calls, only when these are exactly the bytes those calls encode to. */
-function splitMultiSend(d: Uint8Array): Inner[] | undefined {
-  if (d.length < 68 || MULTISEND.some((x, i) => d[i] !== x) || big(d.subarray(4, 36)) !== 32n) return
-  const len = big(d.subarray(36, 68))
-  if (len > BigInt(d.length)) return
-  const n = Number(len), packed = d.subarray(68, 68 + n), calls: Inner[] = []
-  if (d.length !== 68 + Math.ceil(n / 32) * 32 || d.subarray(68 + n).some(x => x)) return
-  for (let i = 0; i < n;) {
-    if (calls.length >= MAX_CALLS) throw new Error('Too many calls in this batch')
-    if (n - i < 85) return
-    const size = big(packed.subarray(i + 53, i + 85))
-    if (packed[i] > 1 || size > BigInt(n - i - 85)) return
-    calls.push({ op: packed[i], to: packed.subarray(i + 1, i + 21), value: big(packed.subarray(i + 21, i + 53)), data: packed.subarray(i + 85, i + 85 + Number(size)) })
-    i += 85 + Number(size)
-  }
-  return calls
-}
-function joinMultiSend(calls: Inner[]): Uint8Array {
-  const n = calls.reduce((sum, c) => sum + 85 + c.data.length, 0), d = new Uint8Array(68 + Math.ceil(n / 32) * 32)
-  d.set(MULTISEND); d[35] = 32; d.set(word(BigInt(n)), 36)
-  let i = 68
-  for (const c of calls) {
-    d[i] = c.op; d.set(c.to, i + 1); d.set(word(c.value), i + 21); d.set(word(BigInt(c.data.length)), i + 53); d.set(c.data, i + 85)
-    i += 85 + c.data.length
-  }
-  return d
-}
-
 /** One distinct payload. `data` has zeros where the Safe's own address goes, at each offset in `at`. */
 type Payload = { self: boolean; to: Uint8Array; value: bigint; op: 0 | 1; data: Uint8Array; at: number[] }
 function putPayload(w: Writer, p: Payload, raw: boolean, calls?: Inner[]) {
@@ -1319,7 +1212,7 @@ export async function encodeBatch(b: Batch): Promise<string> {
 
 /** The reviewed batch can have two useful encodings at the message limit. A longer batch can qualify
  * for shorter signatures. Never change a protected batch and never forward unreviewed sender data.
- * Only pass original for an already decoded, clean v3 batch. */
+ * Only pass original for an already decoded, clean binary batch. */
 export async function encodeReviewedBatch(batch: Batch, original?: string, messageLimit = 0) {
   const checked = async (encoded: string) => {
     const back = await decodeBatch(encoded)
@@ -1386,6 +1279,7 @@ export async function decodeBatch(s: string): Promise<Batch> {
 export async function decodeLink(s: string): Promise<{ batch: Batch; legacy: boolean }> {
   const bytes = await inflate(s)
   if (bytes[0] === 3) return { batch: validateBatch(readBatch(bytes)), legacy: false }
+  if (bytes[0] === 4) return { batch: validateBatch(readCompact(bytes)), legacy: false }
   if (bytes[0] !== 0x7b) throw new Error('Unsupported batch version') // versions 1 and 2 are JSON: {
   const j: Packed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))
   if (j.v !== 1 && j.v !== 2) throw new Error('Unsupported batch version')

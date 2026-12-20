@@ -6,6 +6,7 @@ import { afterAll, beforeAll, expect, test } from 'bun:test'
 import { deflateRawSync, inflateRawSync } from 'node:zlib'
 import { createWalletClient, encodeFunctionData, getAddress, http, parseAbi, publicActions, toFunctionSelector, type Address, type Hex } from 'viem'
 import { build } from '../scripts/build'
+import { compactBatches } from '../src/compact'
 import { createAccess, openLink, readAccess, sealLink } from '../src/private'
 import { batchId, batchKey, decodeBatch, encodeBatch, execData, normalizeSig, pack, packMultiSend, parseActions, prepareTarget, readSafe, safeTxHash, short, walletTypedData, type Batch, type Tx } from '../src/safe'
 import { approveData, encodeSigs, fileText, MAX_MESSAGE, readFile, signaturesFor } from '../src/sharing'
@@ -2328,6 +2329,30 @@ test.skipIf(!enabled)('protected mobile batches keep the access code separate an
   expect(await p.js("return !!document.querySelector('.viewer')")).toBe(false)
   expect(await p.js("return document.querySelectorAll('.flow-buttons button, button.exec').length")).toBe(2)
   expect(await here(p)).toBe(forward)
+  await leave(p)
+}, 30_000)
+
+test.skipIf(!enabled)('a compact link opens in a fresh browser, merges v3 signatures and stays pinned with an access code', async () => {
+  const tx = { ...await noop(ONE, A1.address), data: `0x${'5b6100005b610004'.repeat(24)}61` as Hex }
+  const b = signingFixture(tx)
+  const filtered = [...compactBatches(b)].find(bytes => bytes[1] === 0xc1)!
+  const encoded = deflateRawSync(filtered).toString('base64url')
+  const older = await encodeBatch({ ...b, title: 'Earlier batch' })
+  expect(inflateRawSync(Buffer.from(older, 'base64url'))[0]).toBe(3)
+  const first = await ownerProof(tx, A0), second = await ownerProof(tx, A1)
+  const sigs = encodeSigs(b, [first]), next = encodeSigs(b, [second])
+  const p = await chrome.page()
+  await fakeSourcify(p, () => ({ status: 404 }))
+  await p.go(`${app}#${encoded}.${sigs}`)
+  expect((await copyLinkOf(p)).endsWith('.' + sigs)).toBe(true)
+  await addLinks(p, `${app}#${older}.${next}`, '1 signature added')
+  const merged = readFile(fileText(await copyLinkOf(p)))
+  expect(await decodeBatch(merged.batch)).toEqual(b)
+  expect(merged.sigs).toBe(encodeSigs(b, [first, second]))
+  const lock = await createAccess(encoded), sealed = await sealLink(lock, encoded, sigs)
+  await p.go(`${app}#${sealed}`)
+  await unlock(p, lock.code)
+  expect(await copyLinkOf(p)).toBe(`${app}#${sealed}`)
   await leave(p)
 }, 30_000)
 
