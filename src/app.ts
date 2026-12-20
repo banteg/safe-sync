@@ -9,6 +9,7 @@ import { addressKey, AddressColors } from './addressColors'
 import { CHAINS } from './chains'
 import { LOGO } from './logos'
 import { icon, avatar, githubMark } from './icons'
+import { warmLinkWorkers } from './linkWorkers'
 import {
   allSteps, batchId, batchKey, chainName, chainOf, checkedSafe, client, config, decodeBatch, decodeLink, DEFAULT_DRAFT_SIGNING, delegateHash, delegateTypedData, describe, domainHash, encodeReviewedBatch, execData,
   executedAt, executionOutcome, type Executed, findSafe, isStale, linesFromTx, linesFromTxBuilder, messageHash, msg, normalizeSig, onchainHash, parseActions, parseDraft, parseDraftPath, parseProposersPath, pickNonce, prepareTarget,
@@ -894,7 +895,7 @@ async function prepareOne(x: Target, i: number, my: number, actions: Action[], n
     // A chain without a Safe service has no queue to read: the on-chain nonce it is.
     if (svc.serviceUrl(tx.chainId)) queue = await svc.queued(tx.chainId, tx.safe, tx.nonce).catch(e => { throw new Error(`Couldn't read the queue: ${msg(e)}`) })
     return pickNonce(tx, queue, S.d.nonces[keyOf(x)] ?? 'after').nonce
-  }, rpc)
+  }, rpc, S.prepared.length === 1 ? warmLinkWorkers : undefined)
   if (my !== run) return
   p.rpc = rpc
   p.queue = queue; p.same = !!p.tx && queue.some(q => q.nonce === p.tx!.nonce && q.safeTxHash.toLowerCase() === p.hash)

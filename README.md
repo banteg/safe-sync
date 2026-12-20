@@ -286,6 +286,11 @@ requires no contract code, ABI or lookup. A four-byte checksum catches accidenta
 Before using a shorter encoding, the app decodes it and compares every transaction field, the
 creation time, signing method and full batch key. Existing links from v1 through v3 still open.
 
+For one transaction with 4,096 to 65,535 calldata bytes, Review can start two local workers
+during the Safe checks. They run the v3 and v4 trials in parallel using the same bundled code.
+The page checks the results in a fixed order. If workers are unavailable, busy, still starting
+or fail, the page runs the same trials itself. Idle workers stop after a minute.
+
 Near the message limit, restoring row numbers can cost more than compression saves. Plain links
 compare complete URLs. Before creating an access code, Safe Sync keeps the previous encoding if
 the shorter batch could produce a longer signed link on this host. Existing protected links keep

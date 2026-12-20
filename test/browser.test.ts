@@ -74,10 +74,11 @@ async function failRpc(p: Page, rpc: string, method?: string) {
   return async () => { failing = false; await p.cdp('Fetch.disable') }
 }
 /** Holds this page's requests to `rpc` until `release` is called; `held` counts them. */
-async function holdRpc(p: Page, rpc: string) {
+async function holdRpc(p: Page, rpc: string, selector?: string) {
   const paused: string[] = []
   let holding = true
-  p.on('Fetch.requestPaused', ({ requestId }) => (holding ? paused.push(requestId) : p.cdp('Fetch.continueRequest', { requestId })))
+  p.on('Fetch.requestPaused', ({ requestId, request }) => holding && (!selector || request.postData?.includes(selector))
+    ? paused.push(requestId) : p.cdp('Fetch.continueRequest', { requestId }))
   await p.cdp('Fetch.enable', { patterns: [{ urlPattern: `${rpc}*` }] })
   return { held: () => paused.length, release: async () => { holding = false; await Promise.all(paused.map(requestId => p.cdp('Fetch.continueRequest', { requestId }))); await p.cdp('Fetch.disable') } }
 }
@@ -143,6 +144,57 @@ test.skipIf(!enabled)('draft links prefill Action, then Review makes only the re
   await p.click('← Back')
   await p.until("document.querySelector('.payload textarea')?.value === 'threshold 2'", 'edits kept after Back')
   await leave(p)
+}, 45_000)
+
+test.skipIf(!enabled)('large reviews use both local encoders and produce the same link if a worker fails', async () => {
+  const lines = Array.from({ length: 50 }, () => A1.address)
+  const expected = await build3([ONE], lines.join('\n'))
+  for (const mode of ['parallel', 'failed', 'blocked', 'cold', 'corrupt', 'stalled']) {
+    const p = await chrome.page()
+    await p.go(`${app}#draft/${ONE}:${sb.team}/${lines.join('/')}/signing%20link`)
+    await p.until(p.button('Review 1 Safe'), 'a large draft')
+    await p.js(`
+      Object.defineProperty(navigator, 'hardwareConcurrency', { value: 4 })
+      const mode = ${JSON.stringify(mode)}
+      window.trials = { ready: 0, jobs: [], replies: 0, stopped: 0 }
+      window.Worker = class extends Worker {
+        constructor(...args) {
+          if (mode === 'blocked') throw new Error('Workers disabled')
+          super(...args)
+          this.addEventListener('message', e => {
+            if (mode === 'cold') return e.stopImmediatePropagation()
+            if (mode === 'corrupt' && e.data.compact) e.data.compact = 'bad'
+            if (e.data === 'ready') trials.ready++
+            else trials.replies++
+          })
+        }
+        postMessage(msg) {
+          trials.jobs.push(msg.version)
+          if (mode === 'failed' && msg.version === 4) throw new Error('Failed to send')
+          if (mode === 'stalled' && msg.version === 4) return
+          super.postMessage(msg)
+        }
+        terminate() { trials.stopped++; super.terminate() }
+      }`)
+    const warm = mode !== 'blocked' && mode !== 'cold'
+    const hold = warm ? await holdRpc(p, sb.rpc[ONE], hashSelector) : undefined
+    await p.click('Review 1 Safe')
+    await p.confirmRpc('Simulate')
+    if (hold) {
+      try { await p.until('trials.ready === 2', 'both compression workers', 5000) }
+      finally { await hold.release() }
+    }
+    await p.until("document.querySelector('.share-review a')", 'the reviewed link', 8000)
+    const encoded = await p.js("return document.querySelector('.share-review a').hash.slice(1)")
+    const batch = await decodeBatch(encoded)
+    expect(batch.txs).toEqual(expected)
+    expect(encoded).toBe(await encodeBatch(batch))
+    const { jobs, replies, stopped } = await p.js('return trials')
+    expect(jobs).toEqual(warm ? [3, 4] : [])
+    if (mode === 'parallel') expect(replies).toBe(2)
+    expect(stopped).toBe(mode === 'failed' || mode === 'stalled' ? 2 : 0)
+    await leave(p)
+  }
 }, 45_000)
 
 test.skipIf(!enabled)('fresh drafts and private links skip the Safe service and remembered wallet until explicitly requested', async () => {

@@ -13,6 +13,7 @@ import { mainnet } from 'viem/chains'
 import { normalize } from 'viem/ens'
 import { CHAINS, type Chain } from './chains'
 import { compactBatches, isArrayFrame, readCompact } from './compact'
+import { parallelEncodings, type EncodingPair } from './linkWorkers'
 import {
   checkCount, getData, hex, joinMultiSend, MAX_CALLS, MAX_TXS, putData, reader, sameBytes, spend, splitMultiSend, writer,
   type Inner, type Reader, type Room, type Writer,
@@ -748,7 +749,8 @@ export type Sim = { ok: true; gas: bigint } | { ok: false; error: string; defini
  * Reads one Safe, builds its transaction, simulates it and cross-checks the hash on-chain. Never throws.
  * `nonceFor` gets the transaction at the Safe's on-chain nonce and returns the nonce to use (see pickNonce).
  */
-export async function prepareTarget(t: Target, actions: Action[], names: Record<string, Address>, nonceFor?: (tx: Tx) => Promise<number>, rpc?: RpcClient): Promise<Prepared> {
+export async function prepareTarget(t: Target, actions: Action[], names: Record<string, Address>, nonceFor?: (tx: Tx) => Promise<number>,
+  rpc?: RpcClient, onPayload?: (data: Hex) => void): Promise<Prepared> {
   const p: Prepared = { ...t, notes: [] }
   try {
     const c = rpc ?? transactionClient(t.chainId)
@@ -765,6 +767,7 @@ export async function prepareTarget(t: Target, actions: Action[], names: Record<
     const payload = multi ? { to: multi, value: 0n, data: packMultiSend(b.calls) } : b.calls[0]
     const tx: Tx = { chainId: t.chainId, safe: t.safe, nonce: state.nonce, to: payload.to, value: payload.value.toString(), data: payload.data, operation: multi ? 1 : 0 }
     checkOperation(tx)
+    onPayload?.(tx.data)
     if (nonceFor) tx.nonce = await nonceFor(tx)
     const [onchain, sim] = await Promise.all([onchainHash(tx, c), typeof accessor === 'string' ? simulateWith(c, tx, accessor) : accessor])
     p.tx = tx; p.hash = safeTxHash(tx); p.sim = sim
@@ -1182,7 +1185,7 @@ const compress = (input: Uint8Array, level: 6 | 9, windowBits = 15) =>
 
 /** Compare raw DEFLATE streams, not uncompressed sizes. Unpadded base64url preserves that order.
  * Pin the encoders and break ties by trial order. Browser CompressionStream output varies by engine. */
-function compressV3(b: Batch) {
+export function compressV3(b: Batch) {
   validateBatch(b)
   const header = batchHeader(b), { bytes, replaced } = batchBytes(header, b.txs, 'shared')
   if (bytes.length > MAX_LINK) throw new Error('Too long')
@@ -1223,7 +1226,7 @@ async function checkedEncoding(batch: Batch, encoded: string) {
 
 /** Keep the pre-array v4 winner too. It can still make a shorter complete URL
  * if restoring row indices would cost more than the new layout saves. */
-function compressV4(batch: Batch) {
+export function compressV4(batch: Batch) {
   let compact: Uint8Array | undefined, array: Uint8Array | undefined
   try {
     for (const bytes of compactBatches(batch)) {
@@ -1261,9 +1264,9 @@ export async function encodeBatch(b: Batch, maxVersion: 3 | 4 = 4): Promise<stri
  * Only pass original for an already decoded, clean, unprotected binary batch. */
 export async function encodeReviewedBatch(batch: Batch, original?: string, messageLimit = 0) {
   if (original && !canOptimize(batch.txs)) return { encoded: original, alternates: [] as string[] }
-  try {
-    const { packed, baseline } = compressV3(batch)
-    const options = candidates(packed, compressV4(batch))
+  async function select(pair?: EncodingPair) {
+    const { packed, baseline } = pair?.[0] ?? compressV3(batch)
+    const options = candidates(packed, pair?.[1] ?? compressV4(batch))
     if (original) options.unshift(original)
     const limit = batch.signing === 'link' ? messageLimit : 0
     if (Math.ceil(baseline.length * 4 / 3) < limit) options.push(base64url(baseline))
@@ -1272,11 +1275,18 @@ export async function encodeReviewedBatch(batch: Batch, original?: string, messa
       if (checked.length && body.length >= limit) break
       if (body.length === checked.at(-1)?.length) continue
       if (body === original || await checkedEncoding(batch, body).catch(() => false)) checked.push(body)
+      else if (pair) throw new Error('Invalid worker output')
     }
     if (!checked.length) throw new Error('The link does not match the reviewed transactions')
     const [encoded, ...alternates] = checked
     return { encoded, alternates }
-  } catch (e) {
+  }
+  const job = parallelEncodings(batch)
+  if (job) {
+    const pair = await job
+    if (pair) try { return await select(pair) } catch { /* Recompute locally if either trial failed verification. */ }
+  }
+  try { return await select() } catch (e) {
     if (original) return { encoded: original, alternates: [] }
     throw e
   }

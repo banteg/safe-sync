@@ -125,7 +125,7 @@ test('the bundled page permits exactly its own hashed script and loads no extern
   expect(scripts[0][1]).not.toContain('src=')
   const digest = createHash('sha256').update(scripts[0][2].replace(/\r\n?/g, '\n')).digest('base64')
   expect(html.indexOf('Content-Security-Policy')).toBeLessThan(html.indexOf('<script'))
-  expect(html).toContain(`default-src 'none'; script-src 'sha256-${digest}';`)
+  expect(html).toContain(`default-src 'none'; script-src 'sha256-${digest}'; worker-src blob:;`)
   expect(html).toContain("base-uri 'none'; form-action 'none'; object-src 'none'")
   expect(html).toContain('<meta name="referrer" content="no-referrer">')
   expect(html).not.toContain('/*HASH*/')

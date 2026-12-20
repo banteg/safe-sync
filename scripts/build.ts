@@ -7,11 +7,14 @@ const root = decodeURIComponent(new URL('..', import.meta.url).pathname)
 
 /** The page, built from src. Tests that drive the app in a browser use it as it is, without writing dist. */
 export async function build(): Promise<string> {
-  const out = await Bun.build({ entrypoints: [`${root}src/app.ts`], minify: true, target: 'browser' })
+  const out = await Bun.build({ entrypoints: [`${root}src/boot.ts`], minify: true, target: 'browser' })
   if (!out.success) throw new AggregateError(out.logs, 'build failed')
+  if (out.outputs.length !== 1) throw new Error('Safe Sync must be a single script')
   const licenses = await Promise.all(['fflate', 'pako'].map(async name =>
     `/* ${name}\n${await Bun.file(`${root}node_modules/${name}/LICENSE`).text()} */\n`))
-  const js = (licenses.join('') + await out.outputs[0].text()).replaceAll('</script', '<\\/script')
+  // Workers reuse this exact function, including all dependencies, without
+  // loading another file or reading script text from the page.
+  const js = (licenses.join('') + '(function safeSyncBundle(){\n' + await out.outputs[0].text() + '\n})();').replaceAll('</script', '<\\/script')
     // Bun emits literal tabs and line breaks in Lit's whitespace sets. Keep the same characters escaped
     // so trimming trailing whitespace during checkout cannot change the script's CSP digest.
     .replace(/(`\[\^? )\t\n(?=\\f\\r)/g, '$1\\t\\n')
