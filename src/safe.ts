@@ -168,6 +168,22 @@ export function parseTargets(text: string): { targets: Target[]; errors: string[
 export type ProposerChanges = { add: { delegate: Address; label: string }[]; remove: Address[] }
 export const validProposerLabel = (s: string) => s.length <= 50 && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(s)
 
+/** Read the whole target. A loose search for chain:address loses all but the last chain in a list. */
+function addTargetLine(line: string, targets: Target[], errors: string[], draft: boolean) {
+  const m = line.match(/^([a-z0-9,-]+):(0x[0-9a-fA-F]{40})$/i)
+  if (!m) { errors.push(`Expected "chain,chain:0xSafe", not "${line}"`); return }
+  const safe = getAddress(m[2].toLowerCase())
+  if (draft && (!isAddress(m[2]) || safe === ZERO)) { errors.push(`Invalid Safe address in "${line}"`); return }
+  for (const name of m[1].split(',')) {
+    const c = chainOf(name)
+    if (!c) errors.push(`Unknown chain "${name}"`)
+    else if (targets.some(t => t.chainId === c.id && t.safe === safe)) {
+      if (draft) errors.push(`Duplicate target "${c.id}:${safe}"`)
+    } else targets.push({ chainId: c.id, safe })
+    if (targets.length > MAX_TXS) return
+  }
+}
+
 /**
  * A proposers link's path, after the #: each Safe with the chains it's on, then the changes to make,
  * "proposers/eth,base:0xSafe/eth:0xOther/+0xNew:Its%20label/-0xOld".
@@ -199,18 +215,48 @@ export function parseProposersPath(path: string): { targets: Target[]; changes: 
       else changes.remove.push(delegate)
       continue
     }
-    const m = part.match(/^([a-z0-9,-]+):(0x[0-9a-fA-F]{40})$/i)
-    if (!m) { errors.push(`Expected "chain,chain:0xSafe", not "${part}"`); continue }
-    const safe = getAddress(m[2].toLowerCase())
-    for (const name of m[1].split(',')) {
-      const c = chainOf(name)
-      if (!c) errors.push(`Unknown chain "${name}"`)
-      else if (!targets.some(t => t.chainId === c.id && t.safe === safe)) targets.push({ chainId: c.id, safe })
-      if (targets.length > MAX_TXS) return { targets: [], changes, errors: ['Too many Safes in this link'] }
-    }
+    addTargetLine(part, targets, errors, false)
+    if (targets.length > MAX_TXS) return { targets: [], changes, errors: ['Too many Safes in this link'] }
   }
   if (!targets.length && !errors.length) errors.push('No Safes in this link')
   return { targets, changes, errors }
+}
+
+/** A draft names its destinations and leaves the original action lines editable in Payload. */
+export function parseDraft(text: string) {
+  const targets: Target[] = [], payload: string[] = [], errors: string[] = []
+  let signing: Signing | undefined
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim()
+    if (!line) continue
+    if (/^[a-z0-9,-]+:/i.test(line)) {
+      addTargetLine(line, targets, errors, true)
+      if (targets.length > MAX_TXS) { errors.push('Too many Safes in this draft'); break }
+    } else if (/^signing(?:\s|$)/i.test(line)) {
+      const mode = line.split(/\s+/).slice(1).join(' ') as Signing
+      if (signing) errors.push(`Duplicate signing method in "${line}"`)
+      else if (!SIGNINGS.includes(mode)) errors.push(`Expected signing service, link or onchain in "${line}"`)
+      else signing = mode
+    } else payload.push(line)
+  }
+  const lines = payload.join('\n')
+  const parsed = parseActions(lines)
+  for (const error of parsed.errors) errors.push(error)
+  if (!errors.length && !targets.length) errors.push('Include a target such as chain:0xSafe.')
+  if (!errors.length && !parsed.actions.length) errors.push('Include at least one action.')
+  if (parsed.actions.length > MAX_CALLS) errors.push('Too many actions in this draft')
+  return { targets, lines, signing: signing ?? 'service', errors }
+}
+
+/** Split before decoding so a slash inside an argument stays in that argument. */
+export function parseDraftPath(path: string): ReturnType<typeof parseDraft> {
+  if (path.startsWith('draft/') && path.length <= 65_536) {
+    try {
+      const lines = path.slice('draft/'.length).split('/').map(decodeURIComponent)
+      if (!lines.some(l => /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(l))) return parseDraft(lines.join('\n'))
+    } catch { /* malformed percent encoding */ }
+  }
+  return { targets: [], lines: '', signing: 'service', errors: ['Invalid draft link. Check the URL encoding or paste the draft as text.'] }
 }
 
 export type Action =
@@ -227,13 +273,20 @@ function tokenize(line: string): string[] {
   const out: string[] = []
   let cur = '', depth = 0, quote = false
   for (const ch of line) {
+    if (!quote && ch === '#' && !cur) break // a comment, never a # inside an argument
     if (ch === '"') quote = !quote
     if (!quote && (ch === '[' || ch === '(')) depth++
     if (!quote && (ch === ']' || ch === ')')) depth--
     if (/\s/.test(ch) && !depth && !quote) { if (cur) out.push(cur); cur = '' } else cur += ch
   }
+  if (quote || depth) throw new Error('Unclosed or mismatched quote, bracket or parenthesis')
   if (cur) out.push(cur)
   return out
+}
+
+function actionAddress(s: string) {
+  if (s === 'self' || isAddress(s) || isName(s)) return s
+  throw new Error(`"${s}" is not an address, name.eth or self`)
 }
 
 /**
@@ -249,26 +302,32 @@ export function parseActions(text: string): { actions: Action[]; errors: string[
     try { return parseActions(linesFromTxBuilder(JSON.parse(text))) } catch (e) { return { actions, errors: [`Transaction Builder JSON: ${msg(e)}`] } }
   }
   for (const raw of text.split('\n')) {
-    const line = raw.replace(/#.*/, '').trim()
+    const line = raw.trim()
     if (!line) continue
     try {
-      const arrow = line.match(/^(\S+)\s*->\s*(\S+)$/)
-      const t = tokenize(line), kw = t[0].toLowerCase()
-      if (arrow) actions.push({ kind: 'swap', old: arrow[1], new: arrow[2] })
-      else if (kw === 'swap' && t.length === 3) actions.push({ kind: 'swap', old: t[1], new: t[2] })
-      else if (kw === 'add' && t.length === 2) actions.push({ kind: 'add', owner: t[1] })
-      else if (kw === 'remove' && t.length === 2) actions.push({ kind: 'remove', owner: t[1] })
-      else if (kw === 'threshold' && t.length === 2 && /^\d+$/.test(t[1])) actions.push({ kind: 'threshold', n: Number(t[1]) })
-      else {
+      const t = tokenize(line)
+      if (!t.length) continue
+      const arrow = t.join(' ').match(/^(\S+)\s*->\s*(\S+)$/), kw = t[0].toLowerCase()
+      if (arrow) actions.push({ kind: 'swap', old: actionAddress(arrow[1]), new: actionAddress(arrow[2]) })
+      else if (kw === 'swap' && t.length === 3) actions.push({ kind: 'swap', old: actionAddress(t[1]), new: actionAddress(t[2]) })
+      else if ((kw === 'add' || kw === 'remove') && t.length === 2) actions.push({ kind: kw, owner: actionAddress(t[1]) })
+      else if (kw === 'threshold' && t.length === 2 && /^\d+$/.test(t[1])) {
+        const n = Number(t[1])
+        if (!Number.isSafeInteger(n) || n < 1) throw new Error('Use a positive integer threshold')
+        actions.push({ kind: 'threshold', n })
+      } else {
         let [to, ...rest] = t, value = 0n
+        actionAddress(to)
         if (rest[0]?.startsWith('value=')) {
           const v = rest.shift()!.slice(6)
-          value = /ether$|eth$/i.test(v) ? parseEther(v.replace(/ether$|eth$/i, '')) : BigInt(v)
+          if (/^(?:\d+|\d*\.\d{1,18})eth(?:er)?$/i.test(v)) value = parseEther(v.replace(/eth(?:er)?$/i, ''))
+          else if (validValue(v)) value = BigInt(v)
+          else throw new Error('Use a non-negative integer value in wei')
+          if (value >= 1n << 256n) throw new Error('Value exceeds uint256')
         }
-        if (!(to === 'self' || isAddress(to) || isName(to))) throw new Error(`"${to}" is not an address, name.eth or self`)
         if (!rest.length) actions.push({ kind: 'call', to, value, data: '0x' })
         else if (rest[0].startsWith('0x') && rest.length === 1) {
-          if (!/^0x([0-9a-fA-F]|\{self\})*$/.test(rest[0])) throw new Error('calldata must be hex (may contain {self})')
+          if (!/^0x([0-9a-fA-F]{2}|\{self\})*$/.test(rest[0])) throw new Error('calldata must be hex bytes (may contain {self})')
           actions.push({ kind: 'call', to, value, data: rest[0] })
         } else {
           const fn = parseAbiItem(`function ${rest[0]}`) as AbiFunction
@@ -276,7 +335,7 @@ export function parseActions(text: string): { actions: Action[]; errors: string[
           actions.push({ kind: 'call', to, value, fn, args: rest.slice(1) })
         }
       }
-    } catch (e) { errors.push(`${msg(e)} — in: ${line}`) }
+    } catch (e) { errors.push(`${msg(e)} — in "${line}"`) }
   }
   return { actions, errors }
 }

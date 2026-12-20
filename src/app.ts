@@ -9,7 +9,7 @@ import { LOGO } from './logos'
 import { icon, avatar } from './icons'
 import {
   batchId, batchKey, chainName, chainOf, checkedSafe, client, config, decodeBatch, decodeLink, delegateHash, delegateTypedData, describe, domainHash, encodeBatch, execData,
-  executedAt, executionOutcome, type Executed, findSafe, isStale, linesFromTx, linesFromTxBuilder, messageHash, msg, normalizeSig, onchainHash, parseActions, parseProposersPath, pickNonce, prepareTarget,
+  executedAt, executionOutcome, type Executed, findSafe, isStale, linesFromTx, linesFromTxBuilder, messageHash, msg, normalizeSig, onchainHash, parseActions, parseDraft, parseDraftPath, parseProposersPath, pickNonce, prepareTarget,
   type ProposerChanges, proposersPath, readSafe, replacementNonce, resolveNames, revertData, revertReason, safeTxHash, settingsFrom, short, sigOwner, SIGNINGS, signingOf, totpNow, txBuilderFrom,
   checkOperation, payloadKey, reviewBatch, SENTINEL, UnsafeTransaction, validProposerLabel, walletTypedData, ZERO,
   type Action, type Batch, type Found, type NonceChoice, type Prepared, type Queued, type Signing, type Step, type Target, type Tx,
@@ -60,6 +60,7 @@ type Draft = {
   // The target, copied once from a Safe and then only edited: never recomputed from what the chains hold now.
   owners: OwnerRow[]; threshold: number | null; startedFrom: string // startedFrom: "chainId:safe"
   excluded: string[] // "chainId:safe" of chains left out
+  requested?: Target[] // An imported draft specifies its chains. Never broaden discovery or silently skip a missing Safe.
   source: string
   nonces: Record<string, NonceChoice> // "chainId:safe" → the queued transaction to replace there; after the queue unless chosen
   protect?: boolean // an explicit choice for a private batch, never part of the Safe transaction
@@ -105,7 +106,8 @@ const asDraft = (d: Omit<Partial<Draft>, 'safes'> & { safes?: unknown }): Draft 
   const nonces = Object.fromEntries(Object.entries(d.nonces && typeof d.nonces === 'object' ? d.nonces : {}).filter(([, v]) => typeof v === 'string' && /^0x[0-9a-f]{64}$/i.test(v))) as Draft['nonces']
   const l = d.loaded as Draft['loaded'] | undefined
   const loaded = l && typeof l.source === 'string' && typeof l.lines === 'string' && typeof l.note === 'string' ? { source: l.source, lines: l.lines, note: l.note } : undefined
-  return { ...blank(), ...d, mode: d.mode === 'replicate' ? 'replicate' : 'owners', safes: safes.length ? safes : [''], owners: list<OwnerRow>(d.owners), excluded: list<string>(d.excluded), nonces, signing: signingIn(d.signing), loaded }
+  const requested = list<Target>(d.requested).filter(t => Number.isSafeInteger(t?.chainId) && typeof t.safe === 'string' && isAddress(t.safe))
+  return { ...blank(), ...d, mode: d.mode === 'replicate' ? 'replicate' : 'owners', safes: safes.length ? safes : [''], owners: list<OwnerRow>(d.owners), excluded: list<string>(d.excluded), requested, nonces, signing: signingIn(d.signing), loaded }
 }
 const keyOf = (f: { chainId: number; safe: string }) => `${f.chainId}:${f.safe}`
 
@@ -237,6 +239,7 @@ function showTip(el: Element | null) {
   if (tip.dataset.key !== key) {
     tip.dataset.key = key; tip.textContent = text
     if (href) tip.append('\n', Object.assign(document.createElement('a'), { href, target: '_blank', rel: 'noopener noreferrer', textContent: tipFor.getAttribute('data-tip-more') ?? 'More' }))
+    if (href === PAYLOAD_GUIDE.href) tip.append('\n', Object.assign(document.createElement('a'), { href: '/llms.txt', target: '_blank', rel: 'noopener noreferrer', textContent: 'Drafts and agent guide ↗' }))
   }
   tip.classList.toggle('mono', /^0x[0-9a-f]+$/i.test(text)) // addresses and hashes, in full on one line
   tip.classList.toggle('lines', text.includes('\n') || !!href) // a tooltip written in lines keeps them
@@ -283,6 +286,7 @@ document.addEventListener('keydown', e => {
     showTip(null)
   } else if (e.key === 'Tab' && tipFor instanceof HTMLElement) {
     if (inTip(e.target)) {
+      if (e.target instanceof HTMLAnchorElement && (e.shiftKey ? e.target.previousElementSibling : e.target.nextElementSibling)) return
       tipFor.focus({ preventScroll: true })
       if (e.shiftKey) e.preventDefault()
     } else if (e.target === tipFor && !e.shiftKey && tipFor.hasAttribute('data-tip-href')) {
@@ -325,7 +329,9 @@ function saveDraft() {
 // Keep its progress separate from the results. Partial responses must never choose the reference Safe.
 async function lookup(a: Address, grouped = false) {
   if (S.looking.has(a)) return
-  const ids = networks(), progress = { count: 0, total: ids.length, controller: new AbortController() }
+  const requested = S.d.requested?.filter(t => t.safe === a)
+  const ids = requested?.length ? requested.map(t => t.chainId) : networks()
+  const progress = { count: 0, total: ids.length, controller: new AbortController() }
   S.looking.set(a, progress)
   S.found = S.found.filter(f => f.safe !== a)
   if (!grouped) edited()
@@ -335,7 +341,8 @@ async function lookup(a: Address, grouped = false) {
   }, progress.controller.signal)
   if (S.looking.get(a) !== progress) return
   S.looking.delete(a)
-  if (S.d.safes.some(x => addressIn(x) === a)) S.found.push(...res.map(f => ({ ...f, selected: !!f.state && !S.d.excluded.includes(keyOf(f)) })))
+  const found = requested?.length ? requested.map(t => res.find(f => f.chainId === t.chainId) ?? { ...t, error: 'No Safe found at this address.' }) : res
+  if (S.d.safes.some(x => addressIn(x) === a)) S.found.push(...found.map(f => ({ ...f, selected: !!f.state && !S.d.excluded.includes(keyOf(f)) })))
   if (S.looking.size) updateProgress()
   else { startTarget(); edited() }
 }
@@ -376,10 +383,12 @@ function forgetSafe(a: string) {
   S.looking.get(a)?.controller.abort()
   S.looking.delete(a)
   S.d.excluded = S.d.excluded.filter(k => !k.endsWith(`:${a}`))
+  S.d.requested = S.d.requested?.filter(t => t.safe !== a)
   for (const k of Object.keys(S.d.nonces)) if (k.endsWith(`:${a}`)) delete S.d.nonces[k]
 }
 
 function setSafe(i: number, value: string) {
+  if (tryDraft(value)) return
   const before = addressIn(S.d.safes[i] ?? '')
   S.pasteError = -1; S.errors = []
   S.d.safes[i] = value
@@ -416,11 +425,19 @@ async function retry(p: Pick) {
 }
 
 const isSelected = (f: Pick) => f.selected && !!f.state
+const requestedTargets = () => S.d.requested?.filter(t => !S.d.excluded.includes(keyOf(t))) ?? []
+const missingRequested = () => requestedTargets().some(t => !S.found.some(f => keyOf(f) === keyOf(t) && isSelected(f)))
 /** Selected Safes, in the order their addresses were entered (lookups finish in any order). */
 function selected() {
   const order = new Map<Address, number>()
   S.d.safes.forEach((s, i) => { const a = addressIn(s); if (a && !order.has(a)) order.set(a, i) })
   return S.found.filter(isSelected).sort((a, b) => (order.get(a.safe) ?? -1) - (order.get(b.safe) ?? -1))
+}
+
+/** Include missing targets and any Safes explicitly added in the picker. */
+function draftScope() {
+  const requested = requestedTargets()
+  return [...requested, ...selected().filter(f => !requested.some(t => keyOf(t) === keyOf(f)))]
 }
 
 /** The owner list most of the selected Safes share, in the order of the first one that has it. */
@@ -487,11 +504,54 @@ function goTo(n: Stage) {
 /** Once the Safes are found (again): no Safe selected sends you back to Safe, and Review builds its results. */
 function resume() {
   if (S.settingsOpen || S.mode !== 'compose' || S.looking.size) return
-  if (S.stage > 1 && !selected().length) { S.stage = 1; history.replaceState({ stage: 1 }, '', location.pathname + location.search); update() }
+  if (S.stage > 1 && missingRequested()) { S.stage = 2; history.replaceState({ stage: 2 }, '', location.pathname + location.search); update() }
+  else if (S.stage > 1 && !selected().length) { S.stage = 1; history.replaceState({ stage: 1 }, '', location.pathname + location.search); update() }
   else if (S.stage === 3 && !S.prepared.length && !S.preparing) prepare()
 }
 
 // ---------------------------------------------------------------- compose: replicate a transaction
+
+// A complete draft replaces the selection too. A signing link or action-only payload keeps it.
+function tryDraft(input: string) {
+  const text = input.trim()
+  if (text.startsWith('{')) return false
+  const link = /^(?:https?:\/\/[^#\s]+)?#(draft\/.*)$/.exec(text)
+  if (link) openDraft(parseDraftPath(link[1]))
+  else if (text.includes('\n') && (S.stage === 1 || /^\s*(?:[a-z0-9,-]+:\s*0x|signing(?:\s|$))/im.test(text))) openDraft(parseDraft(text))
+  else return false
+  return true
+}
+
+function pasteDraft(e: ClipboardEvent) {
+  // A single-line address field would otherwise lose the line breaks before its input event.
+  if (tryDraft(e.clipboardData?.getData('text/plain') ?? '')) e.preventDefault()
+}
+
+function openDraft({ targets, lines, signing, errors }: ReturnType<typeof parseDraft>, fromLink = false) {
+  if (sandbox && targets.some(t => !networks().includes(t.chainId))) errors.push('Use a chain configured in this sandbox.')
+  // A failed paste keeps the saved draft but must not leave its old calls ready for Review.
+  sourceRead++; S.loadingSource = false; S.lines = ''; S.sourceNote = ''
+  if (errors.length) {
+    S.errors = ['Draft not imported. Your previous draft is unchanged.', ...errors]
+    if (fromLink) {
+      S.mode = 'compose'; S.stage = 1
+      history.replaceState({ stage: 1 }, '', location.pathname + location.search)
+      if (!S.found.length) void lookupAll()
+    }
+    return update()
+  }
+  cancelSearches()
+  S.d = { ...blank(), safes: [...new Set(targets.map(t => t.safe))], requested: targets, mode: 'replicate', source: lines, signing }
+  S.previousTarget = null; S.ownerCheck = false; S.pasteError = -1; S.found = []; S.names = {}; S.open.clear()
+  S.errors = []; S.importLink = ''; S.protectedSource = false
+  // Consume the fragment once. Returning from Review must keep edits made after opening the link.
+  const url = location.pathname + location.search
+  if (fromLink) history.replaceState({ stage: 2 }, '', url)
+  else if (S.stage === 1) history.pushState({ stage: 2, prev: 1 }, '', url)
+  S.mode = 'compose'; S.stage = 2
+  void lookupAll()
+  void loadSource()
+}
 
 function builderSource({ txs }: Batch) {
   txs.forEach(checkOperation)
@@ -533,6 +593,11 @@ async function loadSource(credential?: string) {
       const j = JSON.parse(src)
       S.lines = linesFromTxBuilder(j)
       S.sourceNote = `${plural(j.transactions.length, 'call')} from a Transaction Builder file`
+    } else if (!/^https?:\/\//i.test(src) && !/^[a-z0-9-]+:0x[0-9a-f]{64}$/i.test(src)) {
+      const { actions, errors } = parseActions(src)
+      if (errors.length || !actions.length) throw new Error(errors.join('\n') || 'Include at least one action.')
+      S.lines = src
+      S.sourceNote = plural(actions.length, 'action')
     } else {
       const hashes = src.match(/0x[0-9a-fA-F]{64}(?![0-9a-fA-F])/g)
       const hash = hashes?.length === 1 ? hashes[0] as Hex : undefined
@@ -848,6 +913,10 @@ function clearLink() {
 }
 async function buildLink() {
   if (S.preparing || !S.prepared.some(p => prepKind(p) === 'ready') || S.prepared.some(p => prepKind(p) === 'loading')) return
+  if (S.d.requested?.length && S.prepared.some(p => p.error)) {
+    S.linkError = 'Retry the failed checks or go back to Safe and deselect those targets.'
+    return update()
+  }
   const revision = ++linkRevision
   try {
     const { link, id, access, fingerprint } = await linkNow()
@@ -1509,13 +1578,14 @@ function fileProblem(e: unknown) {
 // A batch file dropped anywhere on the page opens. Only files: dragged text and links stay the browser's own.
 const inBuilder = () => !S.settingsOpen && S.mode === 'compose' && S.stage === 2 && S.d.mode === 'replicate'
 function setSource(source: string) {
+  if (tryDraft(source)) return
   // Keep the incoming link (including signatures) out of the saved draft, even during decoding.
   sourceRead++
   S.d.loaded = undefined; S.d.source = ''; S.importLink = ''
   S.lines = ''; S.sourceNote = ''; S.errors = []; S.loadingSource = false
   const text = source.trim()
   if (!text) S.protectedSource = false
-  if (!text.startsWith('{') && text.includes('#')) {
+  if (!text.startsWith('{') && text.includes('#') && !parseActions(text).actions.length) {
     try {
       const { batch, sigs } = readFile(text)
       S.importLink = sigs ? `${batch}.${sigs}` : batch
@@ -2502,9 +2572,18 @@ function unavailableChains(list: Pick[]) {
   </details>`
 }
 
+function targetError(f: Pick) {
+  const excluded = S.d.excluded.includes(keyOf(f))
+  return html`<div class="row small" role="status">
+    <span class=${excluded ? 'muted' : 'bad'}>${networkName(f.chainId)} · ${excluded ? 'Excluded' : f.error ?? 'Checking…'}</span>
+    ${!excluded ? html`<button class="ghost text-btn" ?disabled=${!f.error} @click=${() => retry(f)}>Retry</button>` : nothing}
+    <button class="ghost text-btn" ?disabled=${!f.error} @click=${() => selectChains([f], excluded)}>${excluded ? 'Include' : 'Exclude'}</button>
+  </div>`
+}
+
 const searching = () => !!S.looking.size || S.found.some(f => !f.state && !f.error)
 function canContinue() {
-  if (searching() || !S.found.some(isSelected)) return false
+  if (searching() || missingRequested() || !S.found.some(isSelected)) return false
   const seen = new Set<Address>()
   for (const s of S.d.safes) if (s.trim()) {
     const a = addressIn(s)
@@ -2537,7 +2616,7 @@ function safesBody() {
         <span class="address-entry grow"><input data-address=${i} class="mono" spellcheck="false" autocomplete="off" autocapitalize="off" enterkeyhint="go"
           placeholder=${i ? 'Address or link' : 'Safe address or link'} aria-label=${i ? 'Another Safe address' : 'Safe address'}
           aria-invalid=${!!hint && S.pasteError !== i} aria-describedby=${hint ? `hint-${i}` : nothing}
-          .value=${live(raw)} @input=${(e: any) => setSafe(i, e.target.value)}
+          .value=${live(raw)} @paste=${pasteDraft} @input=${(e: any) => setSafe(i, e.target.value)}
           @keydown=${(e: KeyboardEvent) => { if (e.key === 'Enter' && !e.isComposing && canContinue()) goTo(2) }}>
           ${addressText(a)}</span>
         ${a ? copyButton(a) : nothing}
@@ -2551,7 +2630,7 @@ function safesBody() {
         ${progressBar(scan.count, scan.total, 'Chains checked')}
       </div>` : nothing}
       ${!repeat && ok.length ? pickedChains(ok, reference) : nothing}
-      ${!repeat && bad.length ? unavailableChains(bad) : nothing}
+      ${!repeat && bad.length ? S.d.requested?.some(t => t.safe === a) ? bad.map(targetError) : unavailableChains(bad) : nothing}
     </div>`
   }
   return S.d.safes.map(block)
@@ -2647,7 +2726,7 @@ function ownersEditor() {
     </div>`
 }
 
-const PAYLOAD_TIP = `A Safe Sync link imports only its calls. Review the new batch for your selected Safes.
+const PAYLOAD_TIP = `Paste one action per line. A draft with chain:0xSafe lines replaces the current selection and signing method. A signing link imports only its calls.
 
 Transaction Builder JSON, as Safe{Wallet}'s Transaction Builder saves it:
 {"transactions": [{"to": "0x…", "value": "0", "data": "0x…"}]}
@@ -2657,7 +2736,7 @@ const PAYLOAD_GUIDE = { href: 'https://help.safe.global/en/articles/40841-transa
 
 /** The payload to repeat on each selected Safe. */
 function replicateEditor() {
-  const placeholder = S.d.signing === 'service' ? 'Safe Sync link, Safe{Wallet} transaction link or Transaction Builder JSON' : 'Safe Sync link or Transaction Builder JSON'
+  const placeholder = S.d.signing === 'service' ? 'Draft, Safe Sync link, Safe{Wallet} transaction link or Transaction Builder JSON' : 'Draft, Safe Sync link or Transaction Builder JSON'
   const unlock = () => {
     const input = document.querySelector<HTMLInputElement>('#source-code')
     if (!input || S.loadingSource) return
@@ -2681,7 +2760,7 @@ function replicateEditor() {
           setSource(''); focusAfterRender('.payload textarea')
         }}>${icon('close')}</button>
       </div>` : html`<textarea rows="6" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="Transaction to copy" placeholder=${placeholder}
-        .value=${live(S.d.source)} @input=${(e: any) => setSource(e.target.value)}></textarea>`}
+        .value=${live(S.d.source)} @paste=${pasteDraft} @input=${(e: any) => setSource(e.target.value)}></textarea>`}
       ${S.lines ? html`<div class="small good" role="status">${icon('check')} ${S.sourceNote}</div>` : nothing}
     </div>`
 }
@@ -2709,7 +2788,23 @@ function proposerSafes() {
     if (!svc.serviceUrl(f.chainId)) return html`<span class="chip off" data-tip=${`${chainName(f.chainId)} has no Safe service, so no proposers`}>${name}</span>`
     return html`<span class="chip" data-tip=${`${chainName(f.chainId)}, ${fmt([f.state.threshold, f.state.owners.length])}`}>${name}</span>`
   }
-  return html`<div class="p-safes">${[...new Set(S.pSafes.map(f => f.safe))].map(safe => html`<div class="spaced"><span class="person">${avatar(safe)}${tapAddr(safe, {}, true)}</span><span class="chips">${S.pSafes.filter(f => f.safe === safe).map(chip)}</span></div>`)}</div>`
+  return safeChips(S.pSafes, chip)
+}
+
+function safeChips<T extends Target>(targets: T[], chip: (t: T) => TemplateResult) {
+  return html`<div class="p-safes">${[...new Set(targets.map(t => t.safe))].map(safe => html`
+    <div class="spaced">
+      <span class="person">${avatar(safe)}${tapAddr(safe, {}, true)}</span>
+      <span class="chips">${targets.filter(t => t.safe === safe).map(chip)}</span>
+    </div>`)}</div>`
+}
+
+function draftSafes() {
+  return safeChips(draftScope(), t => {
+    const f = S.found.find(f => keyOf(f) === keyOf(t))
+    if (f && !f.state) return targetError(f)
+    return html`<span class="chip">${f ? logo(t.chainId) : html`<i class="spin"></i>`}${networkName(t.chainId)}</span>`
+  })
 }
 
 /**
@@ -2914,7 +3009,7 @@ function choicesView() {
     return html`<span class="choice-text">${first} <span>${rest.join(' ')}</span></span>`
   }
   const mode = (m: Draft['mode'], label: string) => html`<button class=${on(!proposers && S.d.mode === m)} aria-pressed=${!proposers && S.d.mode === m} @click=${() => pick(m)}>${icon(m === 'owners' ? 'owners' : 'braces')}${words(label)}</button>`
-  const scope = proposers ? S.pSafes : selected()
+  const scope = proposers ? S.pSafes : draftScope()
   const link = proposers ? '' : proposersLink(scope)
   const toProposers = (e: MouseEvent) => {
     if (e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return // a new tab or window opens the link as it is
@@ -2943,10 +3038,11 @@ function choicesView() {
 function changeStage() {
   return html`<section class="card action-card">
     ${choicesView()}
+    ${S.d.requested?.length ? draftSafes() : nothing}
     ${S.d.mode === 'owners' ? ownersEditor() : replicateEditor()}
     ${errorList()}
     ${footer(1, S.looking.size ? waitButton('Checking Safes…') : S.d.mode === 'replicate' && S.loadingSource ? waitButton('Loading the transaction…')
-      : html`<button class="primary" ?disabled=${S.d.mode === 'replicate' && !S.lines} @click=${() => goTo(3)}>Review ${plural(S.found.filter(isSelected).length, 'Safe')}${icon('submit')}</button>`)}
+      : html`<button class="primary" ?disabled=${!canContinue() || S.d.mode === 'replicate' && !S.lines} @click=${() => goTo(3)}>Review ${plural(draftScope().length, 'Safe')}${icon('submit')}</button>`)}
   </section>`
 }
 
@@ -3940,6 +4036,7 @@ function route() {
     S.privatePage = undefined; S.pending = null; S.batch = null; S.rows = []; S.showCode = false
     S.encoded = ''; S.pasted = ''; S.manualCopy = ''; S.allowLookup = false
   }
+  if (h.startsWith('draft/')) return openDraft(parseDraftPath(h), true)
   if (h.startsWith('proposers')) return void openProposers(h)
   if (h) return void openBatch(h)
   S.mode = 'compose'; S.errors = file ? ['Drop your saved batch file on the page again to resume.'] : []

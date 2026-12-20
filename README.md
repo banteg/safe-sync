@@ -188,12 +188,15 @@ files on demand. Even a matching ABI cannot establish what a call will do when i
   and how many owners have signed it; replacing one takes its nonce and leaves the rest of the queue.
 - **A stopped chain isn't signed for.** A chain with no block for six hours, or an RPC stuck on an old
   one, shows as stopped rather than as the Safe it last held.
+- **Open a draft.** Open a `#draft/` link or paste the [draft text](docs/agents.md) into **Safe address**
+  or **Payload**. This replaces the current draft. Check the addresses, chains, actions and signature
+  collection method before choosing **Review**. Anyone with the draft can read it.
 - **Build transaction** repeats a Safe{Wallet} Transaction Builder batch on each selected Safe.
   Choose **Import JSON**, drop a JSON file into the editor or paste it into **Payload**.
   The info button beside **Payload** opens the format guide. A call given both as `data` and as
   `contractMethod` with its values is refused unless the two match. With **Safe API** selected, you can
   also paste a Safe{Wallet} transaction link.
-- **Reuse calls from a Safe Sync link.** Select the destination Safes, choose **Build transaction**
+- **Reuse calls from a signing link.** Select the destination Safes, choose **Build transaction**
   and paste the link into **Payload**. The builder imports one shared set of calls and leaves the
   original signatures, nonces and draft behind. Review the calls for the new targets. To reuse
   a protected link, choose **Private via URL** and enter the original access code. The new link
@@ -224,7 +227,7 @@ local-only chains, for trying your own wallet (remove those networks from it aft
 ```bash
 bun test              # unit tests and the sandbox end to end (needs anvil)
 CHROME=/path/to/chrome bun test   # also drives the built app itself in headless Chrome
-bun run build         # dist/safe-sync.html and its sha256
+bun run build         # dist/safe-sync.html, its sha256 and dist/llms.txt
 bun run dev           # build and serve on http://localhost:5173
 bun run screenshots   # retake the screenshots above (needs Chrome)
 bun scripts/benchmark.ts 5  # time signed links on 14 local chains (needs anvil and CHROME)
@@ -241,7 +244,7 @@ same machine with the same browser.
 
 ## Host it
 
-It's one static file, so any HTTPS host works (not `file://`, where wallets don't inject). This repo
-deploys to Vercel from `main` and serves `dist/safe-sync.html` exactly as committed, so the live file
-matches the sha256 the build prints: rebuild and commit `dist` with every change. Don't put a Safe API
-key in the build; users paste their own in Settings.
+Serve the self-contained app at `/` and the agent guide at `/llms.txt` on any HTTPS host. Wallets
+don't inject on `file://`. This repo deploys to Vercel from `main` and serves `dist/` exactly as
+committed. Rebuild and commit `dist` with each change so the live HTML matches the sha256 the build
+prints. Keep Safe API keys out of the build. Users paste their own in Settings.
