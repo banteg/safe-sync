@@ -274,7 +274,7 @@ a.count:hover { color: var(--accent); background: var(--active); }
 .flow-act { min-height: var(--button); }
 .share-action { white-space: nowrap; }
 /* Reserve the confirmation width so the buttons stay still when copying. */
-.share-action span::after { content: attr(data-alt); display: block; height: 0; visibility: hidden; }
+.share-action [data-alt]::after { content: attr(data-alt); display: block; height: 0; visibility: hidden; }
 .share-action.good { color: var(--good); border-color: var(--selected); background: var(--active); }
 @media (min-width: 681px) {
   .flow-stages { flex: 1 1 300px; max-width: 475px; }
@@ -410,7 +410,7 @@ a.count:hover { color: var(--accent); background: var(--active); }
   .flow-buttons .flow-act > button, .flow-buttons .wallet > .connect, .flow-buttons .share-action {
     width: 100%; min-height: 44px; font-size: 12.5px; line-height: 1.25; padding: 5px; white-space: normal; letter-spacing: -.03em;
   }
-  .share-action span::after { display: none; }
+  .share-action [data-alt]::after { display: none; }
   .flow-act .wallet .menu { left: 0; right: auto; }
   .signature-panel .glint::before { display: none; }
   .checklist { padding-block: 8px; gap: 6px; }

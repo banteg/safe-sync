@@ -250,6 +250,17 @@ button:disabled:has(.spin) { opacity: .8; cursor: progress; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @keyframes pop { 0% { transform: scale(.6); } 70% { transform: scale(1.12); } 100% { transform: scale(1); } }
 @keyframes draw { to { stroke-dashoffset: 0; } }
+/* The invisible label stays in the same grid cell. Confirmation never moves its neighbors. */
+.copy-face { display: inline-grid; place-items: center; min-width: 0; }
+.copy-face::before, .copy-face > span { grid-area: 1 / 1; }
+.copy-face::before { content: attr(data-label); padding-left: 22px; visibility: hidden; }
+.copy-face > span { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+button:not(.primary):has(.copy-confirm) { color: var(--good); }
+@media (prefers-reduced-motion: no-preference) {
+  .copy-confirm { animation: copy-confirm .21s ease-out; }
+  .copy-confirm path { transform-origin: center; stroke-dasharray: 24; stroke-dashoffset: 24; animation: draw .24s ease-out forwards, pop .28s ease-out; }
+  @keyframes copy-confirm { from { opacity: .35; transform: translateY(2px); } }
+}
 
 /* Copy controls and contextual help */
 .addr { display: inline-flex; align-items: center; gap: 3px; vertical-align: middle; max-width: 100%; }

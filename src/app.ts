@@ -122,6 +122,7 @@ const sandbox = (window as any).__SANDBOX__ as { fast?: boolean; rpcs: Record<st
 const builtIn = sandbox?.rpcs ? Object.keys(sandbox.rpcs).map(Number) : CHAINS.map(c => c.id)
 const networks = () => [...new Set([...builtIn, ...Object.keys(config.rpc).map(Number)])]
 
+type CopyAction = 'review' | 'proposers' | 'batch' | 'code' | 'link' | 'signature' | 'export'
 const S = {
   mode: 'compose' as 'compose' | 'batch' | 'proposers', stage: 1 as Stage,
   d: asDraft(store.get<Partial<Draft>>('safesync:draft', blank())),
@@ -133,7 +134,7 @@ const S = {
   preparing: false, prepared: [] as Prep[], errors: [] as string[], names: {} as Record<string, Address>, link: '',
   linkId: '', linkError: '', dropping: false, linkAccess: undefined as Access | undefined, linkFingerprint: '',
   pending: null as Pending | null, privatePage: undefined as PrivatePage | undefined, allowLookup: false, rejectedProofs: false,
-  showCode: false, codeCopied: false, showFingerprint: false, showSigners: false,
+  showCode: false, showFingerprint: false, showSigners: false,
   // The field that takes signatures sent by someone else is open.
   adding: false,
   // A link batch was signed here and its link hasn't been copied since: the signature is only in this browser.
@@ -148,7 +149,7 @@ const S = {
   wallets: [] as Wallet[], provider: null as any, account: null as Address | null, menu: false as false | WalletAt,
   delegations: {} as Record<string, DelegationLookup>, // keyed "account:chainId"
   signing: false, executing: false, waiting: false, current: null as Row | null, execQueue: [] as Row[], gas: {} as Record<string, Gas>, // gas keyed "account:safeTxHash"
-  open: new Set<string>(), notice: '', shareCopied: '', manualCopy: '', copied: '' as '' | 'yes' | 'failed' | 'saved',
+  open: new Set<string>(), notice: '', manualCopy: '' as '' | CopyAction, copied: '' as '' | CopyAction | 'saved' | 'file',
   settings: settingsFrom(store.get('safesync:settings', {})), settingsOpen: !!history.state?.settings, settingsChanged: false, closing: false,
   edits: {} as Record<string, Edit>, chainQuery: '', customOnly: false, enterChainId: false, openChain: null as number | null, addingChain: null as number | null,
   // The proposers page: its Safes (from its link), and each one's proposers keyed "chainId:safe".
@@ -637,7 +638,7 @@ const proposersLink = (targets: Target[], changes?: ProposerChanges) => `${base(
 /** Opens a proposers link. Safes this page already found aren't read again. */
 function openProposers(path: string) {
   const { targets, changes, errors } = parseProposersPath(path)
-  S.mode = 'proposers'; S.pErrors = errors; S.errors = []
+  S.mode = 'proposers'; S.pErrors = errors; S.errors = []; S.copied = S.manualCopy = ''
   // Never offer a partial set of changes from an invalid link.
   S.pChanges = errors.length ? { add: [], remove: [] } : changes
   S.newProposer = { address: '', label: '' }; S.proposersDone = S.proposerRun = ''
@@ -697,7 +698,7 @@ function pageRows(typed = false): ProposerRow[] {
 
 /** The link is the page: each change goes into it, so a reload keeps it and Copy link sends it. */
 function proposersChanged() {
-  S.errors = []; S.proposersDone = ''; S.copied = ''
+  S.errors = []; S.proposersDone = ''; S.copied = S.manualCopy = ''
   history.replaceState(history.state, '', proposersLink(S.pSafes, changes())); update()
 }
 /** Marks a proposer to add everywhere it's missing, or to remove, or (no change) neither. */
@@ -908,8 +909,8 @@ async function linkNow() {
 let linkRevision = 0
 function clearLink() {
   linkRevision++
-  S.link = ''; S.linkId = ''; S.linkError = ''; S.copied = ''
-  S.linkAccess = undefined; S.linkFingerprint = ''; S.showCode = S.codeCopied = false
+  S.link = ''; S.linkId = ''; S.linkError = ''; S.copied = S.manualCopy = ''
+  S.linkAccess = undefined; S.linkFingerprint = ''; S.showCode = false
 }
 async function buildLink() {
   if (S.preparing || !S.prepared.some(p => prepKind(p) === 'ready') || S.prepared.some(p => prepKind(p) === 'loading')) return
@@ -928,50 +929,32 @@ async function buildLink() {
   }
   update()
 }
-let copyTimer = 0
-function shared(how: 'yes' | 'failed' | 'saved') {
+let copyTimer = 0, writeRevision = 0
+/** Stay in the click's user gesture. A slower, earlier attempt must never announce the latest copy. */
+async function writeClipboard(text: string) {
+  const revision = ++writeRevision
+  let ok = false
+  try { await navigator.clipboard.writeText(text); ok = true } catch { /* also unavailable outside a secure context */ }
+  return revision === writeRevision ? ok : undefined
+}
+function shared(what: CopyAction | 'saved' | 'file') {
+  if (what === 'link' || what === 'signature' || what === 'file') toSend(false)
   clearTimeout(copyTimer)
-  S.copied = how; update()
-  if (how !== 'failed') copyTimer = window.setTimeout(() => { S.copied = ''; update() }, 2500)
+  S.manualCopy = ''; S.copied = what; update()
+  copyTimer = window.setTimeout(() => { S.copied = ''; update() }, 1600)
 }
-/** Copy during the user gesture. If the browser blocks it, leave the full link selected for manual copying. */
-async function copyLink() {
-  const link = S.link
-  if (!link || link.length > MAX_MESSAGE) return
-  try {
-    await navigator.clipboard.writeText(link)
-    if (link === S.link) shared('yes')
-  } catch {
-    if (link !== S.link) return
-    shared('failed')
-    focusAfterRender('input[aria-label="Signing link"]')
-  }
-}
+
 function saveLink() {
   if (S.link) { saveFile(S.link, S.linkId); shared('saved') }
 }
 
 /** The credential is deliberately separate from Copy link and Save as file. Only show the private code on request. */
 function accessTools(access: Access) {
-  const copyCode = async () => {
-    const current = () => (S.mode === 'batch' ? S.privatePage?.access : S.linkAccess) === access
-    try {
-      await navigator.clipboard.writeText(access.code)
-      if (!current()) return
-      S.codeCopied = true
-      setTimeout(() => { if (current()) { S.codeCopied = false; update() } }, 2000)
-    } catch {
-      if (!current()) return
-      S.showCode = true
-    }
-    update()
-    if (S.showCode) focusAfterRender('.code-fallback input')
-  }
   return S.showCode ? html`<div class="row code-fallback">
     <input readonly autocomplete="off" spellcheck="false" class="mono small" aria-label="Private access code" .value=${access.code} @focus=${(e: any) => e.target.select()}>
     <button class="ghost" @click=${() => { S.showCode = false; update() }}>Hide code</button>
-  </div>` : html`<button class="ghost text-btn" data-tip="Keep this code to reopen the link. Share it separately." @click=${copyCode}>
-    ${icon(S.codeCopied ? 'check' : 'lock')}${S.codeCopied ? 'Code copied' : 'Copy access code'}
+  </div>` : html`<button class="ghost text-btn" aria-label="Copy access code" aria-description="Keep this code to reopen the link. Share it separately." @click=${() => copyAction('code')}>
+    ${copyLabel('code', 'Copy access code', 'lock')}
   </button>`
 }
 
@@ -1095,7 +1078,7 @@ async function openBatch(fragment: string, from: 'link' | 'file' = 'link', crede
   if (previous) previous.value = ''
   S.mode = 'batch'; S.batch = null; S.rows = []; S.pending = null; S.privatePage = undefined; S.rejectedProofs = false
   S.errors = []; S.loadError = ''; S.encoded = ''; S.id = ''; S.current = null; S.urlReady = false
-  S.viewing = null; S.pasted = ''; S.manualCopy = ''; S.allowLookup = S.showCode = S.codeCopied = false
+  S.viewing = null; S.pasted = ''; S.manualCopy = ''; S.allowLookup = S.showCode = false
   S.showFingerprint = S.showSigners = false; S.menu = false
   const own = from === 'link' && S.link === `${base()}#${fragment}`
   const encrypted = fragment.startsWith(PRIVATE)
@@ -1117,7 +1100,7 @@ async function openBatch(fragment: string, from: 'link' | 'file' = 'link', crede
     if (access) S.privatePage = { access, fragment, sigs: signed, revision: 0 }
     activeFile = from !== 'file' && !location.hash && typeof history.state?.file === 'string' ? history.state.file : undefined
     S.batch = batch; S.encoded = encoded; S.id = batchId(batch); S.mode = 'batch'; S.loadError = ''; S.notice = ''
-    S.bar = 'ok'; S.urlReady = false; S.mergeNote = ''; S.mergeError = false; S.mergeAdded = 0; S.pasted = ''; S.adding = false; S.toSend = store.get(unsentKey(), false); S.manualCopy = ''; S.shareCopied = ''; S.viewing = null; S.toggledCalls.clear(); shown = my; lastRead = Date.now()
+    S.bar = 'ok'; S.urlReady = false; S.mergeNote = ''; S.mergeError = false; S.mergeAdded = 0; S.pasted = ''; S.adding = false; S.toSend = store.get(unsentKey(), false); S.manualCopy = S.copied = ''; S.viewing = null; S.toggledCalls.clear(); shown = my; lastRead = Date.now()
     verified.beginReview()
     S.rows = batch.txs.map((tx, index) => {
       const hash = safeTxHash(tx), r: Row = { tx, hash, mode, sigs: {}, svc: 'loading', proposed: false, readAt: 0, others: [] }
@@ -1330,7 +1313,7 @@ async function syncUrl() {
     const rev = ++page.revision
     page.error = false
     if (page.sigs !== sigs) {
-      page.saving = true; S.manualCopy = ''; S.shareCopied = ''; update()
+      page.saving = true; S.manualCopy = S.copied = ''; update()
       try {
         const fragment = await sealLink(page.access, S.encoded, sigs)
         if (!onPage() || S.privatePage !== page || rev !== page.revision) return
@@ -1343,7 +1326,7 @@ async function syncUrl() {
     page.saving = false
   }
   const url = signedUrl()
-  if (url !== location.href) S.shareCopied = ''
+  if (url !== location.href) S.copied = ''
   S.urlLength = url.length
   if (url.length > MAX_MESSAGE && S.manualCopy === 'link') S.manualCopy = ''
   if (activeFile) filePages.set(activeFile, url.slice(url.indexOf('#') + 1))
@@ -1355,38 +1338,38 @@ async function syncUrl() {
   update()
 }
 
-/** Clipboard operations are explicit. Use the complete snapshot even when history.replaceState hit a browser limit. */
-async function copyShare(raw: boolean) {
-  const batch = S.batch
-  if (!batch || !shareReady() || (raw && S.privatePage)) return
-  const text = raw ? rawSignatureText(batch, proofs(S.rows)) : signedUrl()
-  if (!raw && text.length > MAX_MESSAGE) return
-  try {
-    await navigator.clipboard.writeText(text)
-    if (batch !== S.batch || !shareReady() || text !== (raw ? rawSignatureText(batch, proofs(S.rows)) : signedUrl())) return
-    S.manualCopy = ''; sharedAs(raw ? 'signature' : 'link')
-  } catch {
-    if (batch === S.batch && (raw || text === signedUrl())) {
-      S.shareCopied = ''; S.manualCopy = raw ? 'signature' : 'link'; update()
-      focusAfterRender('textarea[aria-label="Text to copy"]')
-    }
+/** Read the current value both at click time and after the browser answers the permission prompt. */
+function copyValue(action: CopyAction): string {
+  switch (action) {
+    case 'review': return S.mode === 'compose' && S.stage === 3 ? S.link : ''
+    case 'proposers': return S.mode === 'proposers' && !S.pErrors.length ? proposersLink(S.pSafes, changes()) : ''
+    case 'code': return (S.mode === 'batch' ? S.privatePage?.access : S.linkAccess)?.code ?? ''
+    case 'batch': return onPage() && signingOf(S.batch!) !== 'link' ? `${base()}#${S.encoded}` : ''
+    case 'export': return onPage() ? exportSigs() : ''
+    case 'link': return shareReady() ? signedUrl() : ''
+    case 'signature': return shareReady() && !S.privatePage ? rawSignatureText(S.batch!, proofs(S.rows)) : ''
   }
 }
-/** The button used answers for a moment: a check where its icon was. */
+async function copyAction(action: CopyAction) {
+  const text = copyValue(action), batch = S.batch
+  if (!text || (action !== 'signature' && action !== 'export' && text.length > MAX_MESSAGE)) return
+  const ok = await writeClipboard(text)
+  if (ok === undefined || batch !== S.batch || text !== copyValue(action)) return
+  if (ok) return shared(action)
+  S.copied = ''
+  if (action === 'code') S.showCode = true
+  else S.manualCopy = action
+  update()
+  focusAfterRender(action === 'code' ? '.code-fallback input' : '.manual-copy')
+}
 const unsentKey = () => `safesync:unsent:${S.privatePage?.access.storage ?? S.id}`
 function toSend(on: boolean) { if (S.toSend !== on) { S.toSend = on; store.set(unsentKey(), on) } }
 /** A signature made here that nobody else has yet: its link hasn't been copied since, and there is still something to execute. */
 const owed = () => S.toSend && S.mode === 'batch' && !!S.batch && signingOf(S.batch) === 'link' && S.rows.some(r => status(r).kind !== 'executed')
-function sharedAs(what: 'link' | 'signature' | 'file') {
-  S.shareCopied = what; toSend(false); update()
-  clearTimeout(copyShareTimer)
-  copyShareTimer = setTimeout(() => { S.shareCopied = ''; update() }, 1800)
-}
-let copyShareTimer: ReturnType<typeof setTimeout>
 /** The same complete snapshot Copy link takes, as a file: for a link too long to paste. */
 function saveSigned() {
   if (!S.batch || !shareReady()) return
-  saveFile(signedUrl(), S.id); sharedAs('file')
+  saveFile(signedUrl(), S.id); shared('file')
 }
 
 /**
@@ -2129,11 +2112,16 @@ function refresh() {
 
 // ---------------------------------------------------------------- view helpers
 
-function copy(text: string, done = 'Copied.') {
-  Promise.resolve().then(() => navigator.clipboard.writeText(text)).then(
-    () => { S.notice = done; update(); setTimeout(() => { if (S.notice === 'Copied.') S.notice = '', update() }, 1500) },
-    () => { S.notice = "Couldn't copy: clipboard access was blocked"; update() },
-  )
+/** Keep the button, its accessible name and its dimensions stable while the icon and label change. */
+function copyLabel(action: CopyAction, label: string, glyph: 'link' | 'lock' | 'signature' = 'link') {
+  const complete = S.copied === action
+  return html`<span class="copy-face" aria-hidden="true" data-label=${label}>
+    ${keyed(complete ? writeRevision : 0, html`<span class=${complete ? 'copy-confirm' : nothing}>${icon(complete ? 'check' : glyph)}${complete ? 'Copied!' : label}</span>`)}
+  </span>`
+}
+function manualLink(action: 'review' | 'batch' | 'proposers', url: string) {
+  return S.manualCopy === action && url ? html`<label><span class="small" role="status">Clipboard unavailable. Copy the selected link.</span>
+    <input readonly class="manual-copy mono small" aria-label="Signing link" .value=${live(url)} @focus=${(e: any) => e.target.select()}></label>` : nothing
 }
 /**
  * A copy button that answers with a check (or turns red) for a moment. The feedback lives on the button itself, so only
@@ -3053,24 +3041,19 @@ function leaveProposers(stage: 1 | 2, mode?: Draft['mode']) {
  */
 function proposersView(action: ReturnType<typeof proposerAction>) {
   const pending = changes(), url = proposersLink(S.pSafes, pending)
-  const tip = pending.add.length || pending.remove.length ? 'This page with these Safes and changes, for an owner to open' : 'This page with these Safes, for an owner to open'
   return html`<section class="card action-card proposers-card">
     ${choicesView()}
     ${S.pErrors.length ? html`<div class="errors" role="alert">${S.pErrors.map(e => html`<div>${e}</div>`)}</div>` : nothing}
     ${proposerSafes()}
     ${S.pSafes.length ? proposersEditor(pageRows()) : nothing}
     ${errorList()}
+    ${manualLink('proposers', url)}
     <div class="footer"><button class="ghost back" @click=${() => leaveProposers(1)}>← Back</button><span class="grow"></span>
       ${url.length > MAX_MESSAGE
         ? html`<button data-tip=${LONG_TIP} @click=${() => saveFile(url, 'proposers')}>${icon('download')}Save as file</button>`
-        : html`<button data-tip=${tip} ?disabled=${!!S.pErrors.length} @click=${() => copyProposersLink(url)}>${icon('link')}${S.copied === 'yes' ? 'Copied ✓' : S.copied === 'failed' ? "Couldn't copy" : 'Copy link'}</button>`}
+        : html`<button aria-label="Copy link" ?disabled=${!!S.pErrors.length} @click=${() => copyAction('proposers')}>${copyLabel('proposers', 'Copy link')}</button>`}
       ${action === 'connect' ? walletButton('footer') : action}</div>
   </section>`
-}
-function copyProposersLink(url: string) {
-  Promise.resolve().then(() => navigator.clipboard.writeText(url)).then(() => { S.copied = 'yes' }, () => { S.copied = 'failed' }).finally(() => {
-    update(); setTimeout(() => { S.copied = ''; update() }, 1500)
-  })
 }
 
 // Keep the external service and gas requirements visible. Link privacy belongs in Batch details.
@@ -3085,7 +3068,7 @@ const SIGNING_TEXT: Record<Signing, { label: string; about: string; status?: str
     signer: 'Each approval is public and costs gas. Safe Sync reads approvals directly from the Safe.' },
 }
 const how = (m: Signing, encrypted = false) => icon(m === 'service' ? 'cloud' : m === 'onchain' ? 'cube' : encrypted ? 'lock' : 'link')
-const PROTECTED_TIP = 'The link and access code unlock the batch. Your RPC sees calldata. Sourcify receives chain IDs and contract addresses only if you choose to look them up.'
+const PROTECTED_TIP = 'Share the access code separately from the link. Your RPC sees calldata. Sourcify receives chain IDs and contract addresses only if you choose to look them up.'
 const NONCE_TIP = "Each Safe's on-chain nonce is used. Without the Safe service, what's queued isn't checked: agree on nonces with the other owners."
 const PROPOSERS_TIP = 'The Safe API manages proposers. An owner signs each change without sending a transaction.'
 
@@ -3318,7 +3301,7 @@ function reviewStage() {
       <h1 tabindex="-1">Review batch</h1>
       <span class="review-method small">${how(mode, S.d.protect)}<b>${SIGNING_TEXT[mode].label}</b>
         ${mode === 'onchain' ? html`<span class="muted">· gas required</span>` : nothing}${viaService ? nothing : info(NONCE_TIP)}
-        ${mode === 'link' ? html`<label class="protect" data-tip="Encrypt this batch. Anyone opening it will need a separate access code.">
+        ${mode === 'link' ? html`<label class="protect" data-tip="Encrypt this batch. Keep the access code and share it separately from the link.">
           <input type="checkbox" id="protect-link" .checked=${S.d.protect === true} @change=${(e: Event) => {
             S.d.protect = (e.target as HTMLInputElement).checked
             clearLink(); void buildLink(); update()
@@ -3339,8 +3322,7 @@ function reviewStage() {
       ${columns(showNotes ? 'Preflight' : undefined)}
       <tbody>${S.prepared.map((p, i) => preparationRow(p, labels, showNotes ? notes[i] : undefined))}</tbody>
     </table></div>` : nothing}
-    ${S.link && S.copied === 'failed' ? html`<label><span class="small">Clipboard unavailable. Copy the selected link.</span>
-      <input readonly class="mono small" aria-label="Signing link" .value=${live(S.link)} @focus=${(e: any) => e.target.select()}></label>` : nothing}
+    ${manualLink('review', S.link)}
     ${errorList()}
     ${S.linkError ? html`<div class="errors" role="alert">Could not create the link. ${S.linkError}</div>` : nothing}
     ${footer(2, html`
@@ -3351,9 +3333,8 @@ function reviewStage() {
           ${viaService ? 'Propose now' : mode === 'onchain' ? 'Approve now' : 'Sign now'}${icon('submit')}</a>
         ${S.linkAccess ? accessTools(S.linkAccess) : nothing}
         ${long ? html`<button class="primary" data-tip=${LONG_TIP} @click=${saveLink}>${icon(S.copied === 'saved' ? 'check' : 'download')}Save as file</button>`
-          : html`<button class=${S.copied === 'failed' ? 'bad-btn' : 'primary'} @click=${copyLink}>
-            ${icon(S.copied === 'yes' ? 'check' : 'link')}${S.copied === 'yes' ? 'Copied' : S.copied === 'failed' ? 'Copy failed' : 'Copy signing link'}</button>`}
-        <span class="sr-only" role="status">${S.copied === 'yes' ? 'Signing link copied' : S.copied === 'saved' ? 'Batch saved' : ''}</span>
+          : html`<button class="primary" aria-label="Copy signing link" @click=${() => copyAction('review')}>${copyLabel('review', 'Copy signing link')}</button>`}
+        <span class="sr-only" role="status">${S.copied === 'review' ? 'Signing link copied' : S.copied === 'saved' ? 'Batch saved' : ''}</span>
       </div>`}`)}
   </section>`
 }
@@ -3472,8 +3453,9 @@ function workflow(steps: FlowStep[]) {
 const heldSignatures = () => S.rows.reduce((n, r) => n + Object.keys(r.sigs).length, 0)
 function signaturesOnly(held: number) {
   if (!held || S.privatePage) return nothing
-  return html`<button class="ghost" ?disabled=${!shareReady()} @click=${() => void copyShare(true)}>
-    ${icon('signature')}${held === 1 ? 'Copy signature only' : 'Copy signatures only'}
+  const label = held === 1 ? 'Copy signature only' : 'Copy signatures only'
+  return html`<button class="ghost" aria-label=${label} ?disabled=${!shareReady()} @click=${() => copyAction('signature')}>
+    ${copyLabel('signature', label, 'signature')}
   </button>`
 }
 
@@ -3491,8 +3473,7 @@ function signaturePanel({ flow, execute, viewerTitle }: { flow?: Flow; execute?:
   const label = paired ? shortLabel : long ? (held ? 'Save signed file' : 'Save as file') : (held ? 'Copy signed link' : 'Copy link')
   const confirmation = !held ? shortFeedback : long ? 'Signed file saved' : 'Signed link copied'
   const feedback = paired ? shortFeedback : confirmation
-  const complete = S.shareCopied === (long ? 'file' : 'link')
-  const hint = long ? LONG_TIP : S.bar === 'behind' ? "Copy here to include everything. The address bar can't hold this batch." : nothing
+  const complete = S.copied === (long ? 'file' : 'link')
   const next = !viewerTitle && !execute && (flow ? flow.share === 'now' : !!S.account && held > 0)
   return html`<div class="signature-panel">
     ${S.privatePage?.error ? html`<div class="errors" role="alert">Could not encrypt the updated link. Keep this tab open. <button @click=${syncUrl}>Try again</button></div>` : nothing}
@@ -3502,13 +3483,14 @@ function signaturePanel({ flow, execute, viewerTitle }: { flow?: Flow; execute?:
         ${viewerTitle ? html`<span class="muted small" role="status">Not an owner</span>` : nothing}
         ${walletAction ? html`<div class="flow-act">${walletAction}</div>` : nothing}
         <button class=${complete ? 'share-action good' : next ? 'share-action glint' : 'share-action'} aria-label=${paired && held ? `${label} with signatures` : label}
-          data-tip=${complete ? nothing : hint} ?disabled=${!shareReady()} @click=${long ? saveSigned : () => void copyShare(false)}>
-          ${icon(complete ? 'check' : long ? 'download' : 'link')}<span data-alt=${complete ? label : feedback}>${complete ? feedback : label}</span>
+          data-tip=${long && !complete ? LONG_TIP : nothing} ?disabled=${!shareReady()} @click=${long ? saveSigned : () => copyAction('link')}>
+          ${long ? html`${icon(complete ? 'check' : 'download')}<span data-alt=${complete ? label : feedback}>${complete ? feedback : label}</span>` : copyLabel('link', label)}
         </button>
       </div>
     </div>
     ${flow?.under}
-    <span class=${S.shareCopied === 'signature' ? 'small good' : 'sr-only'} role="status">${complete ? confirmation : S.shareCopied === 'signature' ? 'Signature data copied' : ''}</span>
+    <span class="sr-only" role="status">${complete ? confirmation : S.copied === 'signature' ? 'Signature data copied' : ''}</span>
+    ${!long && S.bar === 'behind' ? html`<span class="small warn">Use Copy link to include all signatures. The address bar is out of date.</span>` : nothing}
     ${S.rows.some(r => r.unsaved && Object.keys(r.sigs).length) ? html`<span class="small warn">Storage unavailable. ${long ? 'Save the file' : 'Copy the link'} before closing.</span>` : nothing}
   </div>`
 }
@@ -3666,7 +3648,7 @@ function progressView() {
     : yours.length ? html`<div class="row">
         <span class="done-msg grow">✓ ${finished}${(uploading && !notUploaded) || confirming ? html` <span class="muted small">${confirming ? 'confirming…' : 'uploading…'}</span>` : nothing}</span>
         ${notUploaded ? html`<button @click=${refresh}>Retry upload (${notUploaded})</button>` : nothing}
-        ${manual.length ? html`<button @click=${() => copy(exportSigs())}>Copy signatures for ${manual.map(r => chainChip(r.tx.chainId))}</button>` : nothing}
+        ${manual.length ? html`<button aria-label="Copy signatures" @click=${() => copyAction('export')}>${copyLabel('export', 'Copy signatures', 'signature')}${manual.map(r => chainChip(r.tx.chainId))}</button>` : nothing}
       </div>${bar}`
     : undecided ? nothing
     : involved ? html`<div class="muted">Nothing left for you to ${sign}</div>`
@@ -3686,8 +3668,8 @@ function progressView() {
 function progressNotes(mode: Signing) {
   return html`${!storageOk ? html`<div class="notice">This browser can't save signatures</div>` : nothing}
   ${S.notice ? html`<div class="notice" role="status">${S.notice}</div>` : nothing}
-  ${mode === 'link' && S.manualCopy ? html`<div class="row small"><span class="grow">Clipboard unavailable. Select and copy the text below.</span>
-    <button class="ghost icon-btn" aria-label="Dismiss manual copy" @click=${() => { S.manualCopy = ''; update() }}>${icon('close')}</button></div><textarea readonly aria-label="Text to copy" .value=${S.manualCopy === 'link' ? signedUrl() : rawSignatureText(S.batch!, proofs(S.rows))} @focus=${(e: Event) => (e.target as HTMLTextAreaElement).select()} @copy=${() => { toSend(false); update() }}></textarea>` : nothing}`
+  ${S.manualCopy === 'export' || mode === 'link' && (S.manualCopy === 'link' || S.manualCopy === 'signature') ? html`<div class="row small"><span class="grow">Clipboard unavailable. Select and copy the text below.</span>
+    <button class="ghost icon-btn" aria-label="Dismiss manual copy" @click=${() => { S.manualCopy = ''; update() }}>${icon('close')}</button></div><textarea readonly class="manual-copy" aria-label="Text to copy" .value=${copyValue(S.manualCopy)} @focus=${(e: Event) => (e.target as HTMLTextAreaElement).select()} @copy=${() => { if (mode === 'link') toSend(false); update() }}></textarea>` : nothing}`
 }
 
 /** The code is checked locally. The locked screen has no access to transaction details. */
@@ -3751,7 +3733,7 @@ function batchView() {
         <span class="method small">${how(mode)}${method.status ?? method.label}${info(about)}</span>
         ${url.length > MAX_MESSAGE
           ? html`<button class="ghost text-btn batch-copy" data-tip=${LONG_TIP} @click=${() => saveFile(url, S.id)}>${icon('download')}Save as file</button>`
-          : html`<button class="ghost text-btn batch-copy" @click=${copyClick(url, 'Copy signing link')}>${icon('link')}Copy link</button>`}
+          : html`<button class="ghost text-btn batch-copy" aria-label="Copy link" @click=${() => copyAction('batch')}>${copyLabel('batch', 'Copy link')}</button>`}
         <button class="ghost icon-btn" aria-label="Refresh" data-tip="Read every Safe again" @click=${refresh}
           ?disabled=${S.signing || S.executing || S.waiting}>${icon('refresh')}</button>
       </div>` : nothing}
@@ -3773,6 +3755,7 @@ function batchView() {
         ` : nothing}
       </div>
     </div>
+    ${manualLink('batch', url)}
     ${S.rejectedProofs ? html`<div class="errors" role="alert">Excluded signatures that don't match this transaction or its current owners.</div>` : nothing}
     ${viewer ? progressNotes(mode) : nothing}
   </section>
@@ -4182,6 +4165,7 @@ function view(): TemplateResult {
   <main class=${wide ? 'wide' : welcome ? 'start' : ''} ?inert=${headerMenuOpen}>
     ${S.settingsOpen ? settingsView() : S.mode === 'batch' ? batchView() : S.mode === 'proposers' ? html`${stageBar(2, true)}${proposersView(proposal)}` : composeView()}
   </main>
+  <span class="sr-only" role="status">${S.copied === 'batch' || S.copied === 'proposers' ? 'Link copied' : S.copied === 'code' ? 'Access code copied' : S.copied === 'export' ? 'Signatures copied' : ''}</span>
   ${S.dropping ? html`<div class="drop-over" aria-hidden="true"><span>${icon('upload')}${inBuilder() ? 'Drop JSON or a batch file' : 'Drop to open'}</span></div>` : nothing}`
 }
 
@@ -4194,7 +4178,7 @@ function route() {
   if (S.mode === 'batch') {
     opened++; stop()
     S.privatePage = undefined; S.pending = null; S.batch = null; S.rows = []; S.showCode = false
-    S.encoded = ''; S.pasted = ''; S.manualCopy = ''; S.allowLookup = false
+    S.encoded = ''; S.pasted = ''; S.copied = S.manualCopy = ''; S.allowLookup = false
   }
   if (h.startsWith('draft/')) return openDraft(parseDraftPath(h), true)
   if (h.startsWith('proposers')) return void openProposers(h)

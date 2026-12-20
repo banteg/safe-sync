@@ -607,6 +607,51 @@ async function phoneFlow(p: Page, labels: string[], current: string) {
   `)
 }
 
+ui('Copy link confirms only a completed write, stays in place and never creates a tooltip', async () => {
+  const tx: Tx = { chainId: SIMPLE_CHAIN_IDS[0], safe: sb.team, nonce: 0, to: sb.team, value: '0', data: '0x', operation: 0 }
+  const url = app + '#' + await encodeBatch({ title: '', created: Date.now(), txs: [tx], labels: {}, src: null, signing: 'onchain' })
+  const p = await chrome.page()
+  await p.go(url)
+  await p.until(p.button('Copy link'), 'the batch copy action')
+  const state = async () => p.js(`
+    await document.fonts.ready
+    const b = document.querySelector('.batch-copy')
+    b.focus()
+    b.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }))
+    const r = b.getBoundingClientRect()
+    return { label: b.innerText, hover: !!document.querySelector('.tip.on, .batch-copy[data-tip], .batch-copy[title]'),
+      box: [r.x, r.y, r.width, r.height] }
+  `)
+  await resize(p, 1280)
+  const start = await state()
+  expect(start).toMatchObject({ label: 'Copy link', hover: false })
+  await p.js(`navigator.clipboard.writeText = t => new Promise(resolve => { window.finish = () => { window.__copied = t; resolve() } })
+    document.activeElement.click()`)
+  expect(await state()).toEqual(start)
+  await p.js('window.finish()')
+  expect(await p.copied()).toBe(url)
+  expect(await p.js("return document.activeElement.matches('.batch-copy')")).toBe(true)
+  expect(await state()).toEqual({ ...start, label: 'Copied!' })
+  expect(await p.js("return getComputedStyle(document.querySelector('.copy-confirm path')).animationName")).toContain('draw')
+  await p.until("document.querySelector('.batch-copy').innerText === 'Copy link'", 'the label to reset', 3000)
+  expect(await state()).toEqual(start)
+  await resize(p, 320)
+  await p.cdp('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] })
+  const mobile = await state()
+  await p.js(`const b = document.activeElement
+    b.click(); window.stale = window.finish
+    navigator.clipboard.writeText = async () => { throw new DOMException('Clipboard denied') }
+    b.click()`)
+  await p.until("document.activeElement.matches('.manual-copy')", 'a selected manual fallback')
+  expect(await p.js("const el = document.activeElement; return el.value.slice(el.selectionStart, el.selectionEnd)")).toBe(url)
+  await p.js('window.stale()')
+  expect(await state()).toEqual(mobile)
+  await p.js("navigator.clipboard.writeText = async t => { window.__copied = t }; document.activeElement.click()")
+  expect(await state()).toEqual({ ...mobile, label: 'Copied!' })
+  expect(await p.js(`const path = getComputedStyle(document.querySelector('.copy-confirm path'))
+    return [path.animationName, path.strokeDasharray, !!document.querySelector('.manual-copy')]`)).toEqual(['none', 'none', false])
+}, 15_000)
+
 ui('Phone actions stay aligned from connect to copy and a recipient can forward without a wallet', async () => {
   const tx: Tx = { chainId: SIMPLE_CHAIN_IDS[0], safe: sb.team, nonce: 0, to: sb.team, value: '0', data: '0x', operation: 0 }
   const link = app + '#' + await encodeBatch({ title: '', created: Date.now(), txs: [tx], labels: {}, src: null, signing: 'link' })
@@ -632,7 +677,7 @@ ui('Phone actions stay aligned from connect to copy and a recipient can forward 
   await p.click('Copy signed link')
   const signed = await p.copied()
   expect(signed).not.toBe(link)
-  expect(await p.js("return document.querySelector('.share-action').innerText")).toBe('Signed link copied')
+  expect(await p.js("return document.querySelector('.share-action').innerText")).toBe('Copied!')
   const recipient = await chrome.page()
   await resize(recipient, 320)
   await recipient.go(signed)
@@ -645,7 +690,7 @@ ui('Phone actions stay aligned from connect to copy and a recipient can forward 
   await resize(recipient, 320)
   await recipient.click('Copy link')
   expect(await recipient.copied()).toBe(signed)
-  expect((await phoneFlow(recipient, ['Connect', 'Link copied'], 'Connect')).issues).toEqual([])
+  expect((await phoneFlow(recipient, ['Connect', 'Copied!'], 'Connect')).issues).toEqual([])
   expect(await recipient.js("return document.querySelector('.signature-panel [role=status]').textContent")).toBe('Signed link copied')
   expect(await recipient.js("return !!document.querySelector('header .account')")).toBe(false)
   await resize(recipient, 390)
@@ -824,7 +869,7 @@ ui('The compact file controls import a payload, reopen a batch and add signature
   const left = await p.js("return document.querySelector('.share-action').getBoundingClientRect().left")
   await p.click('Copy signed link')
   const signed = await p.copied()
-  expect(await p.js("return document.querySelector('.share-action').innerText")).toBe('Signed link copied')
+  expect(await p.js("return document.querySelector('.share-action').innerText")).toBe('Copied!')
   expect(await p.js("return document.querySelector('.share-action').getBoundingClientRect().left")).toBe(left)
   const recipient = await load()
   await resize(recipient, 320)
