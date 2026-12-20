@@ -258,7 +258,9 @@ button:disabled:has(.spin) { opacity: .8; cursor: progress; }
 button:not(.primary):has(.copy-confirm) { color: var(--good); }
 @media (prefers-reduced-motion: no-preference) {
   .copy-confirm { animation: copy-confirm .21s ease-out; }
-  .copy-confirm path { transform-origin: center; stroke-dasharray: 24; stroke-dashoffset: 24; animation: draw .24s ease-out forwards, pop .28s ease-out; }
+  .copy-confirm path, :is(.copy, .copy-account, .fingerprint).ok .icon:last-child path {
+    transform-origin: center; stroke-dasharray: 24; stroke-dashoffset: 24; animation: draw .24s ease-out forwards, pop .28s ease-out;
+  }
   @keyframes copy-confirm { from { opacity: .35; transform: translateY(2px); } }
 }
 
@@ -273,7 +275,7 @@ button:not(.primary):has(.copy-confirm) { color: var(--good); }
 .copy.ok .icon:last-child { visibility: visible; }
 .copy.ok, .copy.ok:hover:enabled { color: var(--good); }
 .copy.failed, .copy.failed:hover:enabled { color: var(--bad); }
-.copy.ok .icon:last-child path { stroke-dasharray: 24; stroke-dashoffset: 24; animation: draw .3s ease-out forwards; }
+.copy-status { position: fixed; top: 0; }
 .info { background: transparent; border: 0; box-shadow: none; padding: 0; min-height: 24px; display: inline-grid; place-items: center; vertical-align: middle; color: var(--muted); width: 24px; height: 24px; border-radius: 50%; cursor: help; }
 .info .icon { width: 15px; height: 15px; }
 .info:hover, .info:focus-visible { background: var(--chip); color: var(--fg); }
@@ -319,8 +321,8 @@ button:not(.primary):has(.copy-confirm) { color: var(--good); }
 .menu .copy-account .icon { margin-left: auto; color: var(--muted); }
 .menu .danger { position: relative; color: var(--bad); padding-inline: 8px; margin-top: 5px; }
 .menu .danger::before { content: ""; position: absolute; inset: -6px 0 auto; border-top: 1px solid var(--line); }
-.copy-account:not(.ok) .icon:last-child, .copy-account.ok .icon:not(:last-child) { display: none; }
-.copy-account.ok .icon { color: var(--good); }
+:is(.copy-account, .fingerprint):not(.ok) .icon:last-child, :is(.copy-account, .fingerprint).ok .icon:not(:last-child) { display: none; }
+:is(.copy-account, .fingerprint).ok .icon { color: var(--good); }
 .copy-account.failed .icon { color: var(--bad); }
 .wallet.in-card .menu { left: 0; right: auto; }
 .wallet-error {
@@ -402,7 +404,7 @@ tr:hover .disclose, .disclose[aria-expanded=true] { color: var(--fg); background
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
   .glint:enabled::before { display: none; }
-  .copy.ok .icon:last-child path, .big-check * { stroke-dasharray: none !important; }
+  .big-check * { stroke-dasharray: none !important; }
 }
 @media (forced-colors: active) {
   .glint:enabled::before { display: none; }

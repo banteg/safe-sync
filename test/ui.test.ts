@@ -356,6 +356,7 @@ ui('The guide and wallet menu work by keyboard and restore focus on dismissal', 
   expect(await p.js("return document.activeElement.hasAttribute('data-tip')")).toBe(false)
   await keys(p, 'Enter', 13)
   expect(await p.js('return window.__copied?.toLowerCase()')).toBe(ACCOUNTS[1].address.toLowerCase())
+  expect(await p.js("return document.activeElement.matches('.copy-account.ok') && !document.querySelector('.tip.on')")).toBe(true)
   await keys(p, 'ArrowDown', 40)
   expect(await p.js('return document.activeElement.textContent.trim()')).toBe('Disconnect')
   await keys(p, 'Home', 36)
@@ -633,6 +634,12 @@ ui('Copy link confirms only a completed write, stays in place and never creates 
   expect(await p.js("return document.activeElement.matches('.batch-copy')")).toBe(true)
   expect(await state()).toEqual({ ...start, label: 'Copied!' })
   expect(await p.js("return getComputedStyle(document.querySelector('.copy-confirm path')).animationName")).toContain('draw')
+  // A second permission prompt must not inherit a successful confirmation from the first write.
+  await p.js('document.activeElement.click()')
+  expect(await state()).toEqual(start)
+  await p.js('window.finish()')
+  expect(await p.copied()).toBe(url)
+  expect(await state()).toEqual({ ...start, label: 'Copied!' })
   await p.until("document.querySelector('.batch-copy').innerText === 'Copy link'", 'the label to reset', 3000)
   expect(await state()).toEqual(start)
   await resize(p, 320)
@@ -715,8 +722,18 @@ ui('Phone actions stay aligned from connect to copy and a recipient can forward 
     return [document.activeElement.ariaExpanded, panel.hidden, !!document.querySelector('.transaction-details .refresh'),
       panel.innerText.includes('${safeTxHash(tx)}'), !!panel.querySelector('.steps'), !!document.querySelector('.checklist .details')]
   `)).toEqual(['true', false, true, true, false, false])
+  await recipient.js(`const b = document.querySelector('[aria-label="Copy safeTxHash"]')
+    b.focus({preventScroll:true}); window.write = navigator.clipboard.writeText
+    navigator.clipboard.writeText = async () => { throw new DOMException('blocked') }
+    b.click()`)
+  await recipient.until("document.activeElement.matches('.copy.failed')", 'clipboard failure')
+  expect(await recipient.js("return document.querySelector('.tip.on').textContent")).toBe("Couldn't copy")
+  await recipient.js("navigator.clipboard.writeText = window.write")
   await recipient.click('Copy safeTxHash')
   expect(await recipient.copied()).toBe(safeTxHash(tx))
+  expect(await recipient.js(`const b = document.activeElement
+    return [b.matches('.copy.ok'), b.dataset.tip, !!document.querySelector('.tip.on'), document.querySelector('.copy-status').textContent]`))
+    .toEqual([true, 'Copy safeTxHash', false, 'Copied!'])
   await recipient.click('Transaction details')
   expect(await recipient.js("return document.querySelector('#transaction-fields').hidden")).toBe(true)
   expect(await recipient.js('return location.href')).toBe(signed)
@@ -778,8 +795,10 @@ ui('Desktop signing keeps one wallet, aligned actions, and one expandable tally 
   expect(await p.js("return document.querySelector('.signer .tap .avatar').isEqualNode(document.querySelector('header .account .avatar'))")).toBe(true)
   await click(p, '.signer .tap')
   expect(await p.copied()).toBe(ACCOUNTS[1].address)
+  expect(await p.js("return document.querySelector('.signer .tap.ok').dataset.tip")).toBe(ACCOUNTS[1].address)
   await p.click('Copy signed link')
   const signed = await p.copied()
+  expect(await p.js("return !!document.querySelector('.signer .tap.ok, .tip.on')")).toBe(false)
   expect(signed).toBe(await p.js('return location.href'))
   expect(signed).not.toBe(link)
   await resize(p, 390)

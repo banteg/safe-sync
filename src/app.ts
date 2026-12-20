@@ -228,11 +228,15 @@ function followProgress() {
 // One tooltip for every [data-tip]: shown at once on hover or keyboard focus, fixed to the viewport so a scrolling
 // table can't clip it, and kept in step with its element across re-renders.
 const tip = Object.assign(document.createElement('div'), { className: 'tip', role: 'tooltip' })
-document.documentElement.append(tip)
+const copyStatus = Object.assign(document.createElement('span'), { className: 'sr-only copy-status', role: 'status' })
+document.documentElement.append(tip, copyStatus)
 let tipFor: Element | null = null, tipHide = 0
+let lastCopy: HTMLElement | null = null, valueTimer = 0
 function showTip(el: Element | null) {
-  tipFor = el?.isConnected ? el : null
-  const text = tipFor?.getAttribute('data-tip'), href = tipFor?.getAttribute('data-tip-href')
+  // The inline check replaces the hint on success. Keep the original hint intact for the next visit.
+  tipFor = el?.isConnected && !(el === lastCopy && el.classList.contains('ok')) ? el : null
+  const text = tipFor && tipFor === lastCopy ? "Couldn't copy" : tipFor?.getAttribute('data-tip')
+  const href = tipFor?.getAttribute('data-tip-href')
   tip.classList.toggle('on', !!text)
   if (!tipFor || !text) return
   // Rebuilt only when it changes, so a re-render doesn't swap the link out from under the pointer.
@@ -933,6 +937,8 @@ let copyTimer = 0, writeRevision = 0
 /** Stay in the click's user gesture. A slower, earlier attempt must never announce the latest copy. */
 async function writeClipboard(text: string) {
   const revision = ++writeRevision
+  if (lastCopy) clearValueCopy()
+  if (S.copied) { S.copied = ''; update() }
   let ok = false
   try { await navigator.clipboard.writeText(text); ok = true } catch { /* also unavailable outside a secure context */ }
   return revision === writeRevision ? ok : undefined
@@ -2121,32 +2127,34 @@ function copyLabel(action: CopyAction, label: string, glyph: 'link' | 'lock' | '
 }
 function manualLink(action: 'review' | 'batch' | 'proposers', url: string) {
   return S.manualCopy === action && url ? html`<label><span class="small" role="status">Clipboard unavailable. Copy the selected link.</span>
-    <input readonly class="manual-copy mono small" aria-label="Signing link" .value=${live(url)} @focus=${(e: any) => e.target.select()}></label>` : nothing
+    <input readonly class="manual-copy mono small" aria-label=${action === 'proposers' ? 'Proposer link' : 'Signing link'} .value=${live(url)} @focus=${(e: any) => e.target.select()}></label>` : nothing
 }
 /**
  * A copy button that answers with a check (or turns red) for a moment. The feedback lives on the button itself, so only
  * the one clicked answers, wherever else the same address shows.
  */
-const copyClick = (text: string, tip?: string) => (e: Event) => {
+function clearValueCopy() {
+  clearTimeout(valueTimer)
+  lastCopy?.classList.remove('ok', 'failed')
+  if (lastCopy && tipFor === lastCopy) showTip(null)
+  lastCopy = null
+  copyStatus.textContent = ''
+}
+const copyClick = (text: string) => async (e: Event) => {
   e.stopPropagation() // rows open and close on click
   const b = e.currentTarget as HTMLElement
-  const answer = (ok: boolean) => {
-    b.classList.remove('ok', 'failed'); void b.offsetWidth // restart the check's animation on a second click
-    b.classList.add(ok ? 'ok' : 'failed'); b.dataset.tip = ok ? 'Copied' : "Couldn't copy"; showTip(b)
-    clearTimeout(Number(b.dataset.timer))
-    b.dataset.timer = String(setTimeout(() => {
-      b.classList.remove('ok', 'failed')
-      if (tip) b.dataset.tip = tip
-      else delete b.dataset.tip
-      if (tipFor === b) showTip(tip ? b : null)
-    }, 1500))
-  }
-  if (!navigator.clipboard?.writeText) return answer(false)
-  navigator.clipboard.writeText(text).then(() => answer(true), () => answer(false))
+  const again = lastCopy === b
+  const ok = await writeClipboard(text)
+  if (ok === undefined || !b.isConnected) return
+  if (again) void b.offsetWidth // restart the check on a second click
+  lastCopy = b
+  b.classList.add(ok ? 'ok' : 'failed')
+  if (!ok || tipFor === b) showTip(ok ? null : b)
+  copyStatus.textContent = ok ? 'Copied!' : "Couldn't copy"
+  valueTimer = window.setTimeout(clearValueCopy, 1600)
 }
 function copyButton(text: string, label = 'Copy address') {
-  const click = copyClick(text, label)
-  return html`<button class="ghost copy" aria-label=${label} data-tip=${label} @click=${click}>
+  return html`<button class="ghost copy" aria-label=${label} data-tip=${label} @click=${copyClick(text)}>
     ${icon('copy')}${icon('check')}
   </button>`
 }
@@ -2171,7 +2179,7 @@ const fullAddress = (a: string) => html`${a.slice(0, 22)}<wbr>${a.slice(22)}`
 const tapAddr = (a: string, labels: Record<string, string>, format: 'full' | 'signer' = 'full') => {
   const tip = format === 'signer' ? a : undefined
   return html`<button class="tap" style=${tip ? nothing : addressStyle(a)} aria-label=${`Copy ${tip ? short(a) : a}`} aria-description=${tip ?? nothing} data-tip=${tip ?? nothing}
-    @click=${copyClick(a, tip)}>${tip ? html`${avatar(a)}${short(a)}` : fullAddress(a)}</button>${labels[a.toLowerCase()] ? html` <span class="label">(${labels[a.toLowerCase()]})</span>` : nothing}`
+    @click=${copyClick(a)}>${tip ? html`${avatar(a)}${short(a)}` : fullAddress(a)}</button>${labels[a.toLowerCase()] ? html` <span class="label">(${labels[a.toLowerCase()]})</span>` : nothing}`
 }
 /** Custom chains keep the same space for an icon as the built-in networks. */
 const logo = (id: number) => LOGO[id] ? html`<img class="logo" src=${LOGO[id]} alt="">` : html`<span class="logo fallback-logo" aria-hidden="true">${icon('chain')}</span>`
@@ -2279,7 +2287,7 @@ const matchText = (m: verified.Match) => m === 'exact_match' ? 'Exact match' : '
 function contractRef(c: verified.Contract, proxy: boolean) {
   const label = c.name && proxy ? `${c.name} ${short(c.address)}` : c.name || short(c.address)
   return html`<button class="tap contract-ref" aria-label=${`Copy ${label} address`} aria-description=${c.address}
-    data-tip=${c.address} @click=${copyClick(c.address, c.address)}>${label}</button>`
+    data-tip=${c.address} @click=${copyClick(c.address)}>${label}</button>`
 }
 const clock = (t: number) => `${new Date(t).toISOString().slice(11, 16)} UTC`
 /** Where a decoded call's ABI came from, and its source on request. */
@@ -3747,7 +3755,7 @@ function batchView() {
       <div id="batch-verification" ?hidden=${!S.showFingerprint}>
         <span class="small muted">Batch fingerprint</span>
         <button class="ghost fingerprint" aria-label=${`Copy full fingerprint for ${S.id}`} data-tip="Copy full fingerprint"
-          @click=${copyClick(batchKey(b), 'Copy full fingerprint')}>${S.id}${icon('copy')}</button>
+          @click=${copyClick(batchKey(b))}>${S.id}${icon('copy')}${icon('check')}</button>
         ${mode === 'link' && S.showFingerprint ? html`
           <p class="small muted">${about}</p>
           <p class="small muted">${S.urlReady && S.urlLength > MAX_MESSAGE ? LONG_TIP : SHARE_TIP}</p>

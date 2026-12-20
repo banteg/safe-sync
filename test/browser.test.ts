@@ -409,14 +409,21 @@ test.skipIf(!enabled)('approvals on-chain: per-chain counts from each Safe, noth
   await connect(p0, A0)
   await anvil(TWO, 'evm_setAutomine', [false])
   // Capture the review at the wallet handoff, before the fast sandbox confirms it.
+  await p0.cdp('Emulation.setDeviceMetricsOverride', { width: 320, height: 800, deviceScaleFactor: 1, mobile: false })
   await p0.js(`const send = window.fetch
     window.fetch = (...args) => {
-      if (args[1]?.body?.includes('"eth_sendTransaction"')) window.approval = document.querySelector('.current')?.textContent
+      if (args[1]?.body?.includes('"eth_sendTransaction"')) {
+        const panel = document.querySelector('.current')
+        window.approval = panel?.textContent
+        window.approvalFits = panel && panel.scrollWidth <= panel.clientWidth && document.documentElement.scrollWidth <= innerWidth
+      }
       return send(...args)
     }`)
   await p0.click('Approve 2')
   await p0.until(`/Approved all 2/.test(document.body.innerText) && /confirming/.test(document.body.innerText)`, 'two approvals sent')
   const approval = await p0.js('return window.approval')
+  expect(await p0.js('return window.approvalFits')).toBe(true)
+  await p0.cdp('Emulation.clearDeviceMetricsOverride')
   for (const value of [A0.address, sb.team, safeTxHash(txs[1]), 'approveHash(safeTxHash)', ' wei']) expect(approval).toContain(value)
   // A reload goes on waiting for it, and offers nothing to approve again.
   await p0.go(link)
@@ -1954,7 +1961,7 @@ test.skipIf(!enabled)('a signing link puts the workflow and signature status bef
   `)).toEqual([false, false, `Copy ${VAULT}`])
   await p.js(`document.querySelector('.calls .tap').click()`)
   expect(await p.copied()).toBe(VAULT)
-  expect(await p.js("return document.querySelector('.tip.on')?.textContent")).toBe('Copied')
+  expect(await p.js("return [document.querySelector('.copy-status').textContent, !!document.querySelector('.tip.on'), document.querySelector('.calls .tap.ok').textContent]")).toEqual(['Copied!', false, VAULT])
   await p.until("!document.querySelector('.calls .tap.ok')", 'copy feedback to clear')
   expect(await p.js("return !!document.querySelector('.review-calls .tap[data-tip], .tip.on')")).toBe(false)
 }, 60_000)
@@ -2160,6 +2167,8 @@ test.skipIf(!enabled)('one click ignores supplied labels and drafts, and the wal
   await checkNoOverflow(p)
   await p.js("document.querySelector('button.fingerprint').click()")
   expect(await p.copied()).toBe(batchKey(source))
+  expect(await p.js("return document.querySelector('button.fingerprint.ok').innerText")).toBe(batchId(source))
+  expect(await p.js("return !!document.querySelector('.tip.on')")).toBe(false)
   await p.click('Batch details')
   await connect(p, A0)
   await p.click('Sign transaction')

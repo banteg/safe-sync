@@ -113,8 +113,8 @@ button.verified:hover:enabled, button.verified[aria-expanded=true] { color: var(
 }
 .tap { display: inline; font: 13px/1.55 var(--mono); letter-spacing: -.02em; min-height: auto; padding: 0; border-radius: var(--control); border: 0; background: transparent; box-shadow: none; cursor: copy; }
 .tap:hover:enabled { color: var(--accent); background: var(--active); }
-.tap.ok { color: var(--good); }
-.tap.failed { color: var(--bad); }
+.tap.ok, .tap.ok:hover:enabled { color: var(--good); background: var(--active); box-shadow: 0 0 0 2px var(--selected); }
+.tap.failed, .tap.failed:hover:enabled { color: var(--bad); }
 @media (hover: hover) {
   .calls .copy { opacity: 0; }
   .calls li:hover .copy, .calls .copy:focus-visible, .calls .copy:is(.ok, .failed) { opacity: 1; }
