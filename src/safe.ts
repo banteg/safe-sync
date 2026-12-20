@@ -876,6 +876,7 @@ export function checkServiceTx(chainId: number, expected: Hex, t: {
       gasToken: t.gasToken ?? ZERO, refundReceiver: t.refundReceiver ?? ZERO } })
   if (computed !== expected.toLowerCase() || computed !== t.safeTxHash?.toLowerCase())
     throw new UnsafeTransaction('Safe API transaction does not match the requested hash')
+  return tx
 }
 /** What a Ledger shows when it cannot clear-sign: compare these with the device screen. */
 export const domainHash = (tx: Tx): Hex => hashDomain({ domain: domain(tx), types: { EIP712Domain: [{ name: 'chainId', type: 'uint256' }, { name: 'verifyingContract', type: 'address' }] } })
@@ -1434,8 +1435,9 @@ export function describe(tx: Pick<Tx, 'to' | 'value' | 'data' | 'operation' | 's
   return [step(tx.to, BigInt(tx.value), tx.data, tx.operation)]
 }
 
-/** A transaction queued for a Safe: where, and (when the service was asked) what it does and which owners signed it. */
-export type Queued = { nonce: number; safeTxHash: Hex; to?: Address; value?: string; data?: Hex; operation?: number; signers?: Address[] }
+/** Choosing a nonce needs only a slot. Display and bulk actions require the full verified queue entry. */
+type Slot = { nonce: number; safeTxHash: Hex }
+export type Queued = Tx & Slot & { payload: string; signers: Address[] }
 /** After everything queued, or the safeTxHash of the one queued transaction to replace. */
 export type NonceChoice = 'after' | Hex
 /**
@@ -1444,7 +1446,7 @@ export type NonceChoice = 'after' | Hex
  * the last queued transaction, and a queued transaction's hash takes that one's nonce and competes with it, leaving the
  * rest of the queue where it is. A choice that's no longer queued is 'after'.
  */
-export function pickNonce(tx: Tx, queue: Queued[], choice: NonceChoice): { nonce: number; same?: true } {
+export function pickNonce(tx: Tx, queue: Slot[], choice: NonceChoice): { nonce: number; same?: true } {
   const candidates = new Map<number, Hex>()
   for (const q of queue) {
     if (!(q.nonce >= tx.nonce)) continue
@@ -1456,7 +1458,7 @@ export function pickNonce(tx: Tx, queue: Queued[], choice: NonceChoice): { nonce
 }
 
 /** Once pickNonce has ruled out an exact match, changing a choice doesn't change that payload or queue. */
-export function replacementNonce(current: number, queue: Queued[], choice: NonceChoice): number {
+export function replacementNonce(current: number, queue: Slot[], choice: NonceChoice): number {
   const wanted = choice.toLowerCase()
   let after = current
   for (const q of queue) if (q.nonce >= current) {

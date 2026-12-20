@@ -3156,11 +3156,9 @@ function changeStage() {
   </section>`
 }
 
-/** A queued transaction as the Safe would run it. */
-const queuedTx = (p: Prep, q: Queued) => ({ chainId: p.chainId, safe: p.safe, to: q.to ?? p.safe, value: q.value ?? '0', data: q.data ?? '0x', operation: (q.operation === 1 ? 1 : 0) as 0 | 1 })
 // The menu, queue row and Keep/Replace controls share one ordered list. A retry replaces the whole
 // preparation, including its owners and queue. An ABI arriving can change an existing label.
-type QueueItem = { q: Queued; text: string; signed: number }
+type QueueItem = { q: Queued; parts: string[]; text: string; signed: number }
 const queues = new WeakMap<Prep, { items: QueueItem[]; byNonce: Map<number, QueueItem[]>; current: () => boolean }>()
 function queueDetails(p: Prep) {
   const cached = queues.get(p)
@@ -3168,19 +3166,29 @@ function queueDetails(p: Prep) {
   const { explain, current } = verified.observe(p.chainId)
   const owners = new Set(p.state!.owners.map(o => o.toLowerCase()))
   const byNonce = new Map<number, QueueItem[]>()
-  function label(q: Queued) {
-    if (!q.to) return 'a transaction'
-    const tx = queuedTx(p, q)
-    if (eq(tx.to, p.safe) && tx.data === '0x' && !BigInt(tx.value)) return 'rejection'
-    const calls = describe(tx, explain)
-    return calls.length === 1 ? calls[0].fn : plural(calls.length, 'call')
+  function summary(q: Queued) {
+    const calls = describe(q, explain), [s] = calls
+    const direct = calls.length === 1 && s.data === q.data
+    let name = direct ? s.from ? s.fn : q.data.slice(0, 10) : plural(calls.length, 'call')
+    if (direct && s.from && s.args.length && s.args.length <= 2 && s.args.every(a => /^(address|bool|u?int\d*)$/.test(a.param.type))) {
+      name += `(${s.args.map(a => a.param.type === 'address' ? short(String(a.value)) : String(a.value)).join(', ')})`
+    }
+    const parts = [name, short(q.to)]
+    if (q.operation) parts.unshift('DELEGATECALL')
+    if (q.value !== '0' || q.data === '0x') parts.push(`${q.value} wei`)
+    return parts
   }
   const items = [...p.queue!].sort((a, b) => a.nonce - b.nonce).map(q => {
-    const item = { q, text: label(q), signed: (q.signers ?? []).filter(s => owners.has(s.toLowerCase())).length }
+    const parts = summary(q)
+    const item = { q, parts, get text() { return parts.join(' · ') }, signed: q.signers.filter(s => owners.has(s.toLowerCase())).length }
     if (!byNonce.has(q.nonce)) byNonce.set(q.nonce, [])
     byNonce.get(q.nonce)!.push(item)
     return item
   })
+  // For competing proposals even a decoded name and a shortened address can coincide.
+  for (const sameNonce of byNonce.values()) if (new Set(sameNonce.map(x => x.text)).size < sameNonce.length) {
+    for (const item of sameNonce) item.parts.push(short(item.q.safeTxHash))
+  }
   const result = { items, byNonce, current }
   queues.set(p, result)
   return result
@@ -3209,32 +3217,38 @@ function nonceSelect(p: Prep) {
  */
 function queueView(p: Prep) {
   const t = p.state!.threshold
-  return html`<span class="queue">${queueDetails(p).items.map(({ q, text, signed: n }) => {
+  return html`<span class="queue">${queueDetails(p).items.map(({ q, parts, signed: n }) => {
     const out = q.nonce === p.tx!.nonce
-    const tip = `Queued at nonce ${q.nonce}: ${text}, ${n} of ${t} signatures.${out ? ` This transaction replaces it${n >= t ? ', but anyone can execute it first' : ''}.` : n >= t ? ' Anyone can execute it.' : ''}`
+    const tip = `${q.operation ? 'DELEGATECALL' : 'CALL'} ${q.to}\n${q.value} wei · ${q.data.slice(0, 10)}\nsafeTxHash ${q.safeTxHash}\n${n} of ${t} signatures.${out ? ` This transaction replaces it${n >= t ? ', but anyone can execute it first' : ''}.` : n >= t ? ' Anyone can execute it.' : ''}`
     const url = safeLink(p, q.safeTxHash)
-    const detail = html`<span class="mono">${q.nonce}</span> ${text} <span class=${`mono ${n >= t ? 'warn' : ''}`}>${n}/${t}</span>`
+    const detail = html`<span class="mono">${q.nonce}</span><span class="queued-call">${parts.map(x => html`<span>${x}</span>`)}</span><span class=${`mono ${n >= t ? 'warn' : ''}`}>${n}/${t}</span>`
     return url ? html`<a class=${out ? 'out' : ''} href=${url} target="_blank" rel="noopener" data-tip=${tip} @click=${(e: Event) => e.stopPropagation()}>${detail}</a>`
-      : html`<span class=${out ? 'out' : ''} data-tip=${tip}>${detail}</span>`
+      : html`<span class=${out ? 'out' : ''} data-tip=${tip} tabindex="0">${detail}</span>`
   })}</span>`
 }
 
-/** The same queued change on several Safes is kept or replaced on all of them at once: one line per kind of queued transaction. */
+/** Bulk choices need one unambiguous nonce per Safe and the same payload on every row. */
 function queueBar(flagged: Prep[]) {
-  const kinds = new Map<string, Map<Prep, Queued[]>>() // what it does → each Safe's queued transactions that do it, in nonce order
+  const groups = new Map<string, { p: Prep; q: Queued; text: string }[]>()
   for (const p of flagged) {
     for (const { q, text } of queueDetails(p).items) {
-      const safes = kinds.get(text) ?? new Map<Prep, Queued[]>()
-      if (!safes.has(p)) safes.set(p, [])
-      safes.get(p)!.push(q)
-      kinds.set(text, safes)
+      const group = groups.get(q.payload) ?? []
+      group.push({ p, q, text })
+      groups.set(q.payload, group)
     }
   }
-  return [...kinds].map(([text, safes]) => {
-    const all = [...safes], out = all.filter(([p, qs]) => qs.some(q => q.nonce === p.tx!.nonce))
-    return html`<div class="row queue-bar"><span class="grow">Queued on ${plural(all.length, 'Safe')}: <b>${text}</b></span><span class="segs mini" role="group" aria-label=${`Queued ${text}`}>
-      <button aria-pressed=${!out.length} class=${out.length ? 'seg' : 'seg on'} @click=${() => out.forEach(([p]) => chooseNonce(p, 'after'))}>Keep</button>
-      <button aria-pressed=${out.length === all.length} class=${out.length === all.length ? 'seg on' : 'seg'} @click=${() => all.filter(x => !out.includes(x)).forEach(([p, qs]) => chooseNonce(p, qs[0].safeTxHash))}>Replace</button>
+  const shared = [...groups.values()].filter(group => group.length > 1)
+  return shared.map(all => {
+    const { text } = all[0]
+    // If a menu must choose between competing proposals or repeated nonces, don't guess for the user.
+    if (new Set(all.map(x => x.p)).size !== all.length || all.some(x => queueDetails(x.p).byNonce.get(x.q.nonce)!.length !== 1)) return nothing
+    // Even exact matches shouldn't produce contradictory or indistinguishable bulk controls.
+    if (all.some(x => x.text !== text) || shared.some(other => other !== all && other[0].text === text)) return nothing
+    const out = all.filter(({ p, q }) => q.nonce === p.tx!.nonce)
+    const where = all.map(({ p, q }) => `${chainName(p.chainId)} · ${p.safe} · #${q.nonce}`).join('\n')
+    return html`<div class="row queue-bar"><span class="grow wrap" data-tip=${where} tabindex="0">Queued on ${plural(all.length, 'Safe')}: <b>${text}</b></span><span class="segs mini" role="group" aria-label=${`Queued ${text}`}>
+      <button aria-pressed=${!out.length} class=${out.length ? 'seg' : 'seg on'} @click=${() => out.forEach(({ p }) => chooseNonce(p, 'after'))}>Keep</button>
+      <button aria-pressed=${out.length === all.length} class=${out.length === all.length ? 'seg on' : 'seg'} @click=${() => all.forEach(({ p, q }) => { if (p.tx!.nonce !== q.nonce) chooseNonce(p, q.safeTxHash) })}>Replace</button>
     </span></div>`
   })
 }

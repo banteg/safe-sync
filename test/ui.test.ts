@@ -2,7 +2,7 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test'
 import { createWalletClient, http, publicActions, toFunctionSelector } from 'viem'
 import { build } from '../scripts/build'
-import { decodeBatch, encodeBatch, execData, normalizeSig, parseActions, prepareTarget, safeTxHash, walletTypedData, type Tx } from '../src/safe'
+import { decodeBatch, encodeBatch, execData, normalizeSig, parseActions, prepareTarget, safeTxHash, short, walletTypedData, type Tx } from '../src/safe'
 import * as service from '../src/service'
 import { fileText } from '../src/sharing'
 import { startChrome, type Page } from './chrome'
@@ -454,15 +454,20 @@ ui('Review counts only successful simulations and keeps the unavailable one visi
   await checkTable(p, false)
 }, 30_000)
 
-ui('The queue stays aligned and selecting a replacement updates the exact link Review opens', async () => {
-  const chainId = SIMPLE_CHAIN_IDS[0], signer = ACCOUNTS[0]
-  const queued: Tx = { chainId, safe: sb.team, nonce: 0, to: sb.team, value: '0', data: '0x', operation: 0 }
-  const typed = JSON.parse(walletTypedData(queued)); delete typed.types.EIP712Domain
-  const original = service.config.service
-  service.config.service = sb.settings.service
+async function queueForReview(txs: Tx[]) {
+  const signer = ACCOUNTS[0], original = { ...service.config }
+  Object.assign(service.config, { service: sb.settings.service, gapMs: 0 })
   try {
-    await service.submit(queued, safeTxHash(queued), signer.address, normalizeSig(await signer.signTypedData(typed)), false)
-  } finally { service.config.service = original }
+    for (const tx of txs) {
+      const typed = JSON.parse(walletTypedData(tx)); delete typed.types.EIP712Domain
+      await service.submit(tx, safeTxHash(tx), signer.address, normalizeSig(await signer.signTypedData(typed)), false)
+    }
+  } finally { Object.assign(service.config, original) }
+}
+
+ui('The queue stays aligned and selecting a replacement updates the exact link Review opens', async () => {
+  const chainId = SIMPLE_CHAIN_IDS[0]
+  await queueForReview([{ chainId, safe: sb.team, nonce: 0, to: sb.team, value: '0', data: '0x', operation: 0 }])
   const p = await load()
   await p.cdp('Emulation.setTouchEmulationEnabled', { enabled: true })
   await p.click('Continue with 3 Safes')
@@ -476,6 +481,7 @@ ui('The queue stays aligned and selecting a replacement updates the exact link R
   expect(await nonce()).toBe(1)
   // The custom local network has no explorer. A blank link here would navigate back to the start.
   expect(await p.js("return !!document.querySelector('.queue') && !document.querySelector('.queue a')")).toBe(true)
+  expect(await p.js("return [...document.querySelectorAll('.queued-call span')].map(s => s.textContent)")).toEqual(['0x', short(sb.team), '0 wei'])
   await checkTable(p, false)
   await resize(p, 320)
   await p.js("const s = document.querySelector('.pick-nonce select'); s.focus(); s.selectedIndex = 1; s.dispatchEvent(new Event('change'))")
@@ -484,6 +490,43 @@ ui('The queue stays aligned and selecting a replacement updates the exact link R
   await p.js("const s = document.activeElement; s.selectedIndex = 0; s.dispatchEvent(new Event('change'))")
   expect(await nonce()).toBe(1)
   expect(await p.js("return document.documentElement.scrollWidth - document.documentElement.clientWidth")).toBe(0)
+}, 30_000)
+
+ui('Bulk replacement matches the whole queued payload and leaves ambiguous nonces to the individual menus', async () => {
+  const [one, two, three] = SIMPLE_CHAIN_IDS, to = ACCOUNTS[3].address
+  const tx: Tx = { chainId: one, safe: sb.team, nonce: 1, to, value: '7', data: '0xabcdef0101', operation: 0 }
+  const txs: Tx[] = [
+    tx, { ...tx, chainId: two, nonce: 2 }, // The only shared unambiguous payload.
+    { ...tx, chainId: three, data: '0xabcdef0102' }, // Same selector and target, different arguments.
+    { ...tx, chainId: three, nonce: 2, value: '8' },
+    { ...tx, chainId: three, nonce: 3, to: ACCOUNTS[4].address },
+    { ...tx, nonce: 3, data: '0x11' }, { ...tx, nonce: 4, data: '0x11' }, { ...tx, chainId: two, nonce: 3, data: '0x11' },
+    { ...tx, nonce: 5, data: '0x22' }, { ...tx, nonce: 5, data: '0x33' }, { ...tx, chainId: two, nonce: 4, data: '0x22' },
+  ]
+  try {
+    await queueForReview(txs)
+    const p = await load()
+    await p.click('Continue with 3 Safes')
+    await p.click('Safe API')
+    await p.click('Review 3 Safes')
+    const nonces = async () => {
+      await p.until("document.querySelector('.share-review a')", 'the complete batch')
+      const batch = await decodeBatch(await p.js("return document.querySelector('.share-review a').hash.slice(1)"))
+      return SIMPLE_CHAIN_IDS.map(id => batch.txs.find(tx => tx.chainId === id)?.nonce)
+    }
+    expect(await nonces()).toEqual([6, 5, 4])
+    expect(await p.js("return [...document.querySelectorAll('.queue-bar b')].map(b => b.textContent)")).toEqual([`0xabcdef01 · ${short(to)} · 7 wei`])
+    expect(await p.js("return document.querySelector('.queue-bar').innerText")).toContain('2 Safes')
+    expect(await p.js("return [...document.querySelectorAll('.pick-nonce option')].some(o => o.textContent.includes('8 wei'))")).toBe(true)
+    await checkTable(p, false)
+    await p.click('Replace')
+    expect(await nonces()).toEqual([1, 2, 4])
+    expect(await p.js("return document.querySelectorAll('.queue .out').length")).toBe(2)
+    await p.click('Keep')
+    expect(await nonces()).toEqual([6, 5, 4])
+  } finally {
+    for (const tx of txs) sb.service.txs.delete(safeTxHash(tx))
+  }
 }, 30_000)
 
 ui('Extra Safes have one removal action and fully readable addresses at phone widths', async () => {

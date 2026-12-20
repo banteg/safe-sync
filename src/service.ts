@@ -77,7 +77,10 @@ async function list<T>(chainId: number, path: string): Promise<T[]> {
   }
 }
 
-export type ServiceTx = { safe: Address; to: Address; value: string; data: Hex | null; operation: number; nonce: string; safeTxHash: Hex; isExecuted: boolean; isSuccessful?: boolean | null; transactionHash?: Hex | null; trusted: boolean; proposedByDelegate: Address | null; confirmations: { owner: Address; signature: Hex }[] }
+export type ServiceTx = Parameters<typeof checkServiceTx>[2] & {
+  nonce: string; isExecuted: boolean; isSuccessful?: boolean | null; transactionHash?: Hex | null
+  trusted: boolean; proposedByDelegate: Address | null; confirmations: { owner: Address; signature: Hex }[]
+}
 
 /** Check the signature itself before using a confirmation, even in a preview of the queue. The caller
  * intersects these unique signers with the Safe's current owners. */
@@ -140,9 +143,12 @@ export async function queued(chainId: number, safe: Address, nonce: number): Pro
   const rows = await list<ServiceTx>(chainId, `/v2/safes/${safe}/multisig-transactions/?executed=false&nonce__gte=${nonce}&limit=50`)
   return Promise.all(rows.map(async t => {
     if (t.safe.toLowerCase() !== safe.toLowerCase() || Number(t.nonce) < nonce) throw new Error('Safe API returned another Safe or nonce')
-    checkServiceTx(chainId, t.safeTxHash, t)
+    const tx = checkServiceTx(chainId, t.safeTxHash, t)
     const signers = [...(await verifiedConfirmations(t)).values()].map(c => c.owner)
-    return { nonce: Number(t.nonce), safeTxHash: t.safeTxHash, to: t.to, value: t.value, data: t.data ?? '0x', operation: t.operation, signers }
+    // Compare the actual call across Safes. Service proposals can also carry gas and refund fields.
+    const payload = JSON.stringify([tx.operation, tx.to, tx.value, tx.data, String(t.safeTxGas ?? 0),
+      String(t.baseGas ?? 0), String(t.gasPrice ?? 0), t.gasToken ?? ZERO, t.refundReceiver ?? ZERO]).toLowerCase()
+    return { ...tx, safeTxHash: t.safeTxHash, payload, signers }
   }))
 }
 
