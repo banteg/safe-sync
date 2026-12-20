@@ -159,8 +159,10 @@ fingerprint is the first 128 bits of the full 256-bit value. It covers the order
 collection method. Older links show a longer fingerprint here than in older releases.
 
 Safe Sync builds the review from the transaction bytes, ignoring shared titles, labels and draft text.
-It shows each call in order on the signing page. **Raw** shows the bytes. Expand a Safe's row for
-its transaction hash and details. Before signing, approving or executing, the app checks the chain,
+It shows each call in order on the signing page. **Raw** shows each call's bytes. For one transaction,
+select a call's checkmark to inspect its verified ABI and source. Open **Transaction details** below
+the calls for the hashes and full transaction data. For multiple transactions, expand a Safe's row
+to inspect that transaction. Before signing, approving or executing, the app checks the chain,
 Safe state and [transaction hash](https://docs.safe.global/reference-smart-account/transactions/getTransactionHash)
 again. The URL, encryption and other owners' signatures do not change this hash. A signature for changed
 calldata does not count. Each owner signs individual Safe transactions. These signatures do not bind

@@ -560,8 +560,25 @@ ui('Phone actions stay aligned from connect to copy and a recipient can forward 
   expect(await recipient.js("return !!document.querySelector('.transactions .count')")).toBe(false)
   await recipient.click('1 of 2 signed')
   expect(await recipient.js("return document.querySelector('#signers').hidden")).toBe(true)
-  await click(recipient, '.transactions .disclose')
-  expect(await recipient.js("return !!document.querySelector('.transactions .details .refresh')")).toBe(true)
+  await click(recipient, '.identity .nonce')
+  await click(recipient, '.identity .chain-name')
+  expect(await recipient.js(`
+    const nonce = document.querySelector('.identity .nonce'), toggle = document.querySelector('.transaction-toggle')
+    return [!!nonce.closest('button, [role=button]'), !!document.querySelector('.checklist .disclose'),
+      toggle.ariaExpanded, document.querySelector('#transaction-fields').hidden,
+      toggle.getBoundingClientRect().top >= document.querySelector('.calls').getBoundingClientRect().bottom]
+  `)).toEqual([false, false, 'false', true, true])
+  await recipient.js("document.querySelector('.transaction-toggle').focus()")
+  await keys(recipient, 'Enter', 13)
+  expect(await recipient.js(`
+    const panel = document.querySelector('#transaction-fields')
+    return [document.activeElement.ariaExpanded, panel.hidden, !!document.querySelector('.transaction-details .refresh'),
+      panel.innerText.includes('${safeTxHash(tx)}'), !!panel.querySelector('.steps'), !!document.querySelector('.checklist .details')]
+  `)).toEqual(['true', false, true, true, false, false])
+  await recipient.click('Copy safeTxHash')
+  expect(await recipient.copied()).toBe(safeTxHash(tx))
+  await recipient.click('Transaction details')
+  expect(await recipient.js("return document.querySelector('#transaction-fields').hidden")).toBe(true)
   expect(await recipient.js('return location.href')).toBe(signed)
 }, 30_000)
 

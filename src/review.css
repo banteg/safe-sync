@@ -66,6 +66,15 @@
 .calls button.ghost:not(.copy), .actions-detail button.ghost:not(.copy) { font: 520 12px var(--mono); padding: 3px 6px; min-height: 25px; color: var(--accent); }
 .fn { font: 600 13px/1.55 var(--mono); color: var(--function); }
 .verified { display: inline; color: var(--good); font-weight: 700; margin-left: 6px; cursor: help; }
+button.verified {
+  display: inline-flex; vertical-align: baseline; gap: 2px; min-width: 28px; min-height: 24px; padding: 0 3px;
+  border: 0; background: transparent; cursor: pointer; white-space: nowrap;
+}
+button.verified .icon { width: 12px; height: 12px; color: var(--muted); }
+button.verified:hover:enabled, button.verified[aria-expanded=true] { color: var(--accent); background: var(--active); }
+.call-verification { margin: 5px 0; padding: 8px 10px; background: var(--card); border-left: 2px solid var(--selected); }
+.call-verification .origin { font-family: var(--sans); letter-spacing: 0; }
+.call-verification .source pre { background: var(--soft); }
 .inner-calls { margin: 6px 0 2px 7px; padding-left: 10px; border-left: 1px solid var(--edge); }
 .inner-calls .n { border-color: transparent; }
 .fold { max-width: 100%; min-height: 0; padding: 0; gap: 4px; align-items: baseline; border: 0; box-shadow: none; background: transparent; font: inherit; letter-spacing: inherit; color: var(--muted); }
@@ -79,6 +88,7 @@
 .fold[aria-expanded=true] .fold-status,
 .call-line:has(> .call-toggle[aria-expanded=false]) ~ .inner-calls,
 .call-line:has(> .call-toggle[aria-expanded=false] .fold-status) > .verified,
+.call-line:has(> .call-toggle[aria-expanded=false] .fold-status) ~ .call-verification,
 .bytes-toggle[aria-expanded=false] ~ .unknown-bytes { display: none; }
 .steps .steps { margin-top: 6px; border-left: 1px solid var(--edge); padding-left: 26px; }
 @media (pointer: coarse) {
@@ -129,6 +139,13 @@
 .kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: baseline; gap: 7px 22px; font-size: 13px; }
 .kv > span:nth-child(odd) { color: var(--muted); font-size: 12.5px; font-weight: 510; }
 .actions-detail + .kv { margin-top: 12px; border-top: 1px solid var(--line); padding-top: 12px; }
+.payload { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 6px; }
+.payload .wrap { min-width: 0; max-width: calc(100% - 42px); max-height: 8em; overflow: auto; }
+.transaction-details { min-width: 0; }
+.transaction-details:has([hidden]) { margin-bottom: -6px; }
+.transaction-toggle { margin-left: -6px; padding: 4px 5px; min-height: 30px; font-size: 12.5px; }
+.transaction-toggle[aria-expanded=true] { color: var(--fg); }
+#transaction-fields { margin-top: 6px; border-top: 1px solid var(--line); padding-top: var(--gap); }
 .fields { display: flex; flex-wrap: wrap; gap: 4px 18px; }
 .fields .mono { font-size: 12px; }
 
@@ -251,7 +268,7 @@ a.count:hover { color: var(--accent); background: var(--active); }
 }
 .tool.on { color: var(--fg); background: var(--chip); }
 .tool.on .icon { transform: rotate(45deg); }
-.tool .icon, .signer-toggle .icon { transition: transform .15s; }
+.tool .icon, .signer-toggle .icon, .transaction-toggle .icon, button.verified .icon { transition: transform .15s; }
 .signed-by { display: grid; gap: 7px; }
 .signed-head { min-height: var(--button); gap: 4px 14px; }
 .signed-head:only-child { width: 100%; justify-content: space-between; }
@@ -260,16 +277,13 @@ a.count:hover { color: var(--accent); background: var(--active); }
 .signed-head .tool { font-weight: 470; }
 .signer-toggle { color: var(--fg); }
 .signer-toggle .icon { color: var(--muted); }
-.signer-toggle[aria-expanded=true] .icon, .single-link .disclose[aria-expanded=true] .icon { transform: rotate(180deg); }
+:is(.signer-toggle, .transaction-toggle, button.verified)[aria-expanded=true] .icon { transform: rotate(180deg); }
 .checklist.single-link { padding-block: 9px; }
-.identity { cursor: pointer; gap: 0 10px; }
+.identity { gap: 0 10px; }
 .identity .chain-name abbr { display: none; }
-.identity .disclose { width: auto; gap: 4px; padding-inline: 4px; }
-.single-link .details { margin-block: 8px; padding: 12px; background: var(--soft); border-radius: var(--control); }
 .single-state { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; font-size: 12.5px; }
 .single-state:not(:has(> *)) { display: none; }
-.single-link .refresh:enabled { width: auto; margin-left: auto; font-size: 12px; }
-.single-link .details .refresh { display: flex; margin-bottom: 6px; }
+:is(.single-link, .transaction-details) .refresh { width: auto; margin-left: auto; font-size: 12px; }
 .signers { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
 .signers[hidden] { display: none; }
 .signer { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }
@@ -380,8 +394,8 @@ a.count:hover { color: var(--accent); background: var(--active); }
   .identity .addr { gap: 0; }
   .identity .addr .mono { display: inline-flex; align-items: center; min-height: 40px; }
   .identity .copy { min-width: 34px; min-height: 40px; }
-  .identity .disclose { margin-left: auto; min-height: 44px; padding: 0; }
-  .single-link .refresh:enabled { min-height: 38px; }
+  .identity .nonce { margin-left: auto; }
+  :is(.single-link, .transaction-details) .refresh { min-height: 38px; }
   .share-review { margin-left: auto; flex-wrap: wrap; justify-content: flex-end; }
   .review-card .summary { font-size: 13px; gap: 7px 14px; }
 }
@@ -417,10 +431,11 @@ a.count:hover { color: var(--accent); background: var(--active); }
   .flow-buttons .flow-act > button, .flow-buttons .wallet > .connect, .flow-buttons .share-action { font-size: 12px; }
   .single-link .chain-name .network-full { display: none; }
   .single-link .chain-name abbr { display: inline; text-decoration: none; }
-  .single-link .disclose { gap: 2px; }
   .signed-head .signature-counts, .signed-head .tool, .signer-toggle { font-size: 12px; }
 }
 @media (pointer: coarse) {
+  button.verified { min-width: 36px; min-height: 34px; }
+  .transaction-toggle { min-height: 44px; }
   .fingerprint { min-height: 34px; }
   .transactions button.exec, .pick-nonce { min-height: 34px; }
   .pick-nonce { display: inline-flex; align-items: center; }

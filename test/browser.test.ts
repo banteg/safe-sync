@@ -626,14 +626,21 @@ test.skipIf(!enabled)('review labels a checked MultiSendCallOnly and only explai
   expect(await p.js(`return [...document.querySelectorAll('.calls li')].map(el => [
     el.querySelector('.args dd .tap').textContent, el.querySelector('.owner-start')?.textContent || ''])`))
     .toEqual([[head, 'Start of owner list'], [head, 'Start of owner list'], [head, ''], [head, '']])
-  await p.js("document.querySelector('.disclose').click()")
-  expect(await p.js("return document.querySelectorAll('.details .owner-start').length")).toBe(2)
+  await p.click('Transaction details')
+  expect(await p.js(`return [
+    document.querySelectorAll('.owner-start').length, document.querySelectorAll('.fn').length,
+    !!document.querySelector('#transaction-fields .steps, .checklist .disclose'),
+    document.querySelector('#transaction-fields .kv').innerText.includes('MultiSendCallOnly'),
+    document.querySelector('#transaction-fields .payload .mono').textContent,
+  ]`)).toEqual([2, 4, false, true, tx.data])
+  await p.click('Copy data')
+  expect(await p.copied()).toBe(tx.data)
   await checkNoOverflow(p)
   await p.js('window.wrongRuntime = true')
   await refreshRow(p, ONE)
-  await p.until(`!!document.querySelector('.checklist .bad') && !!document.querySelector('.delegate') && !!document.querySelector('.details')`, 'the failed recheck')
+  await p.until(`!!document.querySelector('.checklist .bad') && !!document.querySelector('.delegate') && !!document.querySelector('#transaction-fields .kv')`, 'the failed recheck')
   expect(await p.js(`return ${delegate}`)).not.toContain('MultiSendCallOnly')
-  expect(await p.js("return document.querySelector('.details .kv').innerText")).not.toContain('MultiSendCallOnly')
+  expect(await p.js("return document.querySelector('#transaction-fields .kv').innerText")).not.toContain('MultiSendCallOnly')
   await leave(p)
 }, 45_000)
 
@@ -925,7 +932,10 @@ test.skipIf(!enabled)("before any wallet: calls decoded by their contracts' veri
   await q.go(`${app}#${await encodeBatch({ title: 'Reserve', created: Date.now(), txs: [{ ...ordinary, data: configure(9n) }], labels: {}, src: null })}`)
   await q.until(`document.querySelector('.change .verified')`, 'the call looked up')
   expect(seen.map(askedFor)).toEqual([`${ONE} ${VAULT} abi,compilation.name`])
-  await q.until("document.querySelector('tr.click .refresh:not(:disabled)')", 'the ordinary batch finished reading the Safe service')
+  await q.until("document.querySelector('.checklist .refresh:not(:disabled)')", 'the ordinary batch finished reading the Safe service')
+  expect(await q.js("return !!document.querySelector('.checklist tr.click, .checklist .disclose')")).toBe(false)
+  await q.click('Transaction details')
+  expect(await q.js("return !!document.querySelector('#transaction-fields .kv') && !document.querySelector('.steps')")).toBe(true)
   await leave(q) // it reads the Safe service, as an ordinary batch does: the tests after this one count none
 }, 90_000)
 
@@ -1511,8 +1521,9 @@ test.skipIf(!enabled)('nested review opens in order, folds to a warning count, a
   const data = wrap([wrap([controller, unknown]), create])
   const tx = { ...await noop(ONE, A4.address), data }
   const page = await chrome.page()
+  const sources = { 'Example.sol': { content: 'contract Example {}' }, 'Helper.sol': { content: 'library Helper {}' } }
   const asked = await fakeSourcify(page, (chainId, address, fields) => ({ body: { chainId, address, runtimeMatch: 'exact_match',
-    ...(fields === 'proxyResolution' ? { proxyResolution: { isProxy: false } } : { abi, compilation: { name: 'Example' } }) } }))
+    ...(fields === 'sources' ? { sources } : fields === 'proxyResolution' ? { proxyResolution: { isProxy: false } } : { abi, compilation: { name: 'Example' } }) } }))
   await page.go(app + '#' + await encodeBatch({ title: '', txs: [tx], created: Date.now(), src: null, labels: {}, signing: 'link' }))
   await page.until("document.querySelector('.inner-calls .undecoded') && document.querySelector('.bytes-toggle')", 'the decoded tree with one unknown', 6000)
   const fold = "document.querySelector('.call-toggle')"
@@ -1550,11 +1561,29 @@ test.skipIf(!enabled)('nested review opens in order, folds to a warning count, a
   await page.click('Copy calldata')
   expect(await page.copied()).toBe(data)
   await page.click('Decoded')
-  await page.js("document.querySelector('button[aria-label^=\"Details for\"]').click()")
-  await page.until("document.querySelector('.details .steps .steps .steps')", 'nested technical details', 3000)
-  expect(await page.js("return document.querySelectorAll('.details .origin').length")).toBe(4)
-  expect(await page.js("return document.querySelector('.details').innerText")).toContain(code)
+  await page.click('Transaction details')
+  expect(await page.js("return document.querySelectorAll('.review-calls .fn').length")).toBe(4)
+  expect(await page.js("return document.querySelector('#transaction-fields .payload .mono').textContent")).toBe(data)
+  expect(await page.js("return !!document.querySelector('.steps, .origin')")).toBe(false)
+  // Each check belongs to a single call, even through two wrappers at the same address.
+  for (const [name, bytes] of [['multicall, call 1', data], ['multicall, call 1.1', wrap([controller, unknown])],
+    ['safeCreate2, call 1.2', create], ['setController, call 1.1.1', controller]]) {
+    await page.click('Verified ABI for ' + name)
+    expect(await page.js("return document.querySelectorAll('.calls .origin').length")).toBe(1)
+    expect(await page.js("return document.querySelector('.call-verification').innerText")).toContain(bytes.slice(0, 10))
+    await page.js("document.querySelector('.call-verification .copy').click()")
+    expect(await page.copied()).toBe(bytes)
+  }
   expect(asked.map(askedFor)).toEqual([`${ONE} ${A4.address} abi,compilation.name`, `${ONE} ${A4.address} proxyResolution`])
+  await page.click('View verified source')
+  await page.until("document.querySelector('.source pre')?.textContent === 'contract Example {}'", 'inline source')
+  await page.js("const s = document.querySelector('.source select'); s.selectedIndex = 1; s.dispatchEvent(new Event('change'))")
+  expect(await page.js("return document.querySelector('.source pre').textContent")).toBe('library Helper {}')
+  await checkNoOverflow(page)
+  await page.click('Hide source')
+  await page.click('Verified ABI for setController, call 1.1.1')
+  expect(await page.js("return !!document.querySelector('.call-verification, .source')")).toBe(false)
+  expect(asked.slice(2).map(askedFor)).toEqual([`${ONE} ${A4.address} sources`])
   expectPrivate(asked, [data, controller, unknown, code])
   await leave(page)
 }, 45_000)

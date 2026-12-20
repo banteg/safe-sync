@@ -44,6 +44,7 @@ type Row = {
   proposer?: Address; proposing?: boolean // proposer: the delegate that proposed it, if one did
   others: { safeTxHash: Hex; isExecuted: boolean }[] // other transactions at the same nonce
   phase?: string; error?: string; fatal?: string; execHash?: Hex; execOk?: boolean; open?: boolean
+  inspectedCall?: string // One transaction has its ABI details inline at this call's position.
   executedAs?: Executed | null; checkingExec?: boolean // what the chain says used this nonce, and how it went (null: it can't tell)
   uploadError?: string // a signature or proposal made here that didn't reach the service
   loaded?: Promise<void>; posting?: Promise<void>
@@ -2160,9 +2161,9 @@ function copyButton(text: string, label = 'Copy address') {
 /** A long value in full, with a copy button after it. */
 const copyable = (v: string, label: string) => html`<span><span class="mono wrap">${v}</span>${copyButton(v, label)}</span>`
 /** A row's open/close toggle: a chevron that turns down when open. The click doesn't also reach the row's own toggle. */
-const disclose = (open: boolean, label: string, toggle: () => void, nonce?: number) => html`<button class="ghost disclose" aria-expanded=${open}
-  aria-label=${nonce === undefined ? label : `${label}, nonce ${nonce}`} @click=${(e: Event) => { e.stopPropagation(); toggle() }}>
-  ${nonce === undefined ? icon('next') : html`${nonceText(nonce)}${icon('down')}`}
+const disclose = (open: boolean, label: string, toggle: () => void) => html`<button class="ghost disclose" aria-expanded=${open}
+  aria-label=${label} @click=${(e: Event) => { e.stopPropagation(); toggle() }}>
+  ${icon('next')}
 </button>`
 /** An address: short, the full one in its tooltip, with a copy button and its label (an ENS name) if it has one. */
 const addr = (a: string, labels: Record<string, string> = S.batch?.labels ?? {}, cls = 'mono') =>
@@ -2289,10 +2290,32 @@ function originView(o: verified.Origin, where: string) {
     ${open ? sourceView(S.viewing!) : nothing}
   </div>`
 }
-/** In the summary: decoded by a verified ABI, as a check; its tooltip says whose, the details how Sourcify matched it. */
-function verifiedMark(o: verified.Origin) {
+const selectorView = (s: Step) => html`<div class="small muted">selector <span class="mono">${s.data.slice(0, 10)}</span>, ${(s.data.length - 2) / 2} bytes${copyButton(s.data, 'Copy bytes')}</div>`
+
+/** A shared call can have different ABI sources on each chain. Only inspect it inline for one transaction. */
+function verification(s: Step, path: string) {
+  const o = s.from
+  if (!o) return {}
   const tip = `Decoded with the verified ABI of ${(o.impl ?? o.called).name || 'this contract'}${o.impl ? `, the implementation Sourcify resolves this proxy to` : ''}`
-  return html`<span class="verified" tabindex="0" role="img" aria-label="Verified" data-tip=${tip}>✓</span>`
+  if (S.mode !== 'batch' || S.rows.length !== 1) return {
+    mark: html`<span class="verified" tabindex="0" role="img" aria-label="Verified" data-tip=${tip}>✓</span>`,
+  }
+  const row = S.rows[0], open = row.inspectedCall === path
+  const toggle = () => {
+    row.inspectedCall = open ? undefined : path
+    S.viewing = null
+    showTip(null)
+    update()
+  }
+  return {
+    mark: html`<button class="verified" aria-label=${`Verified ABI for ${s.fn}, call ${path}`} aria-expanded=${open}
+      data-tip=${open ? nothing : `${tip}. Show verification details`} @click=${toggle}>✓${icon('down')}</button>`,
+    details: open ? html`<div class="call-verification">
+      ${s.args.length ? html`<div class="small muted">Inputs <span class="mono">${s.args.map(a => a.param.type).join(', ')}</span></div>` : nothing}
+      ${selectorView(s)}
+      ${originView(o, path)}
+    </div>` : nothing,
+  }
 }
 
 // Keep disclosure local to the displayed call. Wallet updates and arriving ABIs leave the choice alone.
@@ -2356,7 +2379,7 @@ function steps(tx: Tx, labels: Record<string, string>, retryInDetails = false, l
     ${s.from ? originView(s.from, `${tx.chainId}:${tx.safe}:${tx.nonce}:${path}${n}`) : nothing}
     ${s.raw ? html`<div class="small">${s.look && !decoding(s) ? html`<div class=${s.look.state === 'error' ? 'warn' : 'muted'}>${s.look.why}
         ${retryInDetails && s.look.state === 'error' ? html`<button class="ghost" @click=${() => retryLookup(s, tx)}>Retry lookup</button>` : nothing}</div>` : nothing}<span class="muted">${(s.raw.length - 2) / 2} bytes</span>${copyButton(s.raw, 'Copy bytes')}<div class="mono wrap">${s.raw}</div></div>`
-      : s.from ? html`<div class="small muted">selector <span class="mono">${s.data.slice(0, 10)}</span>, ${(s.data.length - 2) / 2} bytes${copyButton(s.data, 'Copy bytes')}</div>` : nothing}
+      : s.from ? selectorView(s) : nothing}
     ${s.nestedError ? html`<div class="warn">${s.nestedError}</div>` : nothing}
     ${s.nested ? steps(tx, labels, retryInDetails, s.nested.calls, `${path}${n}.`) : nothing}
   </li>`)}</ol>`
@@ -2391,7 +2414,7 @@ function nestedToggle(name: string, calls: Step[]) {
 
 const callTarget = (s: Step, labels: Record<string, string>) => s.target === 'self' ? html`this Safe` : tapAddr(s.target, labels)
 
-function callSummary(s: Step, labels: Record<string, string>, safe: Address) {
+function callSummary(s: Step, labels: Record<string, string>, safe: Address, mark?: TemplateResult) {
   const value = s.value ? html` <span class="muted">with</span> ${s.value.toString()} wei` : nothing
   // Raw is always the complete outer call, including the untouched wrapper and its original arguments.
   const operation = s.op === 1 ? html`<b class="bad">Delegatecall</b> ` : nothing
@@ -2409,22 +2432,27 @@ function callSummary(s: Step, labels: Record<string, string>, safe: Address) {
     : s.nested ? html`${operation}${nestedToggle(s.fn, s.nested.calls)}`
     : html`${operation}<span class="fn">${s.fn}</span>${expanded ? nothing
         : arg ? html`(<span class="muted">${arg.name}</span> ${argView(arg.param, arg.value, c)})` : s.from ? '()' : nothing}`
-  return html`${call}${value}${failurePolicy(s)}${s.from ? verifiedMark(s.from) : nothing}
+  return html`${call}${value}${failurePolicy(s)}${mark}
     ${s.nestedError ? html`<span class="warn">${s.nestedError}</span>` : nothing}${expanded ? argumentsView(s, c) : nothing}`
 }
 
 /** Number children within their parent, independently of the signed outer list and its call count. */
-function callList(list: Step[], txs: Tx[], labels: Record<string, string>, sharedTarget: boolean, nested = false): TemplateResult {
-  const numbered = nested || list.length > 1
-  return html`<ol class=${nested ? 'inner-calls' : numbered ? 'calls' : 'calls single'}>${list.map((s, i) => html`<li>
-    ${numbered ? html`<span class="n" aria-hidden="true">${i + 1}</span>` : nothing}
-    <div class="call">
-      <div class="call-line">${callSummary(s, labels, txs[0].safe)}
-        ${s.look?.state === 'error' ? html`<button class="ghost" @click=${() => txs.forEach(tx => void retryLookup(s, tx))}>Retry lookup</button>` : nothing}</div>
-      ${sharedTarget ? nothing : html`<div class="on"><span class="muted">on</span> ${callTarget(s, labels)}</div>`}
-      ${!S.raw && s.nested ? callList(s.nested.calls, txs, labels, s.fn === 'multicall', true) : nothing}
-    </div>
-  </li>`)}</ol>`
+function callList(list: Step[], txs: Tx[], labels: Record<string, string>, sharedTarget: boolean, parent = ''): TemplateResult {
+  const numbered = !!parent || list.length > 1
+  return html`<ol class=${parent ? 'inner-calls' : numbered ? 'calls' : 'calls single'}>${list.map((s, i) => {
+    const path = parent + (i + 1)
+    const { mark, details } = S.raw ? {} : verification(s, path)
+    return html`<li>
+      ${numbered ? html`<span class="n" aria-hidden="true">${i + 1}</span>` : nothing}
+      <div class="call">
+        <div class="call-line">${callSummary(s, labels, txs[0].safe, mark)}
+          ${s.look?.state === 'error' ? html`<button class="ghost" @click=${() => txs.forEach(tx => void retryLookup(s, tx))}>Retry lookup</button>` : nothing}</div>
+        ${sharedTarget ? nothing : html`<div class="on"><span class="muted">on</span> ${callTarget(s, labels)}</div>`}
+        ${details}
+        ${!S.raw && s.nested ? callList(s.nested.calls, txs, labels, s.fn === 'multicall', path + '.') : nothing}
+      </div>
+    </li>`
+  })}</ol>`
 }
 
 /** Ties go to the first value encountered, including when selecting a reference Safe. */
@@ -2443,14 +2471,21 @@ const CALLS_FOLD = 8, CALLS_SHOWN = 5
  * Review the ordered calls together when their decoded fields match: one line a call, numbered, in one face. The contract
  * they're made on is said once, above them, when they share it. Each transaction also has its exact details.
  */
-function reviewView(txs: Tx[], labels: Record<string, string>) {
+function reviewView(txs: Tx[], labels: Record<string, string>, footer?: TemplateResult) {
   // Recheck each review for expiry and lookup changes. Skip the whole list's templates and
   // DOM walk on unrelated wallet, signature and progress updates, even for an expanded list.
   const reviewed = txs.map(reviewOf)
   const labelSource = S.mode === 'batch' ? labels : S.names // composer labels are derived from the resolved names
   // Ready composer rows have passed firstDeployed. On a signing page only checkedSafe can populate owners.
   const checked = S.mode === 'batch' ? S.rows.filter(r => r.tx.operation === 1 && r.owners).map(r => r.tx) : txs.filter(tx => tx.operation === 1)
-  return guard([labelSource, S.mode, S.raw, ...S.toggledCalls, ...reviewed, ...checked], () => reviewContent(txs, labels, reviewed, new Set(checked)))
+  const inspected = S.mode === 'batch' && S.rows[0]?.inspectedCall
+  const source = inspected ? S.viewing : null
+  const calls = guard([labelSource, S.mode, S.raw, inspected, source, source?.state, source?.pick, ...S.toggledCalls, ...reviewed, ...checked],
+    () => reviewContent(txs, labels, reviewed, new Set(checked)))
+  return html`<section class=${S.mode === 'batch' ? 'card review-calls' : 'review-calls'} aria-labelledby="calls-heading">
+    ${calls}
+    ${footer}
+  </section>`
 }
 function reviewContent(txs: Tx[], labels: Record<string, string>, reviewed: ReturnType<typeof reviewOf>[], checked: Set<Tx>) {
   const groups = new Map<string, { txs: Tx[]; list: Step[]; lines: Step[] }>()
@@ -2491,7 +2526,7 @@ function reviewContent(txs: Tx[], labels: Record<string, string>, reviewed: Retu
       ${n > CALLS_FOLD ? html`<button class="more-calls" aria-expanded=${whole} @click=${() => { S.toggledCalls.has(gi) ? S.toggledCalls.delete(gi) : S.toggledCalls.add(gi); update() }}>${icon('down')}${whole ? 'Show fewer' : `Show ${n - CALLS_SHOWN} more calls`}</button>` : nothing}
     </div>`
   })
-  return html`<section class=${S.mode === 'batch' ? 'card review-calls' : 'review-calls'} aria-labelledby="calls-heading">
+  return html`
     <div class="title-row">
       <h2 id="calls-heading" tabindex="-1">Contract calls</h2>
       ${reviewed.some(r => r.deferred) ? lookupChoice() : nothing}
@@ -2501,8 +2536,7 @@ function reviewContent(txs: Tx[], labels: Record<string, string>, reviewed: Retu
       <span>From ${safes.size === 1 ? 'Safe' : 'Safes'}</span>
       <div>${[...safes].map(a => tapAddr(a, {}))}</div>
     </div>
-    ${groupViews}
-  </section>`
+    ${groupViews}`
 }
 
 /** Use a shared function name or call count only when it describes every transaction in the batch. */
@@ -3636,7 +3670,7 @@ function batchView() {
   </section>`
   if (!S.batch) return html`<section class="card">${busyLine('Checking batch…')}</section>`
   const b = S.batch, mode = signingOf(b), method = SIGNING_TEXT[mode]
-  const single = mode === 'link' && S.rows.length === 1
+  const compact = mode === 'link' && S.rows.length === 1
   const about = S.privatePage ? PROTECTED_TIP : method.signer ?? method.about
   const url = mode === 'link' ? '' : `${base()}#${S.encoded}`
   const title = titleFor(b.txs)
@@ -3647,6 +3681,7 @@ function batchView() {
     focusAfterRender('.verify-toggle')
   }
   const own = !fullySigned() || S.rows.filter(x => status(x).kind === 'ready').length >= 2
+  const records = S.rows.map(r => signingRecord(r, b, own, compact))
   const viewer = mode === 'link' && nonOwnerWhileCollecting()
   const titleRow = html`<div class="title-row">
       <h1 tabindex="-1"><button class="ghost review-jump" aria-controls="calls-heading"
@@ -3685,20 +3720,21 @@ function batchView() {
 
   ${viewer ? nothing : html`<section class="card sticky" aria-label="Batch progress">${progressView()}</section>`}
 
-  <section class=${single ? 'card checklist single-link' : 'card checklist'}>
-    ${single ? signingRow(S.rows[0], b, own, true) : html`
+  <section class=${compact ? 'card checklist single-link' : 'card checklist'}>
+    ${compact ? records[0].row : html`
       ${mode === 'link' ? signersHead() : nothing}
       <div class="scroll"><table class="list transactions" aria-label="Transactions by Safe">
         ${columns(mode === 'onchain' ? 'Approvals' : 'Signatures')}
-        <tbody>${S.rows.map(r => signingRow(r, b, own, false))}</tbody>
+        <tbody>${records.map(record => record.row)}</tbody>
       </table></div>`}
   </section>
 
-  ${reviewView(b.txs, b.labels)}`
+  ${reviewView(b.txs, b.labels, records[0]?.footer)}`
 }
 
-// Share verification, retry, and detail content between a single inline record and a table of transactions.
-function signingRow(r: Row, b: Batch, own: boolean, single: boolean) {
+// Multiple transactions need their own inspection rows. One transaction already has its calls on screen.
+function signingRecord(r: Row, b: Batch, own: boolean, compact: boolean) {
+  const multiple = S.rows.length > 1
   const mode = signingOf(b), app = mode === 'service'
   const st = status(r)
   const link = safeLink(r.tx, r.proposed ? r.hash : undefined, app)
@@ -3707,26 +3743,25 @@ function signingRow(r: Row, b: Batch, own: boolean, single: boolean) {
   const conflict = !reading && r.others.some(o => !o.isExecuted) && needsWork(r)
   const conflictText = `Another transaction is queued at nonce ${r.tx.nonce}`
   const toggle = () => { r.open = !r.open; update() }
-  const retry = single && (st.kind === 'blocked' || st.kind === 'unknown' || st.kind === 'waiting' || conflict)
-  const reread = html`<button class="ghost refresh" aria-label=${single ? `Refresh ${chainName(r.tx.chainId)}` : `Read ${chainName(r.tx.chainId)} again`}
+  const retry = compact && (st.kind === 'blocked' || st.kind === 'unknown' || st.kind === 'waiting' || conflict)
+  const reread = html`<button class="ghost refresh" aria-label=${compact ? `Refresh ${chainName(r.tx.chainId)}` : `Read ${chainName(r.tx.chainId)} again`}
     data-tip="Read this Safe again" ?disabled=${reading || S.signing || S.executing || S.waiting}
-    @click=${(e: Event) => { e.stopPropagation(); refreshRow(r) }}>${icon('refresh')}${single ? 'Refresh' : nothing}</button>`
-  const network = networkCell(r.tx.chainId, single)
+    @click=${(e: Event) => { e.stopPropagation(); refreshRow(r) }}>${icon('refresh')}${compact ? 'Refresh' : nothing}</button>`
+  const network = networkCell(r.tx.chainId, compact)
   const safe = safeAddr(r.tx.chainId, r.tx.safe, b.labels, app)
-  const disclosure = disclose(!!r.open, `Details for ${chainName(r.tx.chainId)}`, toggle, single ? r.tx.nonce : undefined)
+  const nonce = nonceText(r.tx.nonce)
   const state = html`
     ${reading && st.kind !== 'unknown' ? nothing : r === S.current && r.phase ? html`<i class="small">${r.phase}…</i>`
-    : st.kind === 'collecting' ? (single ? nothing : sigCount(r, st)) : st.kind === 'ready' ? readyCell(r, st, own, single)
-    : st.kind === 'executed' ? (S.rows.length > 1 ? txLink(r) : nothing) : r.execHash ? html`<i class="small muted">${st.text}</i>`
-    : st.kind === 'waiting' && !single ? html`${sigCount(r, { ...st, text: `${validSigs(r).length}/${r.threshold}` })}<div class="small muted">Nonce ${r.chainNonce} must execute first</div>`
+    : st.kind === 'collecting' ? (compact ? nothing : sigCount(r, st)) : st.kind === 'ready' ? readyCell(r, st, own, compact)
+    : st.kind === 'executed' ? (multiple ? txLink(r) : nothing) : r.execHash ? html`<i class="small muted">${st.text}</i>`
+    : st.kind === 'waiting' && !compact ? html`${sigCount(r, { ...st, text: `${validSigs(r).length}/${r.threshold}` })}<div class="small muted">Nonce ${r.chainNonce} must execute first</div>`
     : html`<span class=${KIND_CLASS[st.kind]} data-tip=${st.detail ?? nothing}>${st.text}</span>`}
     ${conflict ? html`<span class="small warn aside" role="img" aria-label=${conflictText} data-tip=${conflictText}>${icon('alert')}</span>` : nothing}
     ${retry ? reread : nothing}
     ${S.account && r.unconfirmed?.[S.account.toLowerCase()] ? html`<div class="small"><span class="warn">Your approval isn't confirmed: ${r.unconfirmed[S.account.toLowerCase()]}.</span>
       Refresh looks again. <button class="ghost" data-tip="Only if your wallet shows the approval was dropped or replaced: approving again costs gas again" @click=${(e: Event) => { e.stopPropagation(); letGo(r) }}>It was dropped: approve again</button></div>` : nothing}`
   const details = !r.open ? nothing : html`
-    ${single && !retry ? reread : nothing}
-    <div class="actions-detail">${steps(r.tx, b.labels)}</div>
+    ${multiple ? html`<div class="actions-detail">${steps(r.tx, b.labels)}</div>` : nothing}
     <div class="kv">
       <span>Network</span><span>${chainName(r.tx.chainId)} <span class="muted">(chain ${r.tx.chainId})</span></span>
       <span>Safe</span>${copyable(r.tx.safe, 'Copy address')}
@@ -3735,13 +3770,16 @@ function signingRow(r: Row, b: Batch, own: boolean, single: boolean) {
       <span>To</span>${copyable(r.tx.to, 'Copy address')}
       <span>Value</span><span class="mono">${r.tx.value} wei</span>
       <span>Operation</span><span>${r.tx.operation === 1 ? 'DELEGATECALL (1)' : 'CALL (0)'}${r.tx.operation === 1 && r.owners ? ' · MultiSendCallOnly' : ''}</span>
-      <span>Data</span><span><span class="mono wrap">${r.tx.data}</span>${copyButton(r.tx.data, 'Copy data')}${app ? html` <a class="nowrap" href=${`https://safe.eth.sh/calldata-decoder?calldata=${encodeURIComponent(r.tx.data)}`} target="_blank" rel="noopener noreferrer" title="Decode in ETH.sh">View on ETH.sh ↗</a>` : nothing}</span>
       <span>Gas and refund</span><span class="fields">${[['safeTxGas', '0'], ['baseGas', '0'], ['gasPrice', '0'], ['gasToken', ZERO], ['refundReceiver', ZERO]].map(([k, v]) =>
         html`<span><span class="muted">${k}</span> <span class="mono" data-tip=${v.length > 12 ? v : nothing}>${short(v)}</span></span>`)}</span>
       <span>safeTxHash</span>${copyable(r.hash, 'Copy safeTxHash')}
       <span>Domain hash</span>${copyable(domainHash(r.tx), 'Copy domain hash')}
       <span>Message hash</span>${copyable(messageHash(r.tx), 'Copy message hash')}
-      ${single ? nothing /* the card's head lists them */ : html`<span>${mode === 'onchain' ? 'Approved by' : 'Signed by'}</span><span class="signers">${!validSigs(r).length ? '—' : validSigs(r).map(x => html`<span class="signer">${tapAddr(x.owner, b.labels, 'signer')}${r.svc === 'ok' && !x.posted ? html` <span class="warn">not uploaded</span>` : nothing}</span>`)}</span>`}
+      <span>Data</span><span class="payload">
+        <span class="mono wrap" tabindex=${r.tx.data.length > 130 ? '0' : nothing}>${r.tx.data}</span>${copyButton(r.tx.data, 'Copy data')}
+        ${app ? html`<a class="nowrap" href=${`https://safe.eth.sh/calldata-decoder?calldata=${encodeURIComponent(r.tx.data)}`} target="_blank" rel="noopener noreferrer" title="Decode in ETH.sh">View on ETH.sh ↗</a>` : nothing}
+      </span>
+      ${compact ? nothing /* the card's head lists them */ : html`<span>${mode === 'onchain' ? 'Approved by' : 'Signed by'}</span><span class="signers">${!validSigs(r).length ? '—' : validSigs(r).map(x => html`<span class="signer">${tapAddr(x.owner, b.labels, 'signer')}${r.svc === 'ok' && !x.posted ? html` <span class="warn">not uploaded</span>` : nothing}</span>`)}</span>`}
       ${r.svc === 'none' && needsWork(r) ? html`<span>Add signatures</span><span class="row">
         <textarea class="grow mono small" rows="1" aria-label="Paste signatures" placeholder="Signatures copied from another signer" .value=${live(S.pasted)} @input=${(e: any) => { S.pasted = e.target.value; update() }}></textarea>
         <button @click=${importSigs} ?disabled=${!S.pasted.trim()}>Add</button>
@@ -3749,22 +3787,28 @@ function signingRow(r: Row, b: Batch, own: boolean, single: boolean) {
       ${link ? html`<span>Open in</span><span><a href=${link} target="_blank" rel="noopener">${app && chainOf(r.tx.chainId)?.service ? 'Safe{Wallet}' : 'explorer'}</a>${r.execHash ? html`<a class="aside" href=${`${chainOf(r.tx.chainId)?.explorer}/tx/${r.execHash}`} target="_blank" rel="noopener">execution</a>` : nothing}</span>` : nothing}
     </div>`
 
-  if (single) {
-    const identity = html`<div class="identity" @click=${toggle}>${network}${safe}${disclosure}</div>`
-    return html`<div class="transactions">
-      ${signersHead(identity, html`<div class="single-state">${state}</div>`)}
-      ${r.open ? html`<div class="details">${details}</div>` : nothing}
-    </div>`
-  }
-  return html`<tr class=${`click ${r === S.current ? 'active' : ''} ${st.kind === 'executed' ? 'done' : ''}`} @click=${toggle}>
+  const footer = multiple ? undefined : html`<div class="transaction-details">
+    <div class="row">
+      <button class="ghost transaction-toggle" aria-expanded=${!!r.open} aria-controls="transaction-fields" @click=${toggle}>
+        Transaction details${icon('down')}
+      </button>
+      ${compact && r.open && !retry ? reread : nothing}
+    </div>
+    <div id="transaction-fields" ?hidden=${!r.open}>${details}</div>
+  </div>`
+  const row = compact ? html`<div class="transactions">
+    ${signersHead(html`<div class="identity">${network}${safe}${nonce}</div>`, html`<div class="single-state">${state}</div>`)}
+  </div>` : html`<tr class=${`${multiple ? 'click' : ''} ${r === S.current ? 'active' : ''} ${st.kind === 'executed' ? 'done' : ''}`}
+    @click=${multiple ? toggle : nothing}>
     <td class="ico-cell">${rowIcon(r, st)}</td>
     <td>${network}</td>
     <td class="safe-cell">${safe}</td>
-    <td class="nonce-cell">${nonceText(r.tx.nonce)}</td>
+    <td class="nonce-cell">${nonce}</td>
     <td class="grow-cell">${state}</td>
-    <td class="row-actions">${reread}${disclosure}</td>
+    <td class="row-actions">${reread}${multiple ? disclose(!!r.open, `Details for ${chainName(r.tx.chainId)}`, toggle) : nothing}</td>
   </tr>
-  ${r.open ? html`<tr class="details"><td colspan="6">${details}</td></tr>` : nothing}`
+  ${multiple && r.open ? html`<tr class="details"><td colspan="6">${details}</td></tr>` : nothing}`
+  return { row, footer }
 }
 
 // ---------------------------------------------------------------- settings & shell
