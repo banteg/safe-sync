@@ -236,6 +236,7 @@ if (import.meta.main) {
   const server = Bun.serve({
     port,
     async fetch(req) {
+      if (new URL(req.url).pathname === '/llms.txt') return new Response(Bun.file(`${root}dist/llms.txt`))
       if (new URL(req.url).pathname === '/link') return Response.redirect(link, 302)
       await mine()
       // Read on every request, so a rebuild (or a wallet edit) shows on reload.

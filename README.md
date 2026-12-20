@@ -3,6 +3,8 @@
 [Safe Sync](https://safe-sync.wavey.info) manages owners, signing thresholds, proposers and transactions
 across chains. Paste a Safe address once to see where it exists and which networks differ.
 
+Agents can [read the guide](https://safe-sync.wavey.info/llms.txt) to prepare requests for human review.
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/0-welcome-dark.png">
   <img src="docs/0-welcome-light.png" width="700" alt="Find your Safe with an address, a Safe link or a saved batch">

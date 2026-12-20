@@ -31,9 +31,13 @@ export async function build(): Promise<string> {
 if (import.meta.main) {
   const html = await build()
   await Bun.write(`${root}dist/safe-sync.html`, html)
+  await Bun.write(`${root}dist/llms.txt`, Bun.file(`${root}docs/agents.md`))
   console.log(`dist/safe-sync.html  ${(html.length / 1024).toFixed(0)} KB  sha256 ${createHash('sha256').update(html).digest('hex')}`)
   if (process.argv.includes('--serve')) {
-    const server = Bun.serve({ port: Number(process.env.PORT ?? 5173), fetch: () => new Response(Bun.file(`${root}dist/safe-sync.html`), { headers: { 'content-type': 'text/html' } }) })
+    const server = Bun.serve({ port: Number(process.env.PORT ?? 5173), fetch(req) {
+      if (new URL(req.url).pathname === '/llms.txt') return new Response(Bun.file(`${root}dist/llms.txt`))
+      return new Response(Bun.file(`${root}dist/safe-sync.html`), { headers: { 'content-type': 'text/html' } })
+    } })
     console.log(`serving on http://localhost:${server.port}`)
   }
 }
