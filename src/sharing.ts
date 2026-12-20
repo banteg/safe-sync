@@ -40,6 +40,23 @@ export function encodeSigs(b: Batch, proofs: Proof[], maxBytes = Infinity): stri
   return base64url(out)
 }
 
+/** Crossing the message limit switches the signature format. Saving a few batch bytes can bring
+ * back more row numbers than they saved. Compare complete one-click URLs at that boundary. */
+export function signedBatchUrl(prefix: string, batch: Batch, proofs: Proof[], encoded: string, alternate: string): string {
+  if (!proofs.length) return prefix + encoded
+  const withProofs = (body: string) => {
+    // Reserve the whole page URL, fragment and dot before counting unpadded base64url bytes.
+    const budget = Math.floor((MAX_MESSAGE - prefix.length - body.length - 1) * 3 / 4)
+    return `${prefix}${body}.${encodeSigs(batch, proofs, budget)}`
+  }
+  const url = withProofs(encoded)
+  if (alternate && url.length <= MAX_MESSAGE && url.length + alternate.length - encoded.length > MAX_MESSAGE) {
+    const other = withProofs(alternate)
+    if (other.length < url.length) return other
+  }
+  return url
+}
+
 async function decodeSigs(s: string, rows: number): Promise<{ k: Hex; s: [number, Hex][] }> {
   if (s.length > MAX_SIG_PART) throw new Error('Not readable')
   const bytes = unbase64url(s, MAX_SIG_PART)

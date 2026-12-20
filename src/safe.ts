@@ -1286,13 +1286,14 @@ function canOptimize(txs: Tx[]) {
 
 /** Compare raw DEFLATE streams, not uncompressed sizes. Unpadded base64url preserves that order.
  * Pin the encoders and break ties by trial order. Browser CompressionStream output varies by engine. */
-export async function encodeBatch(b: Batch): Promise<string> {
+function compressBatch(b: Batch) {
   validateBatch(b)
   const header = batchHeader(b), { bytes, replaced } = batchBytes(header, b.txs, 'shared')
   if (bytes.length > MAX_LINK) throw new Error('Too long')
   const compress = (input: Uint8Array, level: 6 | 9, windowBits = 15) =>
     deflateRaw(input, { level, windowBits, memLevel: 8, strategy: 0 })
-  let best: Uint8Array = compress(bytes, 6)
+  const baseline = compress(bytes, 6)
+  let best: Uint8Array = baseline
   if (bytes.length <= TRIAL_BYTES && canOptimize(b.txs)) {
     const consider = (s: Uint8Array) => { if (s.length < best.length) best = s }
     consider(compress(bytes, 9))
@@ -1309,21 +1310,37 @@ export async function encodeBatch(b: Batch): Promise<string> {
   }
   const packed = base64url(best)
   if (packed.length > MAX_LINK) throw new Error('Too long')
-  return packed
+  return { packed, baseline }
 }
 
-/** Check the exact signing identity and the execution search time before sharing. An already reviewed,
- * clean v3 link is a valid fallback even if it was made by a better encoder or is too large to optimize. */
-export async function encodeReviewedBatch(batch: Batch, original?: string): Promise<string> {
-  if (original && !canOptimize(batch.txs)) return original
-  try {
-    const encoded = await encodeBatch(batch)
-    if (original && encoded.length >= original.length) return original
+export async function encodeBatch(b: Batch): Promise<string> {
+  return compressBatch(b).packed
+}
+
+/** The reviewed batch can have two useful encodings at the message limit. A longer batch can qualify
+ * for shorter signatures. Never change a protected batch and never forward unreviewed sender data.
+ * Only pass original for an already decoded, clean v3 batch. */
+export async function encodeReviewedBatch(batch: Batch, original?: string, messageLimit = 0) {
+  const checked = async (encoded: string) => {
     const back = await decodeBatch(encoded)
     if (back.created !== batch.created || batchKey(back) !== batchKey(batch)) throw new Error('The link does not match the reviewed transactions')
     return encoded
+  }
+  if (original && !canOptimize(batch.txs)) return { encoded: original, alternate: '' }
+  try {
+    const { packed, baseline } = compressBatch(batch)
+    const encoded = original && original.length <= packed.length ? original : await checked(packed)
+    let alternate = ''
+    if (batch.signing === 'link' && messageLimit) {
+      if (original && original.length > encoded.length && original.length < messageLimit) alternate = original
+      else {
+        const size = Math.ceil(baseline.length * 4 / 3)
+        if (size > encoded.length && size < messageLimit) alternate = await checked(base64url(baseline)).catch(() => '')
+      }
+    }
+    return { encoded, alternate }
   } catch (e) {
-    if (original) return original
+    if (original) return { encoded: original, alternate: '' }
     throw e
   }
 }

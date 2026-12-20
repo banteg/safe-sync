@@ -18,7 +18,7 @@ import {
 } from './safe'
 import * as svc from './service'
 import {
-  approvals, approveData, approvedSig, encodeSigs, fileText, rawSignatureText, findSigned, keepOwners, MAX_FILE, MAX_MESSAGE, MAX_SIGS, mergeSigs, readFile, signaturesFor, type Held, type Merge, type SignedItem,
+  approvals, approveData, approvedSig, encodeSigs, fileText, rawSignatureText, findSigned, keepOwners, MAX_FILE, MAX_MESSAGE, MAX_SIGS, mergeSigs, readFile, signaturesFor, signedBatchUrl, type Held, type Merge, type SignedItem,
 } from './sharing'
 import * as verified from './verified'
 import { createAccess, openLink, openProof, PRIVATE, privateProofBudget, proofSlot, readAccess, sealLink, sealProof, type Access } from './private'
@@ -137,7 +137,7 @@ const S = {
   walletError: '', connecting: false,
   lines: '', sourceNote: '', loadingSource: false, importLink: '', protectedSource: false,
   preparing: false, prepared: [] as Prep[], errors: [] as string[], names: {} as Record<string, Address>, link: '',
-  linkId: '', linkError: '', dropping: false, linkAccess: undefined as Access | undefined, linkFingerprint: '',
+  linkId: '', linkError: '', dropping: false, linkAccess: undefined as Access | undefined, linkFingerprint: '', linkAlternate: '',
   pending: null as Pending | null, privatePage: undefined as PrivatePage | undefined, allowLookup: false, rejectedProofs: false,
   showCode: false, showFingerprint: false, showSigners: false,
   // The field that takes signatures sent by someone else is open.
@@ -147,7 +147,7 @@ const S = {
   toSend: false,
   // Toggle Raw or Decoded. Long lists start fully expanded for signers.
   raw: false, toggledCalls: new Set<number>(),
-  batch: null as Batch | null, encoded: '', originalEncoding: '', id: '', rows: [] as Row[], loadError: '', pasted: '',
+  batch: null as Batch | null, encoded: '', alternate: '', id: '', rows: [] as Row[], loadError: '', pasted: '',
   // A link batch: whether the address bar holds every signature here ('behind': too long for it), whether it's updated yet
   // (not before the signatures it was opened with are merged), merges under way, and what the last one did.
   bar: 'ok' as 'ok' | 'behind', urlReady: false, urlLength: 0, merging: 0, mergeNote: '', mergeError: false, mergeAdded: 0,
@@ -951,17 +951,17 @@ async function linkNow() {
   const signing = S.d.signing === 'service' ? {} : { signing: S.d.signing } // in the link's header, which decides
   const batch = reviewBatch({ title: '', created: Date.now(), txs, labels: {}, src: null, ...signing })
   const protect = S.d.protect === true
-  const encoded = await encodeReviewedBatch(batch), fingerprint = batchKey(batch)
+  const { encoded, alternate } = await encodeReviewedBatch(batch, undefined, protect ? 0 : MAX_MESSAGE)
   const access = batch.signing === 'link' && protect ? await createAccess(encoded) : undefined
   const fragment = access ? await sealLink(access, encoded) : encoded
-  return { link: `${base()}#${fragment}`, id: batchId(batch), access, fingerprint }
+  return { link: `${base()}#${fragment}`, id: batchId(batch), access, alternate, fingerprint: batchKey(batch) }
 }
 // Prepare one link for both sharing and opening. A change (including a nonce choice) supersedes an encode in flight.
 let linkRevision = 0
 function clearLink() {
   linkRevision++
   S.link = ''; S.linkId = ''; S.linkError = ''; S.copied = S.manualCopy = ''
-  S.linkAccess = undefined; S.linkFingerprint = ''; S.showCode = false
+  S.linkAccess = undefined; S.linkFingerprint = S.linkAlternate = ''; S.showCode = false
 }
 async function buildLink() {
   if (S.preparing || !S.prepared.some(p => prepKind(p) === 'ready') || S.prepared.some(p => prepKind(p) === 'loading')) return
@@ -971,9 +971,9 @@ async function buildLink() {
   }
   const revision = ++linkRevision
   try {
-    const { link, id, access, fingerprint } = await linkNow()
+    const { link, id, access, fingerprint, alternate } = await linkNow()
     if (revision !== linkRevision) return
-    S.link = link; S.linkId = id; S.linkAccess = access; S.linkFingerprint = fingerprint
+    S.link = link; S.linkId = id; S.linkAccess = access; S.linkFingerprint = fingerprint; S.linkAlternate = alternate
   } catch (e) {
     if (revision !== linkRevision) return
     S.linkError = msg(e)
@@ -1131,7 +1131,7 @@ async function openBatch(fragment: string, from: 'link' | 'file' = 'link', crede
   const previous = document.querySelector<HTMLInputElement>('#batch-credential')
   if (previous) previous.value = ''
   S.mode = 'batch'; S.batch = null; S.rows = []; S.pending = null; S.privatePage = undefined; S.rejectedProofs = false
-  S.errors = []; S.loadError = ''; S.encoded = S.originalEncoding = ''; S.id = ''; S.current = null; S.urlReady = false
+  S.errors = []; S.loadError = ''; S.encoded = S.alternate = ''; S.id = ''; S.current = null; S.urlReady = false
   S.viewing = null; S.pasted = ''; S.manualCopy = ''; S.allowLookup = S.showCode = false
   S.showFingerprint = S.showSigners = false; S.menu = false
   const own = from === 'link' && S.link === `${base()}#${fragment}`
@@ -1150,13 +1150,12 @@ async function openBatch(fragment: string, from: 'link' | 'file' = 'link', crede
     // Access codes bind the original bytes. Our own link was already optimized at Review.
     // For other links, always strip sender-supplied presentation and draft data before sharing.
     const hasExtras = legacy || decoded.title || decoded.src !== null || Object.keys(decoded.labels).length
-    const encoded = access || own ? given : await encodeReviewedBatch(batch, hasExtras ? undefined : given)
+    const { encoded, alternate } = access || own ? { encoded: given, alternate: access ? '' : S.linkAlternate }
+      : await encodeReviewedBatch(batch, hasExtras ? undefined : given, MAX_MESSAGE)
     if (!current()) return
     if (access) S.privatePage = { access, fragment, sigs: signed, revision: 0 }
     activeFile = from !== 'file' && !location.hash && typeof history.state?.file === 'string' ? history.state.file : undefined
-    S.batch = batch; S.encoded = encoded; S.id = batchId(batch); S.mode = 'batch'; S.loadError = ''; S.notice = ''
-    // Keep both choices only for a plain batch that could fit with compact signatures.
-    if (mode === 'link' && !hasExtras && encoded !== given && given.length < MAX_MESSAGE) S.originalEncoding = given
+    S.batch = batch; S.encoded = encoded; S.alternate = alternate; S.id = batchId(batch); S.mode = 'batch'; S.loadError = ''; S.notice = ''
     S.bar = 'ok'; S.urlReady = false; S.mergeNote = ''; S.mergeError = false; S.mergeAdded = 0; S.pasted = ''; S.adding = false; S.toSend = store.get(unsentKey(), false); S.manualCopy = S.copied = ''; S.viewing = null; S.toggledCalls.clear(); shown = my; lastRead = Date.now()
     verified.beginReview()
     S.rows = batch.txs.map((tx, index) => {
@@ -1350,21 +1349,7 @@ const proofs = (rows: Row[]) => rows.flatMap((r, i) => Object.values(r.sigs).map
 /** The link for the reviewed batch and every signature, the same in any browser. */
 function signedUrl(): string {
   if (S.privatePage) return `${base()}#${S.privatePage.fragment}`
-  const all = proofs(S.rows), prefix = `${base()}#`
-  if (!all.length) return prefix + S.encoded
-  const withProofs = (encoded: string) => {
-    // Reserve the whole page URL, fragment and dot before counting unpadded base64url bytes.
-    const budget = Math.floor((MAX_MESSAGE - prefix.length - encoded.length - 1) * 3 / 4)
-    return `${prefix}${encoded}.${encodeSigs(S.batch!, all, budget)}`
-  }
-  const url = withProofs(S.encoded)
-  // Crossing the message limit switches the signature format. A few saved batch bytes can
-  // bring back more row numbers than they saved. Compare complete URLs at that boundary.
-  if (S.originalEncoding && url.length <= MAX_MESSAGE && url.length + S.originalEncoding.length - S.encoded.length > MAX_MESSAGE) {
-    const original = withProofs(S.originalEncoding)
-    if (original.length < url.length) return original
-  }
-  return url
+  return signedBatchUrl(`${base()}#`, S.batch!, proofs(S.rows), S.encoded, S.alternate)
 }
 const shareReady = () => onPage() && S.urlReady && !S.merging && !S.privatePage?.saving && !S.privatePage?.error
 /**
@@ -4429,7 +4414,7 @@ function route() {
   if (S.mode === 'batch') {
     opened++; stop()
     S.privatePage = undefined; S.pending = null; S.batch = null; S.rows = []; S.showCode = false
-    S.encoded = S.originalEncoding = ''; S.pasted = ''; S.copied = S.manualCopy = ''; S.allowLookup = false
+    S.encoded = S.alternate = ''; S.pasted = ''; S.copied = S.manualCopy = ''; S.allowLookup = false
   }
   if (h.startsWith('draft/')) return openDraft(parseDraftPath(h), true)
   if (h.startsWith('proposers')) return void openProposers(h)

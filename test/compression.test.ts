@@ -4,7 +4,8 @@ import { inflateRawSync } from 'node:zlib'
 import { deflateSync } from 'fflate'
 import { deflateRaw } from 'pako'
 import { concat, encodeFunctionData, getAddress, keccak256, pad, parseAbi, toHex, type Address, type Hex } from 'viem'
-import { base64url, batchKey, decodeBatch, encodeBatch, encodeReviewedBatch, packMultiSend, reviewBatch, safeTxHash, type Tx } from '../src/safe'
+import { base64url, batchKey, decodeBatch, encodeBatch, encodeReviewedBatch, packMultiSend, reviewBatch, SAFE_ABI, safeTxHash, type Tx } from '../src/safe'
+import { encodeSigs, MAX_MESSAGE, signedBatchUrl, signaturesFor } from '../src/sharing'
 
 const address = (i: number) => getAddress(keccak256(toHex('test account ' + i)).slice(0, 42))
 const safe = address(1), token = address(2), multi = '0x40A2aCCbd92BCA938b02010E17A5b8929b49130D'
@@ -37,9 +38,14 @@ test('v3 compression is deterministic across calldata shapes and preserves every
   const previous = [71, 98, 2731, 2352, 2438, 1184, 496, 99]
   const links = []
   for (const [i, b] of samples.entries()) {
-    const encoded = await encodeReviewedBatch(b), back = await decodeBatch(encoded)
+    const { encoded, alternate } = await encodeReviewedBatch(b, undefined, 4096), back = await decodeBatch(encoded)
     expect(raw(encoded)[0]).toBe(3)
     expect(encoded.length).toBeLessThanOrEqual(previous[i])
+    if (encoded.length < previous[i]) {
+      expect(alternate).toHaveLength(previous[i])
+      expect(await decodeBatch(alternate)).toEqual(b)
+      expect(await encodeReviewedBatch(b, encoded, 4096)).toEqual({ encoded, alternate })
+    } else expect(alternate).toBe('')
     expect(back).toEqual(b)
     expect(back.txs.map(safeTxHash)).toEqual(b.txs.map(safeTxHash))
     expect(batchKey(back)).toBe(batchKey(b))
@@ -55,13 +61,36 @@ test('a shorter existing v3 encoding survives re-sharing', async () => {
   const shorter = base64url(deflateSync(raw(current), { level: 1, mem: 0 }))
   expect(shorter.length).toBeLessThan(current.length)
   expect(await decodeBatch(shorter)).toEqual(transfers)
-  expect(await encodeReviewedBatch(transfers, shorter)).toBe(shorter)
+  expect((await encodeReviewedBatch(transfers, shorter)).encoded).toBe(shorter)
+})
+
+test('a fresh batch and every re-share use the shorter complete URL at the signature format boundary', async () => {
+  const tx = send(Array.from({ length: 100 }, (_, i) => call(encodeFunctionData({
+    abi: SAFE_ABI, functionName: 'changeThreshold', args: [BigInt(i % 9 + 1)],
+  }), safe)))
+  const b = batch(Array.from({ length: 14 }, (_, i) => ({ ...tx, chainId: i + 1 })))
+  const { encoded, alternate } = await encodeReviewedBatch(b, undefined, MAX_MESSAGE)
+  // Mock signature bytes suffice for measuring both envelopes. Browser tests use 42 actual signatures.
+  const proofs = b.txs.flatMap((_, i) => [7, 8, 9].map(n => ({ i, owner: address(n), sig: concat([blob(i), blob(n), '0x1b']) })))
+  const indexed = encodeSigs(b, proofs), compact = encodeSigs(b, proofs, 35 + 65 * proofs.length)
+  const prefix = 'https://example.org/'.padEnd(MAX_MESSAGE - encoded.length - indexed.length - 2, 'x') + '#'
+  expect(prefix + encoded + '.' + indexed).toHaveLength(MAX_MESSAGE)
+  const expected = prefix + alternate + '.' + compact
+  expect(expected.length).toBeLessThan(MAX_MESSAGE)
+  expect(await signaturesFor(b, { batch: alternate, sigs: compact })).toEqual(await signaturesFor(b, { batch: encoded, sigs: indexed }))
+  for (const original of [undefined, encoded, alternate]) {
+    const choices = await encodeReviewedBatch(b, original, MAX_MESSAGE)
+    expect(choices).toEqual({ encoded, alternate })
+    expect(signedBatchUrl(prefix, b, proofs, choices.encoded, choices.alternate)).toBe(expected)
+    expect(signedBatchUrl(prefix, b, [], choices.encoded, choices.alternate)).toBe(prefix + encoded)
+  }
 })
 
 test('large batches keep their full size allowance and use the fixed single-pass encoder', async () => {
   const b = batch([{ ...base, data: `0x12345678${'ab'.repeat(65536)}` }])
-  const encoded = await encodeReviewedBatch(b)
+  const { encoded, alternate } = await encodeReviewedBatch(b, undefined, 4096)
+  expect(alternate).toBe('')
   expect(encoded).toBe(base64url(deflateRaw(raw(encoded), { level: 6 })))
   expect(await decodeBatch(encoded)).toEqual(b)
-  expect(await encodeReviewedBatch(b, encoded)).toBe(encoded)
+  expect((await encodeReviewedBatch(b, encoded)).encoded).toBe(encoded)
 })
