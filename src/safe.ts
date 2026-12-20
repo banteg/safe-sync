@@ -397,11 +397,23 @@ async function readState(c: RpcClient, safe: Address): Promise<SafeState> {
   return { version, owners, threshold: Number(threshold), nonce: Number(nonce) }
 }
 
+// Empty calldata results often arrive before eth_getCode. Wait for the more useful
+// "No contract" diagnosis on failure without serializing a successful read.
+async function withSafeCode<T>(c: RpcClient, safe: Address, read: () => Promise<T>): Promise<T> {
+  const code = checkCode(c, safe)
+  try {
+    const [, result] = await Promise.all([code, read()])
+    return result
+  } catch (error) {
+    await code
+    throw error
+  }
+}
+
 /** For a known target, do all the checks together. No state is reused between reads. */
 export async function readSafe(chainId: number, safe: Address): Promise<SafeState> {
   const c = client(chainId)
-  const [, state] = await Promise.all([checkCode(c, safe), readState(c, safe)])
-  return state
+  return withSafeCode(c, safe, () => readState(c, safe))
 }
 
 // Each execTransaction emits one of these and uses the next nonce. txHash is the safeTxHash: indexed in some Safe
@@ -459,32 +471,52 @@ export async function executedAt(chainId: number, safe: Address, nonce: number, 
 
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
 
-// Most networks have no contract here. Only read state after a positive code probe, on the same
-// endpoint. Give the fallback time within the scan budget and actually stop outstanding requests.
+// Stagger the probes, keeping a slow primary alive until a fallback answers or the
+// entire chain's budget expires. Never combine a code probe and state from different RPCs.
 async function discover(chainId: number, safe: Address, timeoutMs: number, signal?: AbortSignal): Promise<SafeState> {
   const chain = chainOf(chainId)
   if (!chain) throw new Error(`No RPC for chain ${chainId}; add one in Settings`)
-  const end = performance.now() + timeoutMs
-  for (const [i, url] of chain.rpcs.entries()) {
-    if (signal?.aborted) throw new Error('Cancelled')
-    const controller = new AbortController(), abort = () => controller.abort()
-    signal?.addEventListener('abort', abort)
-    const remaining = chain.rpcs.length - i
-    const timer = setTimeout(abort, Math.max(0, (end - performance.now()) / remaining))
-    try {
-      const c = rpcClient(chainId, http(url, { retryCount: 0, timeout: 0, fetchOptions: { ...rpcFetch, signal: controller.signal } }))
-      await checkCode(c, safe)
-      return await readState(c, safe)
-    } catch (e) {
-      if (signal?.aborted) throw new Error('Cancelled')
-      if (!controller.signal.aborted && (remaining === 1 || notHere(e) || isStale(msg(e)))) throw e
-    } finally {
-      clearTimeout(timer)
-      signal?.removeEventListener('abort', abort)
-      abort()
-    }
+  if (signal?.aborted) throw new Error('Cancelled')
+  const { rpcs } = chain
+  const stop = new AbortController(), cancel = () => stop.abort(new Error('Cancelled'))
+  signal?.addEventListener('abort', cancel)
+  const deadline = setTimeout(() => stop.abort(new Error('timed out')), timeoutMs)
+  let next: ReturnType<typeof setTimeout> | undefined
+  const probe = async (url: string) => {
+    const c = rpcClient(chainId, http(url, {
+      retryCount: rpcs.length === 1 ? 1 : 0, timeout: 0,
+      fetchOptions: { ...rpcFetch, signal: stop.signal },
+      // A Retry-After delay can outlast the scan.
+      onFetchRequest: () => stop.signal.throwIfAborted(),
+    }))
+    await checkCode(c, safe)
+    return readState(c, safe)
   }
-  throw new Error('timed out')
+  try {
+    return await new Promise<SafeState>((resolve, reject) => {
+      let i = 0, pending = 0
+      stop.signal.addEventListener('abort', () => reject(stop.signal.reason), { once: true })
+      function start() {
+        clearTimeout(next)
+        if (stop.signal.aborted) return
+        pending++
+        probe(rpcs[i++]).then(resolve, e => {
+          if (stop.signal.aborted) return
+          pending--
+          if (notHere(e) || isStale(msg(e))) reject(e)
+          else if (i < rpcs.length) start()
+          else if (!pending) reject(e)
+        })
+        if (i < rpcs.length) next = setTimeout(start, timeoutMs / rpcs.length)
+      }
+      start()
+    })
+  } finally {
+    clearTimeout(next)
+    clearTimeout(deadline)
+    signal?.removeEventListener('abort', cancel)
+    stop.abort()
+  }
 }
 
 export type Found = { chainId: number; safe: Address; state?: SafeState; error?: string }
@@ -691,10 +723,10 @@ export async function checkedSafe(tx: Tx, expected: Hex): Promise<SafeState> {
   checkOperation(tx)
   if (safeTxHash(tx) !== expected) throw new UnsafeTransaction('The transaction changed after review')
   const c = client(tx.chainId)
-  const [st, id, hash, code] = await Promise.all([
-    readSafe(tx.chainId, tx.safe), c.getChainId(), onchainHash(tx),
+  const [st, id, hash, code] = await withSafeCode(c, tx.safe, () => Promise.all([
+    readState(c, tx.safe), c.getChainId(), onchainHash(tx),
     tx.operation === 1 ? c.getCode({ address: tx.to }) : undefined,
-  ])
+  ]))
   if (id !== tx.chainId) throw new UnsafeTransaction('The RPC is on a different chain')
   if (!VERSIONS.includes(st.version)) throw new UnsafeTransaction('Unsupported Safe version')
   if (hash !== expected) throw new UnsafeTransaction(`Hash mismatch: the Safe computes ${hash}`)

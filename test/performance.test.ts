@@ -65,6 +65,59 @@ test('changing a Safe cancels its outstanding discovery work, including the fall
   expect([requested, aborted]).toEqual([1, 1])
 })
 
+test('a slow working primary can still finish after the fallback fails', async () => {
+  const primary = new URL(CHAINS.find(c => c.id === 130)!.rpcs[0]).host
+  let release!: () => void
+  const waiting = new Promise<void>(resolve => { release = resolve })
+  const hosts: string[] = []
+  intercept(async (url, init) => {
+    hosts.push(url.host)
+    if (url.host !== primary) {
+      setTimeout(release, 10)
+      return new Response(null, { status: 503 })
+    }
+    await waiting
+    init.signal!.throwIfAborted()
+    return rpc(init)
+  })
+  expect(await findSafe(safe, 400, [130])).toEqual([{ chainId: 130, safe, state }])
+  expect(hosts.filter(h => h === primary)).toHaveLength(6)
+  expect(hosts.filter(h => h !== primary)).toHaveLength(1)
+})
+
+test('discovery retries a rate-limited single RPC once, within the overall deadline', async () => {
+  config.rpc[chainId] = 'https://rpc.invalid'
+  let probes = 0
+  intercept((_, init) => {
+    if (JSON.parse(String(init.body)).method === 'eth_getCode' && ++probes === 1)
+      return new Response(null, { status: 429 })
+    return rpc(init)
+  })
+  expect(await findSafe(safe, 800, [chainId])).toEqual([{ chainId, safe, state }])
+  expect(probes).toBe(2)
+
+  probes = 0
+  intercept(() => { probes++; return new Response(null, { status: 429 }) })
+  expect(await findSafe(safe, 40, [chainId])).toEqual([{ chainId, safe, error: 'timed out' }])
+  await Bun.sleep(170)
+  expect(probes).toBe(1)
+})
+
+test('an empty result cannot obscure a delayed missing-contract diagnosis, including during a hash check', async () => {
+  config.rpc[chainId] = 'https://rpc.invalid'
+  const tx: Tx = { chainId, safe, nonce: 7, to: target, value: '0', operation: 0, data: '0x' }
+  let codeReads = 0
+  intercept(async (_, init) => {
+    const { method, id } = JSON.parse(String(init.body))
+    if (method === 'eth_getCode') { codeReads++; await Bun.sleep(15) }
+    if (method === 'eth_getBlockByNumber') return rpc(init)
+    return Response.json({ jsonrpc: '2.0', id, result: method === 'eth_chainId' ? toHex(chainId) : '0x' })
+  })
+  await expect(readSafe(chainId, safe)).rejects.toThrow('No contract at this address')
+  await expect(checkedSafe(tx, safeTxHash(tx))).rejects.toThrow('No contract at this address')
+  expect(codeReads).toBe(2)
+})
+
 test('known Safes read the head, code and state together, with a fresh set for each decision', async () => {
   config.rpc[chainId] = 'https://rpc.invalid'
   const methods: string[] = []
