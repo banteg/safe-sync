@@ -1720,12 +1720,13 @@ test.skipIf(!enabled)('a full Telegram message fits all 42 approvals, one more c
   expect(await signaturesFor(b, readFile(fileText(text)))).toEqual(await signaturesFor(b, { sigs: indexed }))
   await receiver.go(text)
   await receiver.until("document.querySelector('.signature-counts')?.textContent === '3 signers' && document.querySelectorAll('.count.full').length === 14", 'all approvals recovered')
-  // A background tab can defer the media-query change until it becomes visible.
-  await sender.cdp('Page.bringToFront')
   await sender.go(url(MAX_MESSAGE + 1))
   await sender.until(`document.querySelector('button[aria-label="Save signed file"]:not(:disabled)')`, 'the oversized file')
   expect(await sender.js(`return !!document.querySelector('button[aria-label="Copy signed link"]')`)).toBe(false)
   await sender.cdp('Emulation.setDeviceMetricsOverride', { width: 320, height: 780, deviceScaleFactor: 1, mobile: true })
+  // Headless Chrome can keep this window hidden behind the receiver even when focused.
+  // Request one frame so it delivers the resize and media-query events.
+  await sender.cdp('Page.captureScreenshot', { clip: { x: 0, y: 0, width: 1, height: 1, scale: 1 } })
   await sender.until(sender.button('Save file with signatures'), 'the compact file action')
   expect(await sender.js(`return [...document.querySelectorAll('.flow-buttons button')].map(b => [b.innerText, b.offsetHeight])`))
     .toEqual([['Connect', 44], ['Save file', 44]])
