@@ -898,6 +898,10 @@ span.choice-label, .field-name { display: inline-flex; align-items: center; font
 .batch .review-jump .icon, .verify-toggle[aria-expanded=true] { color: var(--accent); }
 .batch .review-jump:hover:enabled { color: var(--hover); background: transparent; }
 .card.review-calls { scroll-margin-top: 12px; }
+.card.review-calls .calls-title { gap: 4px 8px; }
+@media (max-width: 680px) {
+  .card.review-calls .calls-title:not(:has(.simulate)) .text-btn { order: 1; }
+}
 /* Use the same two rows for the title and source on the left, and the controls on the right. */
 .review-calls:has(.simulate) {
   grid-template-columns: max-content minmax(0, 1fr) auto; align-items: center;
