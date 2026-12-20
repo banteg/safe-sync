@@ -2081,8 +2081,8 @@ const SELECTOR_TIP = "Not decoded: no verified ABI explains these exact bytes. C
 
 // ---- verified contracts (Sourcify)
 
-/** Decode with the verified ABI available for this chain and target. */
-const lookupAllowed = () => S.allowLookup || (S.mode === 'batch' ? S.batch?.signing : S.d.signing) !== 'link'
+// A link draft can still be protected at Review. Once opened, only access-code batches need consent.
+const lookupAllowed = () => S.allowLookup || (S.mode === 'batch' ? !S.privatePage : S.d.signing !== 'link')
 const targetOf = (s: Step, tx: Tx): Address => s.target === 'self' ? tx.safe : s.target
 // A transaction's payload is fixed once it reaches Review. A nonce change creates a new tx.
 // Wallet, signature and network progress mustn't unpack every MultiSend and re-decode every ABI.
@@ -2102,7 +2102,7 @@ function reviewOf(tx: Tx) {
       requested.add(key)
     }
     if (!allowed && s.look && s.look.state !== 'final') {
-      s.look = { state: 'final', why: 'No cached ABI for this call. Private contract lookups are off.' }
+      s.look = { state: 'deferred', why: 'No cached ABI for this call. Choose Decode with Sourcify to look it up.' }
     }
   }
   // Group only identical signed operations. A direct CALL must never look like a wrapped batch.
@@ -2190,7 +2190,7 @@ function steps(tx: Tx, labels: Record<string, string>, retryInDetails = false) {
   const { list } = reviewOf(tx)
   const c: ArgCtx = { safe: tx.safe, labels, full: true }
   return html`<ol class="steps">${list.map((s, n) => html`<li>
-    ${s.raw ? html`${decoding(s) ? busyLine('Decoding…') : html`<b class="bad" data-tip=${SELECTOR_TIP}>Not decoded</b>`} <span class="muted">selector</span> <span class="mono">${s.raw.slice(0, 10)}</span>` : html`<span class="fn">${s.fn}</span>`}
+    ${s.raw ? html`${decoding(s) ? busyLine('Decoding…') : html`<b class=${s.look?.state === 'deferred' ? 'muted' : 'bad'} data-tip=${s.look?.why ?? SELECTOR_TIP}>Not decoded</b>`} <span class="muted">selector</span> <span class="mono">${s.raw.slice(0, 10)}</span>` : html`<span class="fn">${s.fn}</span>`}
     <span class="muted">on</span> <b>${s.target === 'self' ? 'this Safe' : argView({ type: 'address' }, s.target, c)}</b>
     ${s.op === 1 ? html`<span class="bad"> DELEGATECALL</span>` : nothing}
     ${s.value ? html` <span class="muted">with</span> ${s.value.toString()} wei` : nothing}
@@ -2221,6 +2221,7 @@ function callSummary(s: Step, labels: Record<string, string>, safe: Address) {
   const c: ArgCtx = { safe, labels }
   const call = s.raw
     ? html`${decoding(s) ? busyLine(s.op === 1 ? 'Decoding delegatecall…' : 'Decoding…')
+      : s.look?.state === 'deferred' ? html`<b class=${s.op === 1 ? 'bad' : 'muted'} data-tip=${s.look.why}>${s.op === 1 ? 'Delegatecall · not decoded' : 'Not decoded'}</b>`
       : html`<b class=${s.look?.state === 'error' ? 'warn' : 'bad undecoded'} data-tip=${s.look?.why ?? SELECTOR_TIP}>${s.op === 1 ? 'Unknown delegatecall' : 'Unknown call'}</b>`}
       <span class="muted">selector</span> ${s.raw.slice(0, 10)}<span class="muted">, ${(s.raw.length - 2) / 2} bytes</span>${copyButton(s.raw, 'Copy bytes')}
       ${s.raw.length > 10 && !decoding(s) ? html`<div class="unknown-bytes mono wrap">${s.raw}</div>` : nothing}`
@@ -2305,7 +2306,7 @@ function reviewContent(txs: Tx[], labels: Record<string, string>, reviewed: Retu
   return html`<div class="review-calls">
     <div class="title-row">
       <h2>Contract calls</h2>
-      ${!lookupAllowed() && [...groups.values()].some(g => g.list.some(s => s.raw && s.raw.length >= 10)) ? lookupChoice() : nothing}
+      ${[...groups.values()].some(g => g.list.some(s => s.look?.state === 'deferred')) ? lookupChoice() : nothing}
       <span class="segs mini" role="group" aria-label="Show calls as">${view(false, 'Decoded')}${view(true, 'Raw')}</span>
     </div>
     <div class="small muted wrap">From ${safes.size === 1 ? 'Safe' : 'Safes'} ${[...safes].map(a => tapAddr(a, {}, true))}</div>

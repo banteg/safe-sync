@@ -58,7 +58,6 @@ try {
     for (let run = 1; run <= runs; run++) {
       const p = await browser.page()
       await p.go(url)
-      await p.click('Decode with Sourcify')
       await p.until('window.result', 'the verified calls and every signature count', 120_000)
       const result = await p.js(`
         const times = []

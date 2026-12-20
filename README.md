@@ -162,8 +162,8 @@ The app accepts ordinary calls and zero-value delegatecalls to supported MultiSe
 It checks their runtime code against [Safe deployments](https://github.com/safe-global/safe-deployments)
 and requires ordinary calls with explicit nonzero targets inside the batch.
 
-For **Private via URL**, the browser uses fresh cached ABIs automatically. Choose **Decode with
-Sourcify** to look up missing details. Other modes look up verified ABIs automatically.
+Ordinary signing links automatically look up verified ABIs. Access-code links and **Private via URL**
+drafts use fresh cached ABIs until you choose **Decode with Sourcify** to look up missing details.
 [Sourcify](https://sourcify.dev) receives the chain, contract address and requested
 fields. Decoding happens locally. The app checks the function encoding against the original bytes,
 identifies proxy implementations and shows undecoded bytes. **View verified source** fetches source
