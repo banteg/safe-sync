@@ -43,7 +43,7 @@
 .fingerprint .icon { color: var(--muted); }
 .batch-meta .ok { color: var(--good); background: var(--active); }
 .batch-meta .failed { color: var(--bad); }
-.review-calls { display: grid; gap: 8px; }
+.review-calls { --number-width: 24px; --call-gap: 10px; display: grid; gap: 8px; }
 .review-card .review-calls { border-top: 1px solid var(--line); padding-top: var(--gap); }
 .change { display: grid; gap: 6px; padding: 9px 12px; border-radius: var(--control); background: var(--soft); border: 1px solid var(--line); }
 .calls-head { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 10px; font-size: 12.5px; }
@@ -55,10 +55,10 @@
 .target-safe + .chips { min-height: 24px; }
 .targets .chips { gap: 4px; }
 .calls-head .mono { font-size: 12px; }
-.calls { margin: 0; padding: 0; list-style: none; display: grid; gap: 4px; font: 12.5px/1.55 var(--mono); letter-spacing: -.02em; }
-.calls li { display: flex; align-items: baseline; gap: 10px; }
-.calls .n { flex: none; min-width: 24px; color: var(--dim); font-size: 12px; text-align: left; user-select: none; border-right: 1px solid var(--edge); }
-.review-calls:has(.calls .n) .calls.single { padding-left: 34px; }
+.calls, .inner-calls { margin: 0; padding: 0; list-style: none; display: grid; gap: 8px; font: 12.5px/1.55 var(--mono); letter-spacing: -.02em; }
+.calls li { display: flex; align-items: baseline; gap: var(--call-gap); }
+.calls .n { flex: none; min-width: var(--number-width); color: var(--dim); font-size: 12px; text-align: right; padding-right: calc(var(--call-gap) - 2px); user-select: none; border-right: 1px solid var(--edge); }
+.review-calls:has(.calls > li > .n) .calls.single { padding-left: calc(var(--number-width) + var(--call-gap)); }
 .calls .call { flex: 1; }
 .calls .mono, .calls .fn { font-size: inherit; }
 .calls .on { color: var(--muted); font-size: 12px; }
@@ -66,6 +66,24 @@
 .calls button.ghost:not(.copy), .actions-detail button.ghost:not(.copy) { font: 520 12px var(--mono); padding: 3px 6px; min-height: 25px; color: var(--accent); }
 .fn { font: 600 13px/1.55 var(--mono); color: var(--function); }
 .verified { display: inline; color: var(--good); font-weight: 700; margin-left: 6px; cursor: help; }
+.inner-calls { margin: 6px 0 2px 7px; padding-left: 10px; border-left: 1px solid var(--edge); }
+.inner-calls .n { border-color: transparent; }
+.fold { max-width: 100%; min-height: 0; padding: 0; gap: 4px; align-items: baseline; border: 0; box-shadow: none; background: transparent; font: inherit; letter-spacing: inherit; color: var(--muted); }
+.fold:hover:enabled { color: var(--fg); background: var(--chip); }
+.fold .icon { align-self: center; width: 14px; height: 14px; }
+.fold[aria-expanded=true] > .icon { transform: rotate(90deg); }
+/* Center the caret over the number's divider so every function starts in the same column. */
+.calls li:has(> .call > .call-line > .call-toggle:first-child) > .n { border-color: transparent; }
+.n + .call > .call-line > .call-toggle:first-child { margin-left: calc(-7px - var(--call-gap)); gap: calc(var(--call-gap) - 7px); }
+.fold-status.warn { display: inline-flex; align-items: baseline; gap: 3px; margin-left: 4px; font-weight: 600; }
+.fold[aria-expanded=true] .fold-status,
+.call-line:has(> .call-toggle[aria-expanded=false]) ~ .inner-calls,
+.call-line:has(> .call-toggle[aria-expanded=false] .fold-status) > .verified,
+.bytes-toggle[aria-expanded=false] ~ .unknown-bytes { display: none; }
+.steps .steps { margin-top: 6px; border-left: 1px solid var(--edge); padding-left: 26px; }
+@media (pointer: coarse) {
+  .fold { min-height: 36px; }
+}
 .tap { display: inline; font: 13px/1.55 var(--mono); letter-spacing: -.02em; min-height: auto; padding: 0; border-radius: var(--control); border: 0; background: transparent; box-shadow: none; cursor: copy; }
 .tap:hover:enabled { color: var(--accent); background: var(--active); }
 .tap.ok { color: var(--good); }
@@ -318,9 +336,8 @@ a.count:hover { color: var(--accent); background: var(--active); }
   .kv { gap: 5px 10px; }
   .change { padding: 8px; }
   .call, .call .tap { font-size: 12.5px; }
-  .calls li { gap: 6px; }
-  .calls .n { min-width: 14px; }
-  .review-calls:has(.calls .n) .calls.single { padding-left: 20px; }
+  .review-calls { --number-width: 22px; --call-gap: 8px; }
+  .inner-calls { margin-left: 4px; padding-left: 4px; }
   .batch .title-row { min-height: 48px; flex-wrap: wrap; }
   .batch .review-jump { min-height: 44px; }
   .batch-tools { order: 1; width: 100%; padding-bottom: 6px; }

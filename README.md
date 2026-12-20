@@ -177,6 +177,12 @@ fields. Decoding happens locally. The app checks the function encoding against t
 identifies proxy implementations and shows undecoded bytes. **View verified source** fetches source
 files on demand. Even a matching ABI cannot establish what a call will do when it executes.
 
+**Decoded** opens recognized nested calls in order. Safe Sync uses the same contract's ABI for
+`multicall` entries and each encoded target's ABI for supported Safe, MultiSend and Multicall3 calls.
+Fold a group with its chevron. An amber triangle counts unresolved calls inside it. Select a byte
+count to inspect a long argument. **Raw** always shows the original calldata. A warning appears
+if decoding would exceed four nested levels or 128 inner calls per transaction.
+
 ## Good to know
 
 - **Local storage.** Private drafts stay in memory. This browser can remember signatures for the same

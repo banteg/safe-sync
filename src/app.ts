@@ -2,13 +2,14 @@
 // All state lives in the link, the Safe Transaction Service, the chain, and localStorage.
 import { html, nothing, render, type TemplateResult } from 'lit-html'
 import { guard } from 'lit-html/directives/guard.js'
+import { keyed } from 'lit-html/directives/keyed.js'
 import { live } from 'lit-html/directives/live.js'
 import { formatEther, getAddress, isAddress, toHex, type AbiParameter, type Address, type Hex } from 'viem'
 import { CHAINS } from './chains'
 import { LOGO } from './logos'
 import { icon, avatar } from './icons'
 import {
-  batchId, batchKey, chainName, chainOf, checkedSafe, client, config, decodeBatch, decodeLink, delegateHash, delegateTypedData, describe, domainHash, encodeBatch, execData,
+  allSteps, batchId, batchKey, chainName, chainOf, checkedSafe, client, config, decodeBatch, decodeLink, delegateHash, delegateTypedData, describe, domainHash, encodeBatch, execData,
   executedAt, executionOutcome, type Executed, findSafe, isStale, linesFromTx, linesFromTxBuilder, messageHash, msg, normalizeSig, onchainHash, parseActions, parseDraft, parseDraftPath, parseProposersPath, pickNonce, prepareTarget,
   type ProposerChanges, proposersPath, readSafe, replacementNonce, resolveNames, revertData, revertReason, safeTxHash, settingsFrom, short, sigOwner, SIGNINGS, signingOf, totpNow, txBuilderFrom,
   checkOperation, payloadKey, reviewBatch, SENTINEL, UnsafeTransaction, validProposerLabel, walletTypedData, ZERO,
@@ -2214,7 +2215,7 @@ const lookupAllowed = () => S.allowLookup || (S.mode === 'batch' ? !S.privatePag
 const targetOf = (s: Step, tx: Tx): Address => s.target === 'self' ? tx.safe : s.target
 // A transaction's payload is fixed once it reaches Review. A nonce change creates a new tx.
 // Wallet, signature and network progress mustn't unpack every MultiSend and re-decode every ABI.
-const reviews = new WeakMap<Tx, { list: Step[]; key: string; current: () => boolean }>()
+const reviews = new WeakMap<Tx, { list: Step[]; key: string; deferred: boolean; current: () => boolean }>()
 function reviewOf(tx: Tx) {
   const previous = reviews.get(tx)
   if (previous?.current()) return previous
@@ -2222,7 +2223,8 @@ function reviewOf(tx: Tx) {
   const { explain, current } = verified.observe(tx.chainId)
   const list = describe(tx, explain)
   const requested = new Set<string>()
-  for (const s of list) {
+  let deferred = false
+  for (const s of allSteps(list)) {
     if (s.look?.state === 'idle') {
       const to = targetOf(s, tx), key = to + s.data.slice(0, 10)
       // Use fresh local ABIs even before consent. A cache miss must not start a network request.
@@ -2230,12 +2232,13 @@ function reviewOf(tx: Tx) {
       requested.add(key)
     }
     if (!allowed && s.look && s.look.state !== 'final') {
+      deferred = true
       s.look = { state: 'deferred', why: 'No cached ABI for this call. Choose Decode with Sourcify to look it up.' }
     }
   }
   // Group only identical signed operations. A direct CALL must never look like a wrapped batch.
   const key = JSON.stringify([tx.operation, tx.operation ? tx.to : null, tx.value, list.map(s => callKey(s, tx.safe))])
-  const result = { list, key, current: () => allowed === lookupAllowed() && current() }
+  const result = { list, key, deferred, current: () => allowed === lookupAllowed() && current() }
   reviews.set(tx, result)
   return result
 }
@@ -2292,7 +2295,12 @@ function verifiedMark(o: verified.Origin) {
   return html`<span class="verified" tabindex="0" role="img" aria-label="Verified" data-tip=${tip}>✓</span>`
 }
 
-type ArgCtx = { safe: string; labels: Record<string, string>; full?: boolean }
+// Keep disclosure local to the displayed call. Wallet updates and arriving ABIs leave the choice alone.
+function toggleDisclosure(e: Event) {
+  const button = e.currentTarget as HTMLButtonElement
+  button.setAttribute('aria-expanded', String(button.getAttribute('aria-expanded') !== 'true'))
+}
+type ArgCtx = { safe: string; labels: Record<string, string>; full?: boolean; showBytes?: boolean }
 /** An argument's exact value, by its ABI type: arrays and tuples keep their structure, integers stay exact. */
 function argView(p: AbiParameter, v: unknown, c: ArgCtx): unknown {
   const arr = p.type.match(/^(.*)\[\d*\]$/)
@@ -2310,8 +2318,11 @@ function argView(p: AbiParameter, v: unknown, c: ArgCtx): unknown {
     return c.full ? html`<span class="addr"><span class="mono wrap">${fullAddress(s)}</span>${copyButton(s)}</span>${c.labels[s.toLowerCase()] ? html` <span class="label">(${c.labels[s.toLowerCase()]})</span>` : nothing}` : tapAddr(s, c.labels)
   }
   if (p.type === 'string') return html`<bdi class="mono wrap">${JSON.stringify(s).replace(/[\p{Cf}\p{Zl}\p{Zp}]/gu, c => `\\u{${c.codePointAt(0)!.toString(16)}}`)}</bdi>`
-  if (p.type.startsWith('bytes') && s.length > 66 && !c.full) return html`<span class="muted">${(s.length - 2) / 2} bytes</span>${copyButton(s, 'Copy bytes')}
-    <span class="unknown-bytes mono wrap" tabindex="0" role="group" aria-label="Argument bytes">${s}</span>`
+  if (p.type === 'bytes' && s.length > 66 && !c.full) {
+    const count = ((s.length - 2) / 2).toLocaleString('en-US')
+    return keyed(s, html`<span class="argument-bytes"><button class="fold bytes-toggle" aria-expanded=${!!c.showBytes} @click=${toggleDisclosure}>${count} bytes${icon('next')}</button>${copyButton(s, 'Copy bytes')}
+      <span class="unknown-bytes mono wrap" tabindex="0" role="group" aria-label="Argument bytes">${s}</span></span>`)
+  }
   return html`<span class="mono wrap">${s}</span>`
 }
 
@@ -2324,26 +2335,30 @@ function startsOwnerList(s: Step) {
 }
 
 function argumentsView(s: Step, c: ArgCtx) {
-  return html`<dl class="args">${s.args.map((a, i) => html`
+  return html`<dl class="args">${s.args.map((a, i) => !c.full && s.nested?.index === i ? nothing : html`
     <dt>${a.name}${c.full ? html` <span class="small">${a.param.type}</span>` : nothing}</dt>
     <dd>${argView(a.param, a.value, c)}${!i && startsOwnerList(s) ? html` <span class="muted owner-start">Start of owner list</span>` : nothing}</dd>`)}
   </dl>`
 }
 
+const failurePolicy = (s: Step) => s.allowFailure === undefined ? nothing : html` <span class="muted">allowFailure</span> ${String(s.allowFailure)}`
+
 /** Every decoded field, for the technical view: exact values, where an ABI came from, and the bytes of anything not decoded. */
-function steps(tx: Tx, labels: Record<string, string>, retryInDetails = false) {
-  const { list } = reviewOf(tx)
+function steps(tx: Tx, labels: Record<string, string>, retryInDetails = false, list = reviewOf(tx).list, path = ''): TemplateResult {
   const c: ArgCtx = { safe: tx.safe, labels, full: true }
   return html`<ol class="steps">${list.map((s, n) => html`<li>
     ${s.raw ? html`${decoding(s) ? busyLine('Decoding…') : html`<b class=${s.look?.state === 'deferred' ? 'muted' : 'bad'} data-tip=${s.look?.why ?? SELECTOR_TIP}>Not decoded</b>`} <span class="muted">selector</span> <span class="mono">${s.raw.slice(0, 10)}</span>` : html`<span class="fn">${s.fn}</span>`}
     <span class="muted">on</span> <b>${s.target === 'self' ? 'this Safe' : argView({ type: 'address' }, s.target, c)}</b>
     ${s.op === 1 ? html`<span class="bad"> DELEGATECALL</span>` : nothing}
     ${s.value ? html` <span class="muted">with</span> ${s.value.toString()} wei` : nothing}
+    ${failurePolicy(s)}
     ${s.args.length ? argumentsView(s, c) : nothing}
-    ${s.from ? originView(s.from, `${tx.chainId}:${tx.safe}:${tx.nonce}:${n}`) : nothing}
+    ${s.from ? originView(s.from, `${tx.chainId}:${tx.safe}:${tx.nonce}:${path}${n}`) : nothing}
     ${s.raw ? html`<div class="small">${s.look && !decoding(s) ? html`<div class=${s.look.state === 'error' ? 'warn' : 'muted'}>${s.look.why}
         ${retryInDetails && s.look.state === 'error' ? html`<button class="ghost" @click=${() => retryLookup(s, tx)}>Retry lookup</button>` : nothing}</div>` : nothing}<span class="muted">${(s.raw.length - 2) / 2} bytes</span>${copyButton(s.raw, 'Copy bytes')}<div class="mono wrap">${s.raw}</div></div>`
       : s.from ? html`<div class="small muted">selector <span class="mono">${s.data.slice(0, 10)}</span>, ${(s.data.length - 2) / 2} bytes${copyButton(s.data, 'Copy bytes')}</div>` : nothing}
+    ${s.nestedError ? html`<div class="warn">${s.nestedError}</div>` : nothing}
+    ${s.nested ? steps(tx, labels, retryInDetails, s.nested.calls, `${path}${n}.`) : nothing}
   </li>`)}</ol>`
 }
 
@@ -2353,19 +2368,37 @@ const actionsView = (tx: Tx, labels: Record<string, string>, retryInDetails: boo
   ${tx.operation === 1 ? html`<div class="muted small">DELEGATECALL to MultiSendCallOnly ${argView({ type: 'address' }, tx.to, { safe: tx.safe, labels, full: true })}</div>` : nothing}
 </div>`
 
-function callKey(s: Step, safe: Address) {
+function callKey(s: Step, safe: Address): unknown {
   const from = s.from && [s.from.called.address, s.from.called.match, s.from.impl?.address, s.from.impl?.match]
   // Identical calldata can show an address as “this Safe” for just one signer. Compare the displayed arguments too.
   const args = JSON.stringify(s.args, (_, v) => typeof v === 'bigint' ? v.toString() : typeof v === 'string' && eq(v, safe) ? 'self' : v)
-  return [s.target, s.op, String(s.value), s.data, s.fn, args, from, s.look?.state, s.look?.why]
+  return [s.target, s.op, String(s.value), s.data, s.fn, args, from, s.look?.state, s.look?.why,
+    s.allowFailure, s.nestedError, s.nested?.calls.map(child => callKey(child, safe))]
 }
 
-/** Build templates only for the visible lines of each distinct group. */
+/** When folded, keep unresolved descendants visible without making the parent's check speak for them. */
+function nestedToggle(name: string, calls: Step[]) {
+  let unknown = 0, pending = 0
+  for (const child of allSteps(calls)) {
+    if (decoding(child)) pending++
+    else if (child.raw || child.nestedError) unknown++
+  }
+  const label = [name, plural(calls.length, 'call'), unknown && `${unknown} unknown`, pending && `${pending} decoding`].filter(Boolean).join(', ')
+  return html`<button class="fold call-toggle" aria-label=${label} aria-expanded="true" @click=${toggleDisclosure}>
+    ${icon('next')}<span class="fn">${name}</span>${unknown ? html`<span class="fold-status warn" aria-hidden="true">${icon('alert')}${unknown}</span>` : nothing}${pending ? html`<i class="fold-status spin"></i>` : nothing}
+  </button>`
+}
+
+const callTarget = (s: Step, labels: Record<string, string>) => s.target === 'self' ? html`this Safe` : tapAddr(s.target, labels)
+
 function callSummary(s: Step, labels: Record<string, string>, safe: Address) {
   const value = s.value ? html` <span class="muted">with</span> ${s.value.toString()} wei` : nothing
-  const c: ArgCtx = { safe, labels }
+  // Raw is always the complete outer call, including the untouched wrapper and its original arguments.
+  const operation = s.op === 1 ? html`<b class="bad">Delegatecall</b> ` : nothing
+  if (S.raw) return html`${operation}<span class="wrap">${s.data}</span>${copyButton(s.data, 'Copy calldata')}${value}`
+  const c: ArgCtx = { safe, labels, showBytes: !!s.nestedError }
   const [arg] = s.args
-  const expanded = s.args.length > 1 || arg && (arg.param.type.includes('[') || arg.param.type === 'tuple'
+  const expanded = s.args.length > 1 || !s.nested && arg && (arg.param.type.includes('[') || arg.param.type === 'tuple'
     || typeof arg.value === 'string' && arg.value.length > 66)
   const call = s.raw
     ? html`${decoding(s) ? busyLine(s.op === 1 ? 'Decoding delegatecall…' : 'Decoding…')
@@ -2373,14 +2406,25 @@ function callSummary(s: Step, labels: Record<string, string>, safe: Address) {
       : html`<b class=${s.look?.state === 'error' ? 'warn' : 'bad undecoded'} data-tip=${s.look?.why ?? SELECTOR_TIP}>${s.op === 1 ? 'Unknown delegatecall' : 'Unknown call'}</b>`}
       <span class="muted">selector</span> ${s.raw.slice(0, 10)}<span class="muted">, ${(s.raw.length - 2) / 2} bytes</span>${copyButton(s.raw, 'Copy bytes')}
       ${s.raw.length > 10 && !decoding(s) ? html`<div class="unknown-bytes mono wrap" tabindex="0" role="group" aria-label="Call data">${s.raw}</div>` : nothing}`
-    : html`${s.op === 1 ? html`<b class="bad">Delegatecall</b> ` : nothing}<span class="fn">${s.fn}</span>${expanded ? nothing
+    : s.nested ? html`${operation}${nestedToggle(s.fn, s.nested.calls)}`
+    : html`${operation}<span class="fn">${s.fn}</span>${expanded ? nothing
         : arg ? html`(<span class="muted">${arg.name}</span> ${argView(arg.param, arg.value, c)})` : s.from ? '()' : nothing}`
-  return {
-    step: s, call: html`${call}${value}${s.from ? verifiedMark(s.from) : nothing}${expanded ? argumentsView(s, c) : nothing}`,
-    // The same call as the bytes it is, for whoever checks it against another source.
-    bytes: html`${s.op === 1 ? html`<b class="bad">Delegatecall</b> ` : nothing}<span class="wrap">${s.data}</span>${copyButton(s.data, 'Copy calldata')}${value}`,
-    target: s.target === 'self' ? html`this Safe` : tapAddr(s.target, labels),
-  }
+  return html`${call}${value}${failurePolicy(s)}${s.from ? verifiedMark(s.from) : nothing}
+    ${s.nestedError ? html`<span class="warn">${s.nestedError}</span>` : nothing}${expanded ? argumentsView(s, c) : nothing}`
+}
+
+/** Number children within their parent, independently of the signed outer list and its call count. */
+function callList(list: Step[], txs: Tx[], labels: Record<string, string>, sharedTarget: boolean, nested = false): TemplateResult {
+  const numbered = nested || list.length > 1
+  return html`<ol class=${nested ? 'inner-calls' : numbered ? 'calls' : 'calls single'}>${list.map((s, i) => html`<li>
+    ${numbered ? html`<span class="n" aria-hidden="true">${i + 1}</span>` : nothing}
+    <div class="call">
+      <div class="call-line">${callSummary(s, labels, txs[0].safe)}
+        ${s.look?.state === 'error' ? html`<button class="ghost" @click=${() => txs.forEach(tx => void retryLookup(s, tx))}>Retry lookup</button>` : nothing}</div>
+      ${sharedTarget ? nothing : html`<div class="on"><span class="muted">on</span> ${callTarget(s, labels)}</div>`}
+      ${!S.raw && s.nested ? callList(s.nested.calls, txs, labels, s.fn === 'multicall', true) : nothing}
+    </div>
+  </li>`)}</ol>`
 }
 
 /** Ties go to the first value encountered, including when selecting a reference Safe. */
@@ -2409,7 +2453,7 @@ function reviewView(txs: Tx[], labels: Record<string, string>) {
   return guard([labelSource, S.mode, S.raw, ...S.toggledCalls, ...reviewed, ...checked], () => reviewContent(txs, labels, reviewed, new Set(checked)))
 }
 function reviewContent(txs: Tx[], labels: Record<string, string>, reviewed: ReturnType<typeof reviewOf>[], checked: Set<Tx>) {
-  const groups = new Map<string, { txs: Tx[]; list: Step[]; lines: ReturnType<typeof callSummary>[] }>()
+  const groups = new Map<string, { txs: Tx[]; list: Step[]; lines: Step[] }>()
   for (const [i, tx] of txs.entries()) {
     const { list, key } = reviewed[i]
     const group = groups.get(key)
@@ -2417,11 +2461,8 @@ function reviewContent(txs: Tx[], labels: Record<string, string>, reviewed: Retu
     else {
       const whole = list.length <= CALLS_FOLD || (S.mode === 'batch') !== S.toggledCalls.has(groups.size)
       const visible = whole ? list : list.slice(0, CALLS_SHOWN)
-      groups.set(key, { txs: [tx], list, lines: visible.map(s => callSummary(s, labels, tx.safe)) })
+      groups.set(key, { txs: [tx], list, lines: visible })
     }
-  }
-  const retry = (s: Step, group: Tx[]) => {
-    for (const tx of group) void retryLookup(s, tx)
   }
   const view = (raw: boolean, label: string) => html`<button class=${S.raw === raw ? 'seg on' : 'seg'} aria-pressed=${S.raw === raw} @click=${() => { S.raw = raw; update() }}>${label}</button>`
   const safes = new Set(txs.map(tx => tx.safe))
@@ -2435,32 +2476,25 @@ function reviewContent(txs: Tx[], labels: Record<string, string>, reviewed: Retu
       scopes.get(tx.safe)!.push(tx)
     }
     return html`<div class="change">
-      <div class="calls-head">
-        <span class="grow"><b>${plural(n, 'call')}</b>${one ? html` <span class="muted">on</span> ${g.lines[0].target}` : nothing}</span>
+      ${S.mode === 'batch' && !one && groups.size === 1 && !repeated ? nothing : html`<div class="calls-head">
+        <span class="grow"><b>${plural(n, 'call')}</b>${one ? html` <span class="muted">on</span> ${callTarget(g.lines[0], labels)}` : nothing}</span>
         ${groups.size > 1 || repeated ? html`<div class="targets">${[...scopes].map(([safe, rows]) => html`
           ${safes.size > 1 ? html`<span class="target-safe">${tapAddr(safe, labels)}</span>` : nothing}
           <span class="chips">${rows.map(tx => repeated ? html`<span>${chainChip(tx.chainId)} nonce ${tx.nonce}</span>` : chainChip(tx.chainId))}</span>
         `)}</div>` : nothing}
-      </div>
+      </div>`}
       ${g.txs[0].operation === 1 ? html`<div class="delegate small muted">
         <span>DELEGATECALL${g.txs.every(tx => checked.has(tx)) ? ' to MultiSendCallOnly' : ''} <span class="nowrap">· ${g.txs[0].value} wei</span></span>
         ${tapAddr(g.txs[0].to, labels)}
       </div>` : nothing}
-      <ol class=${n > 1 ? 'calls' : 'calls single'}>${g.lines.map((l, i) => html`<li>
-        ${n > 1 ? html`<span class="n" aria-hidden="true">${i + 1}</span>` : nothing}
-        <div class="call">
-          <div>${S.raw ? l.bytes : l.call}
-            ${l.step.look?.state === 'error' ? html`<button class="ghost" @click=${() => retry(l.step, g.txs)}>Retry lookup</button>` : nothing}</div>
-          ${one ? nothing : html`<div class="on"><span class="muted">on</span> ${l.target}</div>`}
-        </div>
-      </li>`)}</ol>
+      ${keyed(g.txs[0], callList(g.lines, g.txs, labels, one))}
       ${n > CALLS_FOLD ? html`<button class="more-calls" aria-expanded=${whole} @click=${() => { S.toggledCalls.has(gi) ? S.toggledCalls.delete(gi) : S.toggledCalls.add(gi); update() }}>${icon('down')}${whole ? 'Show fewer' : `Show ${n - CALLS_SHOWN} more calls`}</button>` : nothing}
     </div>`
   })
   return html`<section class=${S.mode === 'batch' ? 'card review-calls' : 'review-calls'} aria-labelledby="calls-heading">
     <div class="title-row">
       <h2 id="calls-heading" tabindex="-1">Contract calls</h2>
-      ${[...groups.values()].some(g => g.list.some(s => s.look?.state === 'deferred')) ? lookupChoice() : nothing}
+      ${reviewed.some(r => r.deferred) ? lookupChoice() : nothing}
       <span class="segs mini" role="group" aria-label="Show calls as">${view(false, 'Decoded')}${view(true, 'Raw')}</span>
     </div>
     <div class="call-sources small muted">

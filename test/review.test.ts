@@ -3,7 +3,7 @@
 // itself or to any other contract; MultiSend's inner calls one by one; anything else undecoded, with its selector and bytes.
 import { expect, test } from 'bun:test'
 import { concat, encodeFunctionData, encodePacked, parseAbi, size, toFunctionSelector, type AbiFunction, type Address, type Hex } from 'viem'
-import { describe, packMultiSend, SAFE_ABI, unpackMultiSend, type Explainer, type Step, type Tx } from '../src/safe'
+import { allSteps, describe, packMultiSend, SAFE_ABI, unpackMultiSend, type Explainer, type Step, type Tx } from '../src/safe'
 import { exact, type Origin } from '../src/verified'
 
 const SAFE = '0x6d447e544D01a59cb0774763bf15526574CffFeD' as Address
@@ -83,6 +83,102 @@ test("another contract's call decodes to its exact values through the explainer,
   expect([s.target, s.fn, s.args.map(a => a.value), s.from, s.raw]).toEqual([VAULT, 'configureReserve', [VAULT, max], vault, undefined])
   for (const bad of [concat([configure, '0x00']), configure.slice(0, -2) as Hex, `${configure.slice(0, 10)}${'ff'.repeat(12)}${SAFE.slice(2).toLowerCase()}${configure.slice(74)}` as Hex])
     expect(describe(call(bad), knows(fns(ABI)))[0].raw).toBe(bad)
+})
+
+const wrappers = parseAbi([
+  'function multicall(bytes[] data)',
+  'function multicall(uint256 deadline, bytes[] data)',
+  'function aggregate3((address target, bool allowFailure, bytes callData)[] calls)',
+  'function aggregate3Value((address target, bool allowFailure, uint256 value, bytes callData)[] calls)',
+  'function tryAggregate(bool requireSuccess, (address,bytes)[] calls)',
+  'function execTransactionFromModule(address to, uint256 value, bytes data, uint8 operation)',
+  'function safeCreate2(bytes32 salt, bytes initializationCode)',
+  'function unrelated(address target, bytes[] data)',
+])
+const wrap = (data: Hex[]) => encodeFunctionData({ abi: wrappers, functionName: 'multicall', args: [data] })
+const decode = knows([...fns(ABI), ...fns(wrappers)])
+
+test('multicall decodes exact children in order, with their own ABI provenance, and keeps the original arguments', () => {
+  const extra = concat([configure, '0x01'])
+  const data = encodeFunctionData({ abi: wrappers, functionName: 'multicall', args: [123n, [wrap([configure, extra]), '0x12345678']] })
+  const { asked, explain } = asking(decode)
+  const list = describe(call(packMultiSend([{ to: VAULT, value: 3n, data }]), { to: MULTISEND, operation: 1 }), explain)
+  expect(list).toHaveLength(1)
+  expect(list[0].nested?.index).toBe(1)
+  expect(list[0].args.map(a => a.value)).toEqual([123n, [wrap([configure, extra]), '0x12345678']])
+  expect([...allSteps(list)].map(s => [s.fn, s.raw, s.from])).toEqual([
+    ['multicall', undefined, vault], ['multicall', undefined, vault], ['configureReserve', undefined, vault],
+    [`unknown ${extra.slice(0, 10)}`, extra, undefined], ['unknown 0x12345678', '0x12345678', undefined],
+  ])
+  expect(asked).toEqual([data, wrap([configure, extra]), configure, extra, '0x12345678' as Hex].map(d => [VAULT, d]))
+  expect(describe(call(data))[0].raw).toBe(data)
+  expect(describe(call(concat([data, '0x00'])), decode)[0].nested).toBeUndefined()
+})
+
+test('an opaque argument never triggers an inner lookup even if it contains a known call', () => {
+  const { asked, explain } = asking(decode)
+  const data = [
+    encodeFunctionData({ abi: wrappers, functionName: 'safeCreate2', args: [`0x${'00'.repeat(32)}`, configure] }),
+    encodeFunctionData({ abi: wrappers, functionName: 'unrelated', args: [SAFE, [configure, swap]] }),
+    packMultiSend([{ to: SAFE, value: 0n, data: swap }]), // a different contract's multiSend
+    wrap([]),
+  ]
+  for (const d of data) expect(describe(call(d), explain)[0].nested).toBeUndefined()
+  expect(asked).toEqual(data.map(d => [VAULT, d]))
+})
+
+test('aggregate calls resolve each target independently and preserve values, flags and positional tuples', () => {
+  const aggregate = encodeFunctionData({ abi: wrappers, functionName: 'aggregate3Value', args: [[
+    { target: SAFE, allowFailure: false, value: 0n, callData: swap },
+    { target: VAULT, allowFailure: true, value: 2n ** 100n, callData: swap },
+    { target: NEW, allowFailure: false, value: 7n, callData: '0x' },
+  ]] })
+  const { asked, explain } = asking((to, data) => (to === SAFE ? knows(fns(SAFE_ABI), proxy) : decode)(to, data))
+  const children = describe(call(aggregate), explain)[0].nested!.calls
+  expect(asked).toEqual([[VAULT, aggregate], [SAFE, swap], [VAULT, swap]])
+  expect(children.map(c => [c.target, c.fn, c.value, c.allowFailure, c.from])).toEqual([
+    ['self', 'swapOwner', 0n, false, proxy], [VAULT, 'unknown 0xe318b52b', 2n ** 100n, true, undefined],
+    [NEW, 'send native', 7n, false, undefined],
+  ])
+  const positional = encodeFunctionData({ abi: wrappers, functionName: 'tryAggregate', args: [true, [[SAFE, threshold]]] })
+  expect(describe(call(positional), explain)[0].nested).toMatchObject({ index: 1, calls: [{ target: 'self', fn: 'changeThreshold' }] })
+})
+
+test('Safe execution keeps operation and value and only unpacks an exact nested MultiSend', () => {
+  const inner = packMultiSend([{ to: VAULT, value: 9n, data: configure }])
+  const signed = encodeFunctionData({ abi: SAFE_ABI, functionName: 'execTransaction', args: [VAULT, 13n, configure, 0, 0n, 0n, 0n, OLD, NEW, '0x0102'] })
+  const [outer] = describe(call(signed, { to: SAFE }), (to, data) => to === SAFE ? knows(fns(SAFE_ABI), proxy)(to, data) : decode(to, data))
+  expect(outer.nested).toMatchObject({ index: 2, calls: [{ target: VAULT, op: 0, value: 13n, fn: 'configureReserve' }] })
+  expect(outer.args.at(-1)?.value).toBe('0x0102')
+  const exec = (data: Hex, op = 1) => encodeFunctionData({ abi: wrappers, functionName: 'execTransactionFromModule', args: [MULTISEND, 0n, data, op] })
+  const [parent] = describe(call(exec(inner)), decode)
+  expect(parent.nested?.calls[0]).toMatchObject({ op: 1, target: MULTISEND, fn: 'multiSend' })
+  expect(parent.nested?.calls[0].nested?.calls).toMatchObject([{ target: VAULT, value: 9n, fn: 'configureReserve' }])
+  expect(describe(call(exec(inner, 2)), decode)[0].nestedError).toBeDefined()
+  const bad = encodeFunctionData({ abi: ABI, functionName: 'multiSend', args: ['0x0123'] })
+  const broken = describe(call(exec(bad)), decode)[0].nested!.calls[0]
+  expect(broken.nestedError).toBeDefined()
+  expect(broken.nested).toBeUndefined()
+  expect(broken.data).toBe(bad)
+  const emptyInput = encodeFunctionData({ abi: ABI, functionName: 'multiSend', args: ['0x'] })
+  const [empty] = describe(call(emptyInput, { to: MULTISEND }), decode)
+  expect([empty.fn, empty.nested, empty.nestedError]).toEqual(['multiSend', undefined, undefined])
+})
+
+test('nesting limits leave an explicit warning and the entire unexpanded group, never a partial list', () => {
+  let data = configure
+  for (let i = 0; i < 8; i++) data = wrap([data])
+  const steps = [...allSteps(describe(call(data), decode))]
+  expect(steps).toHaveLength(5)
+  expect(steps.at(-1)!.nestedError).toContain('limit')
+  const large = wrap(Array(129).fill(configure))
+  const { asked, explain } = asking(decode)
+  const [s] = describe(call(large), explain)
+  expect(asked).toEqual([[VAULT, large]])
+  expect(s.nested).toBeUndefined()
+  expect(s.nestedError).toContain('limit')
+  expect(s.data).toBe(large)
+  expect(s.args[0].value).toHaveLength(129)
 })
 
 test('verified decoding checks both selector and canonical arguments, including functions with no inputs', () => {

@@ -3,7 +3,7 @@
 import {
   bytesToHex, concat, createClient, decodeAbiParameters, decodeFunctionData, encodeFunctionData, encodePacked,
   getAddress, hashDomain, hashMessage, hashStruct, hashTypedData, fallback, hexToBigInt, hexToBytes, http, isAddress, keccak256,
-  parseAbi, parseAbiItem, parseEther, recoverAddress, size, slice, toHex,
+  parseAbi, parseAbiItem, parseEther, recoverAddress, size, slice, toFunctionSignature, toHex,
   type AbiFunction, type AbiParameter, type Address, type Hex, type PublicActions, type Transport,
 } from 'viem'
 import { call, estimateGas, getBalance, getBlock, getBlockNumber, getCode, getEnsAddress, getGasPrice, getTransaction, getTransactionReceipt, getChainId, readContract, waitForTransactionReceipt } from 'viem/actions'
@@ -1321,23 +1321,100 @@ export type Arg = { name: string; param: AbiParameter; value: unknown }
  * transaction's `safe`, which is what `explain` is asked about); that label is all that differs. `raw`: not decoded, so
  * only its selector, target and bytes say what it is, and `look` says why.
  */
-export type Step = { target: Address | 'self'; op: number; value: bigint; data: Hex; fn: string; args: Arg[]; raw?: Hex; from?: Origin; look?: Look }
+export type Step = {
+  target: Address | 'self'; op: number; value: bigint; data: Hex; fn: string; args: Arg[]; raw?: Hex; from?: Origin; look?: Look
+  // The original argument stays intact for Raw and the technical view. Only the summary replaces it with its calls.
+  nested?: { index: number; calls: Step[] }
+  nestedError?: string
+  allowFailure?: boolean
+}
 /** What a contract's call does, as far as is known here now (see verified.ts): pure, it looks nothing up. */
 export type Explainer = (to: Address, data: Hex) => Explained
 
 const argsOf = (fn: AbiFunction, values: readonly unknown[]): Arg[] => fn.inputs.map((param, i) => ({ name: param.name || `arg${i}`, param, value: values[i] }))
 const NOT_LOOKED_UP: Look = { state: 'idle', why: 'Not looked up on Sourcify yet' }
 
+type InnerCall = Call & { operation?: number; allowFailure?: boolean }
+const NESTED_DEPTH = 4, NESTED_CALLS = 128
+
+/** Only recognized, exactly decoded wrappers give us a context for the bytes. A selector, an argument
+ * name or a nearby address alone never does. In multicall(bytes[]) the context is the same ABI. */
+function innerCalls(to: Address, data: Hex, fn: AbiFunction, args: readonly unknown[]): { index: number; calls: InnerCall[] } | undefined {
+  if (!fn.inputs.some(i => i.type === 'bytes' || i.type === 'bytes[]' || i.type === 'tuple[]')) return
+  const index = args.length - 1
+  switch (toFunctionSignature(fn)) {
+    case 'multicall(bytes[])':
+    case 'multicall(uint256,bytes[])':
+    case 'multicall(bytes32,bytes[])':
+      return { index, calls: (args[index] as Hex[]).map(data => ({ to, value: 0n, data })) }
+    case 'multiSend(bytes)':
+      // An ordinary multiSend(0x) has no children. The outer Safe delegatecall has stricter rules.
+      if (args[0] !== '0x' && MULTISEND_SET.has(to.toLowerCase())) return { index: 0, calls: unpackMultiSend(data) }
+      return
+    case 'execTransaction(address,uint256,bytes,uint8,uint256,uint256,uint256,address,address,bytes)':
+    case 'execTransactionFromModule(address,uint256,bytes,uint8)':
+    case 'execTransactionFromModuleReturnData(address,uint256,bytes,uint8)': {
+      const [target, value, payload, operation] = args as readonly [Address, bigint, Hex, number]
+      if (operation !== 0 && operation !== 1) throw new Error('Unknown nested operation')
+      return { index: 2, calls: [{ to: target, value, data: payload, operation }] }
+    }
+    case 'aggregate((address,bytes)[])':
+    case 'tryAggregate(bool,(address,bytes)[])':
+    case 'aggregate3((address,bool,bytes)[])':
+    case 'aggregate3Value((address,bool,uint256,bytes)[])': {
+      const { components } = fn.inputs[index] as { components: readonly AbiParameter[] }
+      // viem returns positional tuples or records, depending on the ABI's component names.
+      const calls = (args[index] as Record<string, unknown>[]).map(row => {
+        const tuple = Array.isArray(row) ? row : components.map(c => row[c.name!])
+        const target = tuple[0], payload = tuple[tuple.length - 1]
+        const value = tuple.length === 4 ? tuple[2] : 0n
+        const allowFailure = tuple.length >= 3 ? tuple[1] : undefined
+        return { to: target as Address, value: value as bigint, data: payload as Hex, allowFailure: allowFailure as boolean | undefined }
+      })
+      return { index, calls }
+    }
+  }
+}
+
+/** Visit the whole review, including collapsed children, for lookups and their privacy choice. */
+export function* allSteps(list: Step[]): Generator<Step> {
+  for (const s of list) {
+    yield s
+    if (s.nested) yield* allSteps(s.nested.calls)
+  }
+}
+
 /**
  * Human-readable steps for one transaction (a known MultiSend is unpacked, exactly or not at all). Every call with
  * calldata, the Safe's own included, is decoded only through `explain`; without it none is.
  */
 export function describe(tx: Pick<Tx, 'to' | 'value' | 'data' | 'operation' | 'safe'>, explain?: Explainer): Step[] {
-  const step = (to: Address, value: bigint, data: Hex, op: number): Step => {
+  let remaining = NESTED_CALLS
+  const step = (to: Address, value: bigint, data: Hex, op: number, depth = 0): Step => {
     const at = { target: same(to, tx.safe) ? 'self' as const : to, op, value, data }
     if (data === '0x') return { ...at, fn: value ? 'send native' : '(empty call)', args: [] }
     const e = explain?.(to, data) ?? NOT_LOOKED_UP
-    return 'fn' in e ? { ...at, fn: e.fn.name, args: argsOf(e.fn, e.args), from: e.from } : { ...at, fn: `unknown ${data.slice(0, 10)}`, args: [], raw: data, look: e }
+    if (!('fn' in e)) return { ...at, fn: `unknown ${data.slice(0, 10)}`, args: [], raw: data, look: e }
+    const s: Step = { ...at, fn: e.fn.name, args: argsOf(e.fn, e.args), from: e.from }
+    let inner
+    try { inner = innerCalls(to, data, e.fn, e.args) } catch {
+      s.nestedError = 'Invalid nested calls. Check Raw.'
+      return s
+    }
+    if (!inner?.calls.length) return s
+    // Never present a prefix as the complete group. Reserve space for siblings before descending.
+    if (depth >= NESTED_DEPTH || inner.calls.length > remaining) {
+      s.nestedError = 'Nested call limit reached. Check Raw.'
+      return s
+    }
+    remaining -= inner.calls.length
+    const calls = inner.calls.map(c => {
+      const child = step(c.to, c.value, c.data, c.operation ?? 0, depth + 1)
+      if (c.allowFailure !== undefined) child.allowFailure = c.allowFailure
+      return child
+    })
+    s.nested = { index: inner.index, calls }
+    return s
   }
   if (tx.operation === 1 && MULTISEND_SET.has(tx.to.toLowerCase())) {
     try { return unpackMultiSend(tx.data).map(c => step(c.to, c.value, c.data, c.operation)) } catch {

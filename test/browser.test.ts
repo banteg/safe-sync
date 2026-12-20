@@ -1501,6 +1501,110 @@ test.skipIf(!enabled)('an old link passes on the same batch in short form and it
   expect(sb.service.requests).toEqual([])
 }, 120_000)
 
+test.skipIf(!enabled)('nested review opens in order, folds to a warning count, and preserves opaque bytes and the original calldata', async () => {
+  const abi = parseAbi(['function multicall(bytes[] data)', 'function setController(address controller)', 'function safeCreate2(bytes32 salt, bytes initializationCode)'])
+  const wrap = (data: Hex[]) => encodeFunctionData({ abi, functionName: 'multicall', args: [data] })
+  const controller = encodeFunctionData({ abi, functionName: 'setController', args: [A0.address] })
+  const code = `0x${'ab'.repeat(3527)}` as Hex
+  const create = encodeFunctionData({ abi, functionName: 'safeCreate2', args: [`0x${'77'.repeat(32)}`, code] })
+  const unknown = '0xdeadbeef00010203'
+  const data = wrap([wrap([controller, unknown]), create])
+  const tx = { ...await noop(ONE, A4.address), data }
+  const page = await chrome.page()
+  const asked = await fakeSourcify(page, (chainId, address, fields) => ({ body: { chainId, address, runtimeMatch: 'exact_match',
+    ...(fields === 'proxyResolution' ? { proxyResolution: { isProxy: false } } : { abi, compilation: { name: 'Example' } }) } }))
+  await page.go(app + '#' + await encodeBatch({ title: '', txs: [tx], created: Date.now(), src: null, labels: {}, signing: 'link' }))
+  await page.until("document.querySelector('.inner-calls .undecoded') && document.querySelector('.bytes-toggle')", 'the decoded tree with one unknown', 6000)
+  const fold = "document.querySelector('.call-toggle')"
+  const calls = "document.querySelector('.calls')"
+  const content = () => page.js(`return ${calls}.innerText`)
+  expect(await page.js(`return [...${calls}.querySelectorAll('.fn')].map(e => e.textContent)`)).toEqual(['multicall', 'multicall', 'setController', 'safeCreate2'])
+  expect(await page.js(`return [...${calls}.querySelectorAll('.call-toggle')].map(b => b.ariaExpanded)`)).toEqual(['true', 'true'])
+  const text = await content()
+  for (const part of [A0.address, 'Unknown call', unknown, '3,527 bytes']) expect(text).toContain(part)
+  expect(text).not.toContain(code)
+  expect(await page.js(`return ${calls}.querySelectorAll('.verified').length`)).toBe(4)
+  expect(await page.js(`return ${fold}.querySelector('.warn').getClientRects().length`)).toBe(0)
+  await page.js(`${fold}.click()`)
+  expect(await page.js(`return [${fold}.ariaExpanded, ${fold}.ariaLabel, ${fold}.querySelector('.warn').innerText, !!${fold}.querySelector('.warn svg'), ${calls}.querySelector('.verified').getClientRects().length]`))
+    .toEqual(['false', 'multicall, 2 calls, 1 unknown', '1', true, 0])
+  expect((await content()).replace(/\s+/g, '')).toBe('multicall1')
+  await page.js(`${fold}.click(); document.querySelector('.argument-bytes .copy').click()`)
+  expect(await page.copied()).toBe(code)
+  await page.click('3,527 bytes')
+  expect(await content()).toContain(code)
+  for (const width of [320, 390, 680, 1280]) {
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width, height: 800, deviceScaleFactor: 1, mobile: false })
+    const layout = await page.js(`
+      await document.fonts.ready
+      const rows = [...document.querySelectorAll('.calls > li > .call > .inner-calls > li')]
+      const left = rows.map(li => li.querySelector('.fn').getBoundingClientRect().left)
+      return { overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth, aligned: left.length === 2 && left[0] === left[1] }
+    `)
+    expect({ width, ...layout }).toEqual({ width, overflow: false, aligned: true })
+  }
+  await page.click('3,527 bytes')
+  expect(await content()).not.toContain(code)
+  await page.click('Raw')
+  expect((await content()).trim()).toBe(data)
+  await page.click('Copy calldata')
+  expect(await page.copied()).toBe(data)
+  await page.click('Decoded')
+  await page.js("document.querySelector('button[aria-label^=\"Details for\"]').click()")
+  await page.until("document.querySelector('.details .steps .steps .steps')", 'nested technical details', 3000)
+  expect(await page.js("return document.querySelectorAll('.details .origin').length")).toBe(4)
+  expect(await page.js("return document.querySelector('.details').innerText")).toContain(code)
+  expect(asked.map(askedFor)).toEqual([`${ONE} ${A4.address} abi,compilation.name`, `${ONE} ${A4.address} proxyResolution`])
+  expectPrivate(asked, [data, controller, unknown, code])
+  await leave(page)
+}, 45_000)
+
+test.skipIf(!enabled)('nested lookups honor private consent, retry the child target and split groups by child ABI', async () => {
+  const abi = parseAbi(['function aggregate3((address target, bool allowFailure, bytes callData)[] calls)'])
+  const token = parseAbi(['function setController(address controller)'])
+  const child = encodeFunctionData({ abi: token, functionName: 'setController', args: [A0.address] })
+  const data = encodeFunctionData({ abi, functionName: 'aggregate3', args: [[{ target: A1.address, allowFailure: true, callData: child }]] })
+  const txs = await Promise.all([ONE, TWO].map(async id => ({ ...await noop(id, A4.address), data })))
+  const p = await chrome.page()
+  let offline = true
+  const asked = await fakeSourcify(p, (chainId, address) => {
+    if (address === A1.address && chainId === TWO) return { status: 404 }
+    if (address === A1.address && offline) return
+    return { body: { chainId, address, runtimeMatch: 'exact_match', abi: address === A4.address ? abi : token } }
+  })
+  const batch: Batch = { title: '', txs, created: Date.now(), src: null, labels: {}, signing: 'link' }
+  // Prime only the wrappers in this browser, so the private review needs consent solely for their children.
+  const empty = encodeFunctionData({ abi, functionName: 'aggregate3', args: [[]] })
+  await p.go(app + '#' + await encodeBatch({ ...batch, txs: txs.map(tx => ({ ...tx, data: empty })) }))
+  await p.until("document.querySelector('.calls .verified') && !document.querySelector('.calls .busy') && document.querySelectorAll('.change').length === 1", 'cached wrapper ABIs')
+  const encoded = await encodeBatch(batch), access = await createAccess(encoded)
+  await p.go(app + '#' + await sealLink(access, encoded))
+  await unlock(p, access.code)
+  await p.until(`${p.button('Decode with Sourcify')} && document.querySelector('.inner-calls')?.innerText.includes('Not decoded')`, 'the nested consent choice')
+  expect(asked.map(askedFor).sort()).toEqual([ONE, TWO].map(id => `${id} ${A4.address} abi,compilation.name`).sort())
+  await p.click('Decode with Sourcify')
+  await p.until(`${p.button('Retry lookup')} && document.querySelector('.inner-calls .undecoded')`, 'a retry and an unverified child')
+  offline = false
+  await p.click('Retry lookup')
+  await p.until("document.querySelector('.inner-calls .verified') && !document.querySelector('.calls .busy')", 'retried child')
+  const groups = await summaries(p)
+  expect(groups.map(g => [g.verified, g.undecoded])).toEqual([[2, false], [1, true]])
+  expect(groups[0].text).toContain('setController')
+  expect(groups[1].text).toContain(child)
+  for (const g of groups) {
+    expect(g.text).toContain(A1.address)
+    expect(g.text).toContain('allowFailure true')
+  }
+  expect(await p.js(`
+    const toggle = document.querySelector('.call-toggle')
+    toggle.click()
+    return [toggle.innerText.trim(), !!toggle.querySelector('.warn'), toggle.closest('.call-line').querySelector('.verified').getClientRects().length]
+  `)).toEqual(['aggregate3', false, 1])
+  expect(asked.slice(2).map(askedFor).sort()).toEqual([ONE, TWO, ONE].map(id => `${id} ${A1.address} abi,compilation.name`).sort())
+  expectPrivate(asked, [access.code, data, child, encoded])
+  await leave(p)
+}, 45_000)
+
 test.skipIf(!enabled)('a signing link puts the workflow and signature status before all expanded calls, with full bytes on request', async () => {
   const VAULT = getAddress(`0x${'c0de'.repeat(10)}`), configure = (limit: bigint) => encodeFunctionData({ abi: parseAbi(['function configureReserve(address reserve, uint256 limit)']), args: [VAULT, limit] })
   const calls = Array.from({ length: 12 }, (_, i) => ({ to: VAULT, value: 0n, data: configure(BigInt(i)) }))
