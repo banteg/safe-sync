@@ -24,6 +24,7 @@
 /* The title and sticky actions look like one panel until the title scrolls away. */
 .batch { gap: 0; padding-block: 0; }
 .batch:has(+ .sticky > *) { border-bottom: 0; border-radius: var(--radius) var(--radius) 0 0; }
+.batch:has(+ .sticky > .executed), .sticky:has(> .executed) { border-color: var(--selected); }
 .batch .title-row { min-height: 50px; gap: 4px; flex-wrap: nowrap; }
 .batch h1 { min-width: 0; flex: 1; }
 .batch .review-jump {
@@ -34,8 +35,7 @@
 .batch .review-jump:hover:enabled { color: var(--hover); background: transparent; }
 .card.review-calls { scroll-margin-top: 12px; }
 .batch-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; }
-.verify-toggle { flex: none; width: var(--button); padding: 0; margin-right: -7px; }
-.verify-toggle .icon { width: 18px; height: 18px; }
+.verify-toggle { flex: none; padding: 0; }
 #batch-verification:not([hidden]) {
   flex-basis: 100%; display: flex; align-items: center; flex-wrap: wrap; gap: 5px 10px;
   padding: 9px 11px; margin-bottom: 10px; background: var(--soft); border: 1px solid var(--line); border-radius: var(--control);
@@ -246,7 +246,6 @@ a.count:hover { color: var(--accent); background: var(--active); }
 .sticky .connect-row .menu { left: auto; right: 0; }
 .sticky strong.grow, .done-msg { font-size: 14px; font-weight: 590; }
 .sticky .execution-row { min-height: 28px; }
-.sticky:has(.executed) { border-color: var(--selected); }
 .done-msg { color: var(--good); }
 .current { border: 1px solid var(--selected); border-radius: var(--control); padding: 10px; display: grid; gap: 5px; background: var(--active); }
 .hashes { font-size: 13px; display: flex; gap: 4px 10px; flex-wrap: wrap; }
@@ -380,7 +379,6 @@ a.count:hover { color: var(--accent); background: var(--active); }
   .batch .review-jump { min-height: 44px; }
   .batch-tools { order: 1; width: 100%; padding-bottom: 6px; }
   .batch-copy { margin-left: auto; }
-  .verify-toggle { width: 44px; min-height: 44px; margin-right: -12px; }
   #batch-verification button { min-height: 40px; }
   .sticky { padding-bottom: var(--pad); }
   .sticky::before { margin-bottom: 7px; }

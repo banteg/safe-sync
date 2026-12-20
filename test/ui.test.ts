@@ -10,7 +10,7 @@ import { ACCOUNTS, SIMPLE_CHAIN_IDS, startSandbox, type Sandbox } from './sandbo
 
 const enabled = !!Bun.which('anvil') && !!process.env.CHROME && await Bun.file(process.env.CHROME).exists()
 const ui = test.skipIf(!enabled)
-let sb: Sandbox, chrome: Awaited<ReturnType<typeof startChrome>>, server: ReturnType<typeof Bun.serve>, app: string
+let sb: Sandbox, chrome: Awaited<ReturnType<typeof startChrome>>, server: ReturnType<typeof Bun.serve>, app: string, executedLink: string
 
 beforeAll(async () => {
   if (!enabled) return
@@ -31,6 +31,7 @@ beforeAll(async () => {
   const html = (await build()).replace('<head>', () => `<head><script>${boot}</script>`)
   server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response(html, { headers: { 'content-type': 'text/html' } }) })
   app = server.url.toString()
+  executedLink = app + '#' + await encodeBatch({ title: '', created: Date.now(), txs: [tx], labels: {}, src: null, signing: 'link' })
   chrome = await startChrome(process.env.CHROME!)
 }, 120_000)
 afterAll(() => { chrome?.stop(); server?.stop(true); sb?.stop() })
@@ -284,29 +285,55 @@ ui('Settings remembers appearance, conceals the key and reveals a failed endpoin
   await p.until("document.documentElement.dataset.theme === 'light'", 'the current system theme')
 }, 30_000)
 
-ui('The GitHub link fits beside Settings with either wallet state', async () => {
-  const p = await load()
+ui('The header stays aligned when an executed batch moves Connect out of the card', async () => {
+  const p = await chrome.page()
+  // Hold the chain read until the header has painted without a wallet.
+  await p.cdp('Page.addScriptToEvaluateOnNewDocument', { source: `
+    const send = window.fetch, ready = new Promise(resolve => window.resumeReads = resolve)
+    window.fetch = (...args) => ready.then(() => send(...args))
+  ` })
+  await p.go(executedLink)
+  await p.until("document.querySelector('.sticky .connect') && !document.querySelector('header .wallet')", 'Connect in the signing card')
   expect(await p.js(`
     const link = document.querySelector('header a[aria-label*="GitHub"]')
     return [link.href, link.target, link.relList.contains('noreferrer'), link.relList.contains('noopener')]
   `)).toEqual(['https://github.com/wavey0x/safe-sync', '_blank', true, true])
-  for (const connected of [false, true]) {
-    if (connected) {
-      await p.click('Connect wallet')
-      await p.until("document.querySelector('header .account')", 'connected wallet')
-    }
-    for (const width of [320, 360, 375, 376, 390, 1280]) {
+  const measure = async () => {
+    const anchors = [], walletWidths = []
+    for (const width of [320, 359, 360, 375, 390, 399, 400, 480, 481, 680, 681, 720, 721, 1280]) {
       await resize(p, width)
-      expect(await p.js(`
+      const result = await p.js(`
         await document.fonts.ready
-        const box = sel => document.querySelector('header ' + sel).getBoundingClientRect()
-        const repo = box('a.icon-btn'), settings = box('[aria-label="Settings"]'), wallet = box('.wallet')
-        return repo.width === settings.width && repo.top === settings.top && repo.height === settings.height &&
-          (innerWidth > 680 || repo.width >= 44 && repo.height >= 44) && box('.brand').right <= repo.left &&
-          repo.right <= settings.left && settings.right <= wallet.left && wallet.right < innerWidth
-      `)).toBe(true)
+        const box = sel => document.querySelector(sel)?.getBoundingClientRect(), mid = r => r.x + r.width / 2
+        const brand = box('.brand'), repo = box('header a.icon-btn'), gear = box('[aria-label="Settings"]')
+        const wallet = box('header .wallet > button'), issues = []
+        if (Math.abs(brand.left - box('.review-jump').left) > 1 || Math.abs(mid(gear) - mid(box('.verify-toggle'))) > 1) issues.push('card alignment')
+        if (repo.width !== gear.width || repo.height !== gear.height || repo.top !== gear.top) issues.push('icon alignment')
+        if (innerWidth <= 680 && (repo.width < 44 || repo.height < 44 || wallet?.height < 44)) issues.push('touch targets')
+        if (brand.right > (wallet ?? repo).left || wallet?.right > repo.left || repo.right > gear.left || gear.right >= innerWidth) issues.push('overlap')
+        return { issues, anchors: [brand.x, brand.width, repo.x, gear.x, gear.y], wallet: wallet?.width }
+      `)
+      expect({ width, issues: result.issues }).toEqual({ width, issues: [] })
+      anchors.push(result.anchors)
+      walletWidths.push(result.wallet)
     }
+    return { anchors, walletWidths }
   }
+  const loading = await measure()
+  await p.js('window.resumeReads()')
+  await p.until("document.querySelector('.executed') && document.querySelector('header .connect')", 'the completed batch')
+  const executed = await measure()
+  expect(executed.anchors).toEqual(loading.anchors)
+  expect(await p.js(`
+    const style = sel => getComputedStyle(document.querySelector(sel))
+    const title = style('.batch'), progress = style('.sticky')
+    return title.borderTopWidth !== '0px' && title.borderTopColor === progress.borderBottomColor &&
+      title.borderTopColor !== style('.checklist').borderTopColor &&
+      document.querySelector('.batch').getBoundingClientRect().bottom === document.querySelector('.sticky').getBoundingClientRect().top
+  `)).toBe(true)
+  await p.click('Connect wallet')
+  await p.until("document.querySelector('header .account')", 'connected wallet')
+  expect(await measure()).toEqual(executed)
 }, 30_000)
 
 ui('The guide and wallet menu work by keyboard and restore focus on dismissal', async () => {
@@ -649,7 +676,11 @@ ui('Desktop signing keeps one wallet, aligned actions, and one expandable tally 
   expect(await p.js("return document.activeElement.matches('header .account')")).toBe(true)
   await click(p, 'header .account')
   await keys(p, 'Tab', 9)
-  expect(await p.js("return !document.querySelector('main').inert && document.activeElement.matches('.review-jump')")).toBe(true)
+  expect(await p.js("return !document.querySelector('main').inert && document.activeElement.matches('header a.icon-btn')")).toBe(true)
+  await keys(p, 'Tab', 9)
+  expect(await p.js("return document.activeElement.matches('[aria-label=\"Settings\"]')")).toBe(true)
+  await keys(p, 'Tab', 9)
+  expect(await p.js("return document.activeElement.matches('.review-jump')")).toBe(true)
   await p.click('Sign transaction')
   await p.until(p.button('Copy signed link'), 'the link with a new signature')
   await check(['Copy signed link'])
@@ -667,14 +698,15 @@ ui('Desktop signing keeps one wallet, aligned actions, and one expandable tally 
   await p.until("document.querySelector('header .account')", 'the wallet in the phone header')
   expect(await p.js("return !document.querySelector('#signers').hidden && document.querySelectorAll('.wallet').length === 1")).toBe(true)
   await click(p, 'header .account')
-  for (const width of [320, 375, 680, 681, 1280]) {
+  for (const width of [320, 375, 399, 400, 680, 681, 1280]) {
     await resize(p, width)
     expect(await p.js(`
       const box = sel => document.querySelector(sel).getBoundingClientRect()
       const wallet = box('header .account'), menu = box('.menu'), avatar = box('.account .avatar')
       const address = document.querySelector('.copy-account .mono')
       return document.activeElement.matches('.copy-account') && document.querySelectorAll('.menu button').length === 2 &&
-        avatar.width > 0 && box('[aria-label="Settings"]').right < wallet.left && wallet.right === menu.right &&
+        avatar.width > 0 && wallet.right <= box('header a.icon-btn').left &&
+        (box('header').width < 400 ? menu.left <= wallet.left && menu.right >= wallet.right : wallet.right === menu.right) &&
         menu.left > 0 && menu.right < innerWidth && menu.top > wallet.bottom && address.scrollWidth <= address.clientWidth &&
         address.textContent === '${ACCOUNTS[1].address}' && address.clientHeight <= 2 * parseFloat(getComputedStyle(address).lineHeight) + 1
     `)).toBe(true)
@@ -726,7 +758,7 @@ ui('The compact file controls import a payload, reopen a batch and add signature
       const b = button.getBoundingClientRect(), l = label.getBoundingClientRect()
       return button.innerText === 'Copy signed link' && b.width > 0 && l.height < 24 &&
         (innerWidth <= 680 ? l.bottom < b.top : l.right < b.left && Math.abs(l.top + l.height / 2 - b.top - b.height / 2) <= 1) &&
-        document.documentElement.scrollWidth === document.documentElement.clientWidth
+        document.documentElement.scrollWidth === document.body.clientWidth
     `)).toBe(true)
   }
   await p.click('Batch details')

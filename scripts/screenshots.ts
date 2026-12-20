@@ -75,7 +75,8 @@ const as = (a: Address) => js(`const s = document.querySelector('html > div sele
 
 /** The page from the top of the first `from` element to the bottom of the last `to` element, in both themes. */
 async function shot(name: string, from: string, to = from) {
-  await js('scrollTo(0, 0); await document.fonts.ready')
+  // Chrome reserves the scrollbar gutter even when the capture hides the scrollbar.
+  await js('document.documentElement.style.scrollbarGutter = "auto"; scrollTo(0, 0); await document.fonts.ready')
   const paint = () => js('await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))')
   await paint()
   const edge = (sel: string, side: 'top' | 'bottom', pick: 'min' | 'max') =>

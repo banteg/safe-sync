@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-dxVWhdvqDWI8GZ0GJRboo97omyCiM86BdI659OJrwwg='; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src https: http://localhost:* http://127.0.0.1:*; base-uri 'none'; form-action 'none'; object-src 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-KkCgHQ33udINrLNLQhh1VG2X15jcUlaLE1ScTLLTEko='; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src https: http://localhost:* http://127.0.0.1:*; base-uri 'none'; form-action 'none'; object-src 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <meta name="color-scheme" content="light dark">
@@ -244,6 +244,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
   --input: #fafbfd;
   --sans: Geist, system-ui, -apple-system, "Segoe UI", sans-serif;
   --mono: "Geist Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
+  --gutter: 20px;
   --pad: 16px;
   --gap: 12px;
   --radius: 5px;
@@ -318,15 +319,21 @@ body::before {
   background: radial-gradient(circle, var(--plot) .78px, transparent .97px) center top / 20px 20px;
   mask-image: linear-gradient(to bottom, #0009, #0003 78%, transparent);
 }
-header { background: var(--card); border-bottom: 1px solid var(--line); }
-.topbar { margin: 0 auto; height: 54px; max-width: 1280px; padding-inline: 24px; display: flex; align-items: center; gap: 10px; }
+header { container-type: inline-size; background: var(--card); border-bottom: 1px solid var(--line); }
+.topbar, main { width: calc(100% - 2 * var(--gutter)); margin-inline: auto; }
+.topbar, main.wide { max-width: 960px; }
+.topbar { height: 54px; padding-inline: calc(var(--pad) + 1px); display: flex; align-items: center; gap: 10px; }
+.topbar-tools { display: flex; flex: none; gap: 2px; }
+/* Center Settings and batch details on the same line, 10px inside the content edge. */
+.topbar-tools, .verify-toggle { margin-right: calc(10px - var(--button) / 2); }
+.topbar .icon-btn, .verify-toggle { width: var(--button); min-height: var(--button); }
+.topbar .icon-btn .icon, .verify-toggle .icon { width: 18px; height: 18px; }
 .brand { display: inline-flex; align-items: center; gap: 8px; margin-right: auto; white-space: nowrap; color: var(--fg); font: 660 17px/1.25 var(--mono); letter-spacing: -.065em; text-decoration: none; border-radius: var(--control); }
 .brand:hover { color: var(--fg); }
 .brand img { width: 27px; height: 27px; transition: transform .25s ease; }
 .brand:hover img { transform: rotate(-7deg); }
-main { width: min(calc(100% - 40px), 800px); margin: 16px auto 44px; display: grid; gap: var(--gap); grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; }
+main { max-width: 800px; margin-block: 16px 44px; display: grid; gap: var(--gap); grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; }
 main.start { max-width: 580px; margin-top: clamp(24px, 6vh, 68px); gap: 20px; }
-main.wide { width: min(calc(100% - 40px), 960px); }
 .card { border: 1px solid var(--line); background: var(--card); box-shadow: var(--shadow); padding: var(--pad); border-radius: var(--radius); display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap); }
 .title-row, .row, .spaced, .footer { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .title-row { justify-content: space-between; gap: 8px 16px; }
@@ -482,6 +489,7 @@ button:disabled:has(.spin) { opacity: .8; cursor: progress; }
 .wallet-backdrop + header { position: relative; z-index: 20; }
 .wallet { position: relative; display: inline-flex; }
 .topbar .wallet { flex: none; }
+.topbar .wallet > button { width: 152px; white-space: nowrap; }
 .wallet .account { font-weight: 500; padding: 4px 8px; gap: 6px; }
 .account .avatar { width: 19px; height: 19px; }
 .account .icon { color: var(--muted); width: 15px; }
@@ -530,36 +538,48 @@ tr.details td { padding: 12px; }
 .disclose .icon { transition: transform .15s; }
 .disclose[aria-expanded=true] .icon { transform: rotate(90deg); }
 tr:hover .disclose, .disclose[aria-expanded=true] { color: var(--fg); background: var(--chip); }
+/* Keep the desktop header still when loading the calls makes the page scroll. */
+@media (min-width: 721px) {
+  html { scrollbar-gutter: stable; }
+}
 @media (max-width: 720px) {
-  :root { --pad: 14px; }
-  .topbar { padding-inline: 14px; gap: 6px; }
-  main, main.wide { width: calc(100% - 24px); margin-top: 12px; }
+  :root { --gutter: 12px; --pad: 14px; }
+  .topbar { gap: 6px; }
+  main { margin-top: 12px; }
   main.start { margin-top: clamp(20px, 4vh, 40px); gap: 16px; }
   .in-card .menu { max-width: calc(100vw - 64px); }
 }
 @media (max-width: 680px) {
-  .topbar .icon-btn, .topbar .account, .topbar .connect, .menu > button { min-height: 44px; }
-  .topbar .icon-btn { width: 44px; }
-  .topbar > .icon-btn:last-child { margin-right: -8px; }
+  .topbar, .verify-toggle { --button: 44px; }
+  .topbar-tools { gap: 0; }
+  .menu > button { min-height: 44px; }
 }
 @media (max-width: 480px) {
-  :root { --pad: 12px; --gap: 10px; }
-  .topbar { padding-inline: 10px; gap: 2px; }
-  .topbar .connect, .topbar .account { font-size: 12.5px; padding-inline: 8px; }
-  .topbar .account { gap: 5px; padding-inline: 6px; }
+  :root { --gutter: 10px; --pad: 12px; --gap: 10px; }
+  .topbar { gap: 4px; }
+  .topbar .wallet > button { width: 144px; font-size: 12.5px; padding-inline: 8px; }
+  .topbar .account { gap: 5px; }
   .topbar .account .mono { font-size: 12px; }
-  main, main.wide { width: calc(100% - 20px); margin-bottom: 28px; }
+  main { margin-bottom: 28px; }
   h1 { font-size: 17px; }
   .primary { padding-inline: 10px; }
   .footer { gap: 6px; }
 }
-@media (max-width: 375px) {
+@container (width < 400px) {
+  /* The menu is wider than the space to the left of the utility icons. */
+  .topbar { position: relative; gap: 2px; }
+  .topbar .wallet { position: static; }
+  .topbar .menu { inset-inline: 0; margin-inline: auto; }
+  .topbar .wallet > button { width: 120px; padding-inline: 4px; gap: 4px; }
   .topbar .wallet .connect .icon { display: none; }
-  .brand { gap: 6px; font-size: 16px; }
+  .topbar .account .avatar { width: 16px; height: 16px; }
+  .topbar .account .icon { width: 12px; }
+  .topbar .account .mono { font-size: 11.5px; }
+  .brand { gap: 6px; font-size: 15px; }
   .brand img { width: 24px; height: 24px; }
 }
-@media (max-width: 359px) {
-  .topbar:has(.wallet) .brand span { display: none; }
+@container (width < 360px) {
+  .brand span { display: none; }
 }
 @media (pointer: coarse) {
   :root { --button: 38px; }
@@ -855,6 +875,7 @@ span.choice-label, .field-name { display: inline-flex; align-items: center; font
 /* The title and sticky actions look like one panel until the title scrolls away. */
 .batch { gap: 0; padding-block: 0; }
 .batch:has(+ .sticky > *) { border-bottom: 0; border-radius: var(--radius) var(--radius) 0 0; }
+.batch:has(+ .sticky > .executed), .sticky:has(> .executed) { border-color: var(--selected); }
 .batch .title-row { min-height: 50px; gap: 4px; flex-wrap: nowrap; }
 .batch h1 { min-width: 0; flex: 1; }
 .batch .review-jump {
@@ -865,8 +886,7 @@ span.choice-label, .field-name { display: inline-flex; align-items: center; font
 .batch .review-jump:hover:enabled { color: var(--hover); background: transparent; }
 .card.review-calls { scroll-margin-top: 12px; }
 .batch-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; }
-.verify-toggle { flex: none; width: var(--button); padding: 0; margin-right: -7px; }
-.verify-toggle .icon { width: 18px; height: 18px; }
+.verify-toggle { flex: none; padding: 0; }
 #batch-verification:not([hidden]) {
   flex-basis: 100%; display: flex; align-items: center; flex-wrap: wrap; gap: 5px 10px;
   padding: 9px 11px; margin-bottom: 10px; background: var(--soft); border: 1px solid var(--line); border-radius: var(--control);
@@ -1077,7 +1097,6 @@ a.count:hover { color: var(--accent); background: var(--active); }
 .sticky .connect-row .menu { left: auto; right: 0; }
 .sticky strong.grow, .done-msg { font-size: 14px; font-weight: 590; }
 .sticky .execution-row { min-height: 28px; }
-.sticky:has(.executed) { border-color: var(--selected); }
 .done-msg { color: var(--good); }
 .current { border: 1px solid var(--selected); border-radius: var(--control); padding: 10px; display: grid; gap: 5px; background: var(--active); }
 .hashes { font-size: 13px; display: flex; gap: 4px 10px; flex-wrap: wrap; }
@@ -1211,7 +1230,6 @@ a.count:hover { color: var(--accent); background: var(--active); }
   .batch .review-jump { min-height: 44px; }
   .batch-tools { order: 1; width: 100%; padding-bottom: 6px; }
   .batch-copy { margin-left: auto; }
-  .verify-toggle { width: 44px; min-height: 44px; margin-right: -12px; }
   #batch-verification button { min-height: 40px; }
   .sticky { padding-bottom: var(--pad); }
   .sticky::before { margin-bottom: 7px; }
@@ -2114,10 +2132,12 @@ To make one, open Transaction Builder from New transaction in Safe{Wallet}, add 
   ${i?m`<div class="wallet-backdrop" aria-hidden="true" @click=${n6}></div>`:x}
   <header><div class="topbar">
     <a class="brand" aria-label="Safe Sync" href=${location.pathname+location.search} @click=${Bp}><img src=${gb} width="34" height="34" alt=""><span>Safe Sync</span></a>
-    <a class="button ghost icon-btn" href="https://github.com/wavey0x/safe-sync" target="_blank" rel="noopener noreferrer"
-      aria-label="Safe Sync on GitHub (opens in a new tab)" data-tip="Safe Sync on GitHub">${wh}</a>
-    ${c}
     ${s?Nl():x}
+    <div class="topbar-tools">
+      <a class="button ghost icon-btn" href="https://github.com/wavey0x/safe-sync" target="_blank" rel="noopener noreferrer"
+        aria-label="Safe Sync on GitHub (opens in a new tab)" data-tip="Safe Sync on GitHub">${wh}</a>
+      ${c}
+    </div>
   </div></header>
   ${a.walletError?m`<div class="wallet-error" role="alert">${T("alert")}<span class="grow">${a.walletError}</span>
     <button class="ghost icon-btn" aria-label="Dismiss wallet error" @click=${()=>{a.walletError="",v()}}>${T("close")}</button></div>`:x}

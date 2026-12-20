@@ -4148,10 +4148,12 @@ function view(): TemplateResult {
   ${headerMenuOpen ? html`<div class="wallet-backdrop" aria-hidden="true" @click=${closeMenu}></div>` : nothing}
   <header><div class="topbar">
     <a class="brand" aria-label="Safe Sync" href=${location.pathname + location.search} @click=${home}><img src=${markUrl} width="34" height="34" alt=""><span>Safe Sync</span></a>
-    <a class="button ghost icon-btn" href="https://github.com/wavey0x/safe-sync" target="_blank" rel="noopener noreferrer"
-      aria-label="Safe Sync on GitHub (opens in a new tab)" data-tip="Safe Sync on GitHub">${githubMark}</a>
-    ${settings}
     ${headerWallet ? walletButton() : nothing}
+    <div class="topbar-tools">
+      <a class="button ghost icon-btn" href="https://github.com/wavey0x/safe-sync" target="_blank" rel="noopener noreferrer"
+        aria-label="Safe Sync on GitHub (opens in a new tab)" data-tip="Safe Sync on GitHub">${githubMark}</a>
+      ${settings}
+    </div>
   </div></header>
   ${S.walletError ? html`<div class="wallet-error" role="alert">${icon('alert')}<span class="grow">${S.walletError}</span>
     <button class="ghost icon-btn" aria-label="Dismiss wallet error" @click=${() => { S.walletError = ''; update() }}>${icon('close')}</button></div>` : nothing}
