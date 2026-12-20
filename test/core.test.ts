@@ -203,7 +203,7 @@ test("a link holds calldata without its zero padding and a MultiSend as its call
 })
 
 test('a transaction written as Transaction Builder JSON reads back as the action lines it was', () => {
-  // A link doesn't carry the file its batch was made from: Edit rebuilds it from the first Safe's transaction.
+  // Build transaction reconstructs an imported source from the transaction alone.
   const file = JSON.parse(txBuilderFrom(EXAMPLE, 'Rotate'))
   expect(file).toMatchObject({ version: '1.0', chainId: '1', meta: { name: 'Rotate', createdFromSafeAddress: ORIGINAL } })
   expect(file.transactions).toHaveLength(2)

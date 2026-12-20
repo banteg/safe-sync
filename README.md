@@ -59,7 +59,9 @@ These screenshots use local ABI fixtures for the sandbox contracts.
 Choose **Copy signing link** to share the batch with other signers. To open the same batch yourself,
 choose **Propose now**, **Sign now** or **Approve now**, depending on the signature method.
 
-Each signer opens the link, reviews the transactions, connects a wallet and chooses **Sign 13**.
+Each signer opens the link, chooses **Review calls** to inspect the transactions, connects a wallet
+and chooses **Sign 13**. The signing page shows a fixed batch. If you opened it from your own draft,
+use browser Back to return to Review.
 With **Safe API**, submitted proposals and signatures appear in Safe{Wallet}. Anyone with access to
 the [Safe Transaction Service](https://docs.safe.global/reference-sdk-api-kit/getpendingtransactions)
 can look up pending proposals by Safe address. Use **Private via URL** to keep a batch off that queue.
@@ -186,6 +188,11 @@ files on demand. Even a matching ABI cannot establish what a call will do when i
   The info button beside **Payload** opens the format guide. A call given both as `data` and as
   `contractMethod` with its values is refused unless the two match. With **Safe API** selected, you can
   also paste a Safe{Wallet} transaction link.
+- **Reuse calls from a Safe Sync link.** Select the destination Safes, choose **Build transaction**
+  and paste the link into **Payload**. The builder imports one shared set of calls and leaves the
+  original signatures, nonces and draft behind. Review the calls for the new targets. To reuse
+  a protected link, choose **Private via URL** and enter the original access code. The new link
+  gets its own code.
 - **Proposers** can propose a link's transactions; their signature doesn't count toward the threshold.
   Like Safe{Wallet}, Safe Sync lists the ones named for that Safe, not the ones an owner named for all of
   its Safes.

@@ -138,7 +138,8 @@ test.skipIf(!enabled)('signatures by link: composed without the service, signed 
     await unlock(p, code)
     await p.until(`document.querySelector('.method') && document.querySelector('button[aria-label="Add signatures"]')`, 'how signatures are shared')
     // How they travel is a label with its explanation a hover away. Nothing to paste into until asked.
-    expect(await p.js(`return [document.querySelector('.method').textContent.trim(), document.querySelector('.method .info').dataset.tip]`)).toEqual(['Signatures by link', expect.stringContaining('not through the Safe service')])
+    expect(await p.js(`return [document.querySelector('.method').textContent.trim(), document.querySelector('.method .info').dataset.tip]`)).toEqual(['Signatures by link', expect.stringContaining('only if you choose')])
+    expect(await p.js(`return !!${p.button('Edit')}`)).toBe(false)
     expect(await p.js(`return !!document.querySelector('.signature-input') || !!document.querySelector('button[aria-label="Save as file"]')`)).toBe(false)
     expect(await p.text()).not.toContain('Save signed batch')
     // The heading groups matching counts, keeping both thresholds visible even before anyone signs.
@@ -1279,7 +1280,7 @@ test.skipIf(!enabled)('a batch too long to paste travels as a file: saved with s
   expect(sb.service.requests).toEqual([])
 }, 120_000)
 
-test.skipIf(!enabled)('a link from before the short format is passed on short, as the same batch; Edit rebuilds its draft from its transactions alone', async () => {
+test.skipIf(!enabled)('an old link passes on the same batch in short form and its calls can be imported in Build transaction', async () => {
   // One call repeated on three Safes, as an earlier version linked it: compressed JSON holding the whole draft, with the
   // Transaction Builder file it came from.
   const data = encodeFunctionData({ abi: parseAbi(['function getThreshold() view returns (uint256)']) }) // on the Safe itself: it changes nothing
@@ -1302,13 +1303,18 @@ test.skipIf(!enabled)('a link from before the short format is passed on short, a
   expect(brief).toBe(now)
   expect(await here(signer)).toBe(now)
 
-  // Edit, from the short link in a browser that never had the draft: the same Safes, chains and calls, so the same batch again.
+  // Reuse is a deliberate builder action. The same calls, targets and nonces reproduce the same transaction hashes.
   const editor = await chrome.page()
   await fakeSourcify(editor, () => ({ status: 404 }))
-  await editor.go(brief)
-  await editor.until(`document.querySelector('.fingerprint')?.textContent === ${JSON.stringify(batchId(batch))}`, 'the batch from the short link')
-  await editor.click('Edit')
-  await editor.until(`/1 call from a Transaction Builder file/.test(document.body.innerText) && document.querySelector('.signing .seg.on')?.textContent.trim() === 'Private via URL'`, 'the draft rebuilt')
+  await editor.go(app)
+  await editor.click('Continue with 3 Safes')
+  await editor.click('Build transaction')
+  const field = 'textarea[aria-label="Transaction to copy"]'
+  for (const url of [old, brief]) {
+    await editor.type(field, url)
+    await editor.until(`/1 call from Safe Sync/.test(document.body.innerText) && document.querySelector('.signing .seg.on')?.textContent.trim() === 'Private via URL'`, 'the calls imported')
+    expect(await editor.js("return JSON.parse(document.querySelector('.payload textarea').value).meta")).toEqual({ name: '', createdFromSafeAddress: sb.team })
+  }
   await editor.click('Review 3 Safes')
   await editor.until(`/3 ready to sign/.test(document.body.innerText) && !document.querySelector('main .spin')`, 'the review again')
   await editor.click('Copy signing link')
@@ -1319,6 +1325,15 @@ test.skipIf(!enabled)('a link from before the short format is passed on short, a
   expect(again.txs).toEqual(batch.txs)
   expect(batchId(again)).toBe(batchId(batch))
   expect(again.src).toBeNull()
+  await editor.js("document.querySelector('.share-review a').click()")
+  await editor.until("document.querySelector('.batch .fingerprint') && document.querySelector('.count')", 'the signing page opened from Review')
+  expect(await editor.js(`return !!${editor.button('Edit')}`)).toBe(false)
+  await editor.js('history.back()')
+  await editor.until("document.querySelector('.review-card .share-review a')", 'the original review via Back')
+  expect(await editor.js("return document.querySelector('.share-review a').href")).toBe(oneClick)
+  await editor.click('← Back')
+  await editor.until("document.querySelector('.payload textarea')", 'the original draft')
+  expect(await editor.js("return JSON.parse(document.querySelector('.payload textarea').value).transactions")).toEqual(JSON.parse(source).transactions)
   expect(sb.service.requests).toEqual([])
 }, 120_000)
 
@@ -1331,6 +1346,13 @@ test.skipIf(!enabled)('a signing link puts the workflow and signature status bef
   await p.go(`${app}#${await encodeBatch({ title: 'Reserves', created: Date.now(), txs: [tx], labels: {}, src: null, signing: 'link' })}`)
   const rows = `[...document.querySelectorAll('.calls > li')].map(li => li.innerText.replace(/\\s+/g, ' '))`
   await p.until(`document.querySelectorAll('.calls .verified').length === 12`, 'all twelve calls, decoded')
+  const url = await here(p)
+  await p.click('Review calls')
+  await p.until(`document.activeElement.id === 'calls-heading' &&
+    document.activeElement.getBoundingClientRect().top < innerHeight &&
+    document.activeElement.getBoundingClientRect().top >= document.querySelector('.sticky').getBoundingClientRect().bottom`, 'a focused, visible call list')
+  expect(await here(p)).toBe(url)
+  await p.js("scrollTo({ top: 0, behavior: 'instant' })")
   // Keep the workflow in reach even when the decoded transaction is many screens tall.
   for (const width of [320, 390, 680, 681, 1280]) {
     await p.cdp('Emulation.setDeviceMetricsOverride', { width, height: 800, deviceScaleFactor: 1, mobile: false })
@@ -1455,9 +1477,78 @@ test.skipIf(!enabled)('one click ignores supplied labels and drafts, and the wal
   expect(asked.map(askedFor)).toEqual([`${ONE} ${tx.to} abi,compilation.name`])
   expectPrivate(asked, [tx.data, safeTxHash(tx), 'tracking'])
   expect(seen.every(r => r.url.startsWith(sb.rpc[ONE]) || r.url === asked[0].url.href)).toBe(true)
-  await p.click('Edit')
-  await p.until("document.querySelector('textarea[aria-label=\"Transaction to copy\"]')?.value.includes('0x11223344')", 'Edit from the signed bytes')
-  expect(await p.text()).not.toContain('Untrusted note')
+  expect(await p.js(`return !!${p.button('Edit')}`)).toBe(false)
+  const editor = await chrome.page()
+  await editor.go(app)
+  await editor.click('Continue with 3 Safes')
+  await editor.click('Build transaction')
+  await editor.click('Safe API')
+  const field = 'textarea[aria-label="Transaction to copy"]'
+  await editor.js(`window.saves = []; const save = Storage.prototype.setItem
+    Storage.prototype.setItem = function(k, v) { window.saves.push(v); return save.call(this, k, v) }`)
+  const [encoded, sigs] = shared.split('#')[1].split('.')
+  await editor.type(field, `https://elsewhere.invalid/#${await encodeBatch(source)}.${sigs}`)
+  await editor.until("document.querySelector('.payload textarea')?.value.includes('0x11223344')", 'the calls from the signed bytes')
+  expect(await editor.js("return JSON.parse(document.querySelector('.payload textarea').value).transactions")).toEqual([{ to: tx.to, value: tx.value, data: tx.data }])
+  expect(await editor.js("return document.querySelector('.signing .on').textContent.trim()")).toBe('Safe API')
+  expect(await editor.js("return window.saves.join(' ')")).not.toMatch(new RegExp(`${encoded}|${sigs}|Misleading|Untrusted|Different action`))
+  expect(await editor.js("return Object.keys(localStorage).filter(k => k.startsWith('safesync:link-proof:'))")).toEqual([])
+  expect(await here(editor)).toBe(app)
+  await leave(editor)
+  await leave(p)
+}, 45_000)
+
+test.skipIf(!enabled)('Build transaction refuses ambiguous or damaged imports and unlocks protected calls locally', async () => {
+  const p = await chrome.page(), asked = await fakeSourcify(p, () => ({ status: 404 }))
+  const tx = { ...await noop(ONE), data: encodeFunctionData({ abi: parseAbi(['function getThreshold() view returns (uint256)']) }) }
+  const b = signingFixture(tx), encoded = await encodeBatch(b), access = await createAccess(encoded)
+  const sigs = encodeSigs(b, [await ownerProof(tx, A0)])
+  const urls = [await encodeBatch({ ...b, txs: [tx, await noop(TWO)] }), encoded + '.broken', encoded + '.']
+  const field = 'textarea[aria-label="Transaction to copy"]'
+  await p.go(app)
+  await p.click('Continue with 3 Safes')
+  await p.click('Build transaction')
+  await p.type(field, app + '#' + encoded)
+  await p.until("document.querySelector('.payload .good')", 'the first import')
+  for (const fragment of urls) {
+    await p.type(field, app + '#' + fragment)
+    await p.until("document.querySelector('.errors') && !document.querySelector('.payload .good')", 'the failed import cleared the previous calls')
+    expect(await p.js(`return !!${p.button('Review 3 Safes')}`)).toBe(false)
+    expect(await p.js("return document.querySelector('.payload textarea').value")).toBe('')
+  }
+  const locked = await sealLink(access, encoded, sigs)
+  await p.click('Safe API')
+  await p.type(field, fileText(app + '#' + locked))
+  await p.until("document.querySelector('.unlock-source')", 'a protected payload')
+  expect(await p.js("return !!document.querySelector('#source-code')")).toBe(false)
+  expect(await p.js("return localStorage.getItem('safesync:draft')")).not.toContain(locked)
+  await p.click('Private via URL')
+  await p.type('#source-code', (await createAccess(encoded)).code)
+  await p.click('Unlock')
+  await p.until("document.querySelector('.errors')?.innerText.includes('does not match')", 'the incorrect code')
+  expect(await p.js("return document.querySelector('#source-code').value")).toBe('')
+  await checkNoOverflow(p)
+  await p.type('#source-code', access.code)
+  await p.click('Unlock')
+  await p.until("document.querySelector('.payload .good')", 'the protected calls imported')
+  expect(await p.js("return JSON.parse(document.querySelector('.payload textarea').value).transactions")).toEqual([{ to: tx.to, value: '0', data: tx.data }])
+  await p.click('Review 3 Safes')
+  await p.until(p.button('Copy access code'), 'a separately protected new draft')
+  expect(await p.js("return document.querySelector('#protect-link').checked")).toBe(true)
+  await p.click('Copy access code')
+  const fresh = await readAccess(await p.copied())
+  expect(fresh.code).not.toBe(access.code)
+  await p.click('Copy signing link')
+  const opened = await openLink(fresh, (await p.copied()).split('#')[1])
+  expect(opened.sigs).toBeUndefined()
+  expect((await decodeBatch(opened.batch)).txs).toHaveLength(3)
+  expect(await p.js("return JSON.parse(localStorage.getItem('safesync:draft'))")).toEqual({ signing: 'link' })
+  expect(await p.js("return JSON.stringify(localStorage)")).not.toMatch(new RegExp(`${access.code}|${locked}|${sigs}`))
+  await p.click('← Back')
+  await p.click('Safe API')
+  expect(await p.js("return JSON.parse(localStorage.getItem('safesync:draft')).source")).toBe('')
+  expect(await p.js("return localStorage.getItem('safesync:draft')")).not.toContain(tx.data)
+  expect(asked).toEqual([])
   await leave(p)
 }, 45_000)
 

@@ -11,7 +11,7 @@ import {
   batchId, batchKey, chainName, chainOf, checkedSafe, client, config, decodeBatch, decodeLink, delegateHash, delegateTypedData, describe, domainHash, encodeBatch, execData,
   executedAt, executionOutcome, type Executed, findSafe, isStale, linesFromTx, linesFromTxBuilder, messageHash, msg, normalizeSig, onchainHash, parseActions, parseProposersPath, pickNonce, prepareTarget,
   type ProposerChanges, proposersPath, readSafe, replacementNonce, resolveNames, revertData, revertReason, safeTxHash, settingsFrom, short, sigOwner, SIGNINGS, signingOf, totpNow, txBuilderFrom,
-  payloadKey, reviewBatch, UnsafeTransaction, validProposerLabel, walletTypedData, ZERO,
+  checkOperation, payloadKey, reviewBatch, UnsafeTransaction, validProposerLabel, walletTypedData, ZERO,
   type Action, type Batch, type Found, type NonceChoice, type Prepared, type Queued, type Signing, type Step, type Target, type Tx,
 } from './safe'
 import * as svc from './service'
@@ -54,7 +54,6 @@ type MenuAt = WalletAt | 'share'
 type DelegationLookup = { data?: svc.Delegation[]; promise: Promise<void> }
 /** Whether the connected wallet can pay to execute: unknown (empty) when the estimate fails, so execution says why. */
 type Gas = { checking?: boolean; low?: boolean; gas?: bigint; need?: bigint; have?: bigint }
-/** What the proposer entered. Edit never restores a draft supplied by a link. */
 /** One owner in the target: `from` is who it started as (none for an added owner), `to` who it becomes (null: removed). */
 type OwnerRow = { from?: string; to: string | null; at?: number } // at: when it was replaced, so replacements keep that order
 type Draft = {
@@ -66,7 +65,7 @@ type Draft = {
   nonces: Record<string, NonceChoice> // "chainId:safe" → the queued transaction to replace there; after the queue unless chosen
   protect?: boolean // an explicit choice for a private batch, never part of the Safe transaction
   signing: Signing // chosen before Review, so preparing a link or on-chain batch never asks the Safe service what's queued
-  // The calls a source was read as, kept with it: a reload or Edit rebuilds from them without looking the source up again
+  // The calls a source was read as, kept with it: a reload rebuilds from them without looking the source up again
   // (a Safe{Wallet} link is looked up in the Safe service, which a link or on-chain batch never asks).
   loaded?: { source: string; lines: string; note: string }
 }
@@ -126,7 +125,7 @@ const S = {
   previousTarget: null as PickTarget | null, pasteError: -1, ownerCheck: false,
   appearance: store.get<Appearance>('safesync:appearance', 'system'), showKey: false, resetting: false,
   walletError: '', connecting: false,
-  lines: '', sourceNote: '', loadingSource: false,
+  lines: '', sourceNote: '', loadingSource: false, importLink: '', protectedSource: false,
   preparing: false, prepared: [] as Prep[], errors: [] as string[], names: {} as Record<string, Address>, link: '',
   linkId: '', linkError: '', dropping: false, linkAccess: undefined as Access | undefined, linkFingerprint: '',
   pending: null as Pending | null, privatePage: undefined as PrivatePage | undefined, allowLookup: false, rejectedProofs: false,
@@ -311,7 +310,9 @@ function edited() {
 }
 // Private drafts stay in memory. Do not leave raw calldata in localStorage, including when switching from Safe API.
 function saveDraft() {
-  store.set('safesync:draft', S.d.signing === 'link' ? { signing: 'link' } : S.d)
+  // Never autosave a decrypted import, even if the proposer switches collection methods.
+  const draft = S.protectedSource ? { ...S.d, source: '', loaded: undefined } : S.d
+  store.set('safesync:draft', S.d.signing === 'link' ? { signing: 'link' } : draft)
 }
 
 // Keep its progress separate from the results. Partial responses must never choose the reference Safe.
@@ -485,22 +486,43 @@ function resume() {
 
 // ---------------------------------------------------------------- compose: replicate a transaction
 
+function builderSource({ txs }: Batch) {
+  txs.forEach(checkOperation)
+  if (new Set(txs.map(payloadKey)).size !== 1)
+    throw new Error('This batch has different calls across Safes. Choose a link with one shared set of calls.')
+  return txBuilderFrom(txs[0])
+}
+
 function restoreSource() {
-  if (S.stage > 1 && S.d.mode === 'replicate' && S.d.source && !S.lines) return loadSource()
+  if (S.stage > 1 && S.d.mode === 'replicate' && (S.d.source || S.importLink) && !S.lines) return loadSource()
 }
 
 let sourceRead = 0
-async function loadSource() {
-  const read = ++sourceRead, draft = S.d, src = draft.source.trim(), signing = draft.signing
+async function loadSource(credential?: string) {
+  const read = ++sourceRead, draft = S.d, src = draft.source.trim(), signing = draft.signing, fragment = S.importLink
+  const encrypted = fragment.startsWith(PRIVATE)
   // A late response belongs to the draft, editor and approval method that requested it.
   const current = () => read === sourceRead && S.mode === 'compose' && S.stage > 1 &&
-    S.d === draft && draft.mode === 'replicate' && draft.signing === signing && draft.source.trim() === src
+    S.d === draft && draft.mode === 'replicate' && draft.signing === signing && draft.source.trim() === src && fragment === S.importLink
   S.loadingSource = false
-  if (!src) { S.lines = ''; S.sourceNote = ''; S.errors = []; update(); return }
-  if (S.d.loaded?.source === src) { S.lines = S.d.loaded.lines; S.sourceNote = S.d.loaded.note; S.errors = []; return edited() }
+  if (encrypted && (!credential || signing !== 'link')) return update()
+  if (!fragment && !src) { S.lines = ''; S.sourceNote = ''; S.errors = []; update(); return }
+  if (!fragment && S.d.loaded?.source === src) { S.lines = S.d.loaded.lines; S.sourceNote = S.d.loaded.note; S.errors = []; return edited() }
   S.loadingSource = true; update()
   try {
-    if (src.startsWith('{')) {
+    if (fragment) {
+      const { batch } = await readSigningLink(fragment, encrypted ? await readAccess(credential!) : undefined)
+      if (!current()) return
+      // Import the calls alone. The proposer has already chosen the destination Safes and signing method.
+      const source = builderSource(batch)
+      const j = JSON.parse(source)
+      S.lines = linesFromTxBuilder(j)
+      S.sourceNote = `${plural(j.transactions.length, 'call')} from Safe Sync`
+      S.d.source = source
+      S.protectedSource = encrypted
+      if (encrypted) S.d.protect = true
+      S.importLink = ''
+    } else if (src.startsWith('{')) {
       const j = JSON.parse(src)
       S.lines = linesFromTxBuilder(j)
       S.sourceNote = `${plural(j.transactions.length, 'call')} from a Transaction Builder file`
@@ -508,7 +530,7 @@ async function loadSource() {
       const hashes = src.match(/0x[0-9a-fA-F]{64}(?![0-9a-fA-F])/g)
       const hash = hashes?.length === 1 ? hashes[0] as Hex : undefined
       const chain = chainOf(src.match(/safe=([a-z0-9-]+):/i)?.[1] ?? src.match(/^([a-z0-9-]+):0x/i)?.[1] ?? '')
-      if (!hash || !chain) throw new Error('Paste a Safe{Wallet} transaction link, or a Transaction Builder JSON file')
+      if (!hash || !chain) throw new Error('Paste a Safe Sync link, a Safe{Wallet} transaction link or Transaction Builder JSON')
       if (S.d.signing !== 'service') throw new Error("A Safe{Wallet} link is looked up in the Safe service, which this batch doesn't use: paste Transaction Builder JSON instead")
       const t = await svc.getTx(chain.id, hash)
       if (!current()) return
@@ -518,8 +540,12 @@ async function loadSource() {
       S.lines = linesFromTx(t)
       S.sourceNote = `From ${chain.name} ${short(t.safe)}, nonce ${t.nonce}`
     }
-    S.errors = []; S.d.loaded = { source: src, lines: S.lines, note: S.sourceNote }
-  } catch (e) { if (!current()) return; S.lines = ''; S.sourceNote = ''; S.errors = [msg(e)] }
+    S.errors = []; S.d.loaded = { source: S.d.source.trim(), lines: S.lines, note: S.sourceNote }
+  } catch (e) {
+    if (!current()) return
+    if (!encrypted) S.importLink = ''
+    S.lines = ''; S.sourceNote = ''; S.errors = [msg(e)]
+  }
   finally { if (read === sourceRead) { S.loadingSource = false; update() } }
   edited()
 }
@@ -784,16 +810,6 @@ function onlyOn(on: { chainId: number; safe: string }[]) {
   const chains = networks()
   return { safes, excluded: safes.flatMap(safe => chains.map(chainId => keyOf({ chainId, safe })).filter(k => !keys.has(k))) }
 }
-function draftOf(b: Batch): Draft {
-  // An original draft in this tab can preserve the owners editor. A received link cannot supply a second set of
-  // transactions, RPC settings, cached action lines or nonce choices through the Edit button.
-  if (S.linkFingerprint === batchKey(b)) return { ...structuredClone(S.d), protect: !!S.privatePage }
-  const d = asDraft({ ...onlyOn(b.txs), mode: 'replicate', signing: signingOf(b), protect: !!S.privatePage })
-  if (new Set(b.txs.map(payloadKey)).size !== 1) return d // no single source represents this batch
-  const first = b.txs[0].safe.slice(2).toLowerCase(), self = !b.txs.slice(1).some(tx => tx.data.toLowerCase().includes(first))
-  try { d.source = txBuilderFrom(b.txs[0], '', self) } catch { /* This draft needs a new source. */ }
-  return d
-}
 
 const LONG_TIP = 'Exceeds Telegram’s 4,096 characters. Drop the complete file on Safe Sync to open it.'
 /** The link as a text file. A file is only a link too long to paste: dropping it on the page opens it like the link. */
@@ -979,6 +995,21 @@ const onPage = () => S.mode === 'batch' && !!S.batch && shown === opened && loca
 const filePages = new Map<string, string>()
 let activeFile: string | undefined
 
+/** Use identical format and signature checks for opening a signing page and importing its calls. */
+async function readSigningLink(fragment: string, access?: Access) {
+  if (fragment.length > MAX_FILE) throw new Error('Link too long')
+  const dot = fragment.indexOf('.')
+  const { batch: given, sigs: signed } = access ? await openLink(access, fragment)
+    : { batch: dot < 0 ? fragment : fragment.slice(0, dot), sigs: dot < 0 ? undefined : fragment.slice(dot + 1) }
+  const { batch: decoded, legacy } = await decodeLink(given), batch = reviewBatch(decoded), mode = signingOf(batch)
+  if (mode !== 'link' && (access || signed !== undefined)) throw new Error('Wrong signature collection method')
+  if (signed !== undefined) {
+    const proofs = await signaturesFor(batch, { sigs: signed })
+    if (!proofs.length || proofs.some(([i]) => !batch.txs[i])) throw new Error('Invalid signature rows')
+  }
+  return { given, signed, decoded, legacy, batch, mode }
+}
+
 /** One-click batches open directly. Encrypted batches must authenticate before any transaction leaves this tab.
  * The creator still has the code for the exact link built here. A different link never inherits that unlock. */
 async function openBatch(fragment: string, from: 'link' | 'file' = 'link', credential?: string) {
@@ -999,17 +1030,8 @@ async function openBatch(fragment: string, from: 'link' | 'file' = 'link', crede
   }
   if (encrypted && !credential && !own) return prompt()
   try {
-    if (fragment.length > MAX_FILE) throw new Error('Link too long')
     const access = encrypted ? own && S.linkAccess ? S.linkAccess : await readAccess(credential ?? '') : undefined
-    const dot = fragment.indexOf('.')
-    const { batch: given, sigs: signed } = access ? await openLink(access, fragment)
-      : { batch: dot < 0 ? fragment : fragment.slice(0, dot), sigs: dot < 0 ? undefined : fragment.slice(dot + 1) }
-    const { batch: decoded, legacy } = await decodeLink(given), batch = reviewBatch(decoded), mode = signingOf(batch)
-    if (mode !== 'link' && (encrypted || signed !== undefined)) throw new Error('Wrong signature collection method')
-    if (signed !== undefined) {
-      const proofs = await signaturesFor(batch, { sigs: signed })
-      if (!proofs.length || proofs.some(([i]) => !batch.txs[i])) throw new Error('Invalid signature rows')
-    }
+    const { given, signed, decoded, legacy, batch, mode } = await readSigningLink(fragment, access)
     if (own && batchKey(batch) !== S.linkFingerprint) throw new Error('This link no longer matches your review')
     // Re-sharing an unencrypted batch drops sender-supplied titles, labels and editor state.
     const hasExtras = legacy || decoded.title || decoded.src !== null || Object.keys(decoded.labels).length
@@ -1480,7 +1502,27 @@ function fileProblem(e: unknown) {
 // A batch file dropped anywhere on the page opens. Only files: dragged text and links stay the browser's own.
 const inBuilder = () => !S.settingsOpen && S.mode === 'compose' && S.stage === 2 && S.d.mode === 'replicate'
 function setSource(source: string) {
-  S.d.source = source; S.lines = ''; S.sourceNote = ''; S.errors = []; edited(); void loadSource()
+  // Keep the incoming link (including signatures) out of the saved draft, even during decoding.
+  sourceRead++
+  S.d.loaded = undefined; S.d.source = ''; S.importLink = ''
+  S.lines = ''; S.sourceNote = ''; S.errors = []; S.loadingSource = false
+  const text = source.trim()
+  if (!text) S.protectedSource = false
+  if (!text.startsWith('{') && text.includes('#')) {
+    try {
+      const { batch, sigs } = readFile(text)
+      S.importLink = sigs ? `${batch}.${sigs}` : batch
+    } catch (e) { S.errors = [msg(e)]; return edited() }
+  } else if (text.startsWith('ss1-')) {
+    S.errors = ['Paste the protected link first, then enter its access code.']
+    return edited()
+  } else {
+    // A link pasted next to existing JSON shouldn't be written to disk as part of a malformed draft.
+    if (/#(?:private\/)?[\w-]{16}|ss1-[\w-]{86}/.test(text)) S.protectedSource = true
+    S.d.source = source
+  }
+  edited(); void loadSource()
+  if (S.importLink.startsWith(PRIVATE)) focusAfterRender('#source-code')
 }
 type ImportKind = 'batch' | 'json' | 'signatures'
 async function handleFile(file: File, kind: ImportKind | 'drop') {
@@ -2001,18 +2043,6 @@ function refresh() {
   S.rows.forEach(refreshRow)
 }
 
-function edit() {
-  if (!S.batch) return
-  opened++; stop()
-  S.d = draftOf(S.batch); cancelSearches(); S.previousTarget = null; S.ownerCheck = false
-  S.privatePage = undefined; S.batch = null; S.rows = []
-  S.errors = S.d.mode === 'replicate' && !S.d.source ? ['These transactions need different calls. Choose a new source before reviewing.'] : []
-  history.pushState({ stage: 2 }, '', location.pathname + location.search)
-  S.mode = 'compose'; S.stage = 2; S.found = []; S.lines = ''; S.sourceNote = ''; edited()
-  lookupAll().then(resume)
-  restoreSource()
-}
-
 // ---------------------------------------------------------------- view helpers
 
 function copy(text: string, done = 'Copied.') {
@@ -2314,7 +2344,7 @@ function reviewContent(txs: Tx[], labels: Record<string, string>, reviewed: Retu
   })
   return html`<section class=${S.mode === 'batch' ? 'card review-calls' : 'review-calls'} aria-labelledby="calls-heading">
     <div class="title-row">
-      <h2 id="calls-heading">Contract calls</h2>
+      <h2 id="calls-heading" tabindex="-1">Contract calls</h2>
       ${[...groups.values()].some(g => g.list.some(s => s.look?.state === 'deferred')) ? lookupChoice() : nothing}
       <span class="segs mini" role="group" aria-label="Show calls as">${view(false, 'Decoded')}${view(true, 'Raw')}</span>
     </div>
@@ -2569,7 +2599,9 @@ function ownersEditor() {
     </div>`
 }
 
-const PAYLOAD_TIP = `Transaction Builder JSON, as Safe{Wallet}'s Transaction Builder saves it:
+const PAYLOAD_TIP = `A Safe Sync link imports only its calls. Review the new batch for your selected Safes.
+
+Transaction Builder JSON, as Safe{Wallet}'s Transaction Builder saves it:
 {"transactions": [{"to": "0x…", "value": "0", "data": "0x…"}]}
 
 To make one, open Transaction Builder from New transaction in Safe{Wallet}, add the calls, and download the batch. A script can write the same file.`
@@ -2577,17 +2609,31 @@ const PAYLOAD_GUIDE = { href: 'https://help.safe.global/en/articles/40841-transa
 
 /** The payload to repeat on each selected Safe. */
 function replicateEditor() {
-  // A Safe{Wallet} link is looked up in the Safe service: a link or on-chain draft takes Transaction Builder JSON.
-  const service = S.d.signing === 'service'
-  const placeholder = service ? 'Safe{Wallet} transaction link, or Transaction Builder JSON' : 'Transaction Builder JSON'
+  const placeholder = S.d.signing === 'service' ? 'Safe Sync link, Safe{Wallet} transaction link or Transaction Builder JSON' : 'Safe Sync link or Transaction Builder JSON'
+  const unlock = () => {
+    const input = document.querySelector<HTMLInputElement>('#source-code')
+    if (!input || S.loadingSource) return
+    const code = input.value.trim()
+    if (!code) return input.focus()
+    input.value = ''
+    void loadSource(code)
+  }
   return html`
     <div class="title-row">
       <h2 class="choice-label payload-label">Payload${info(PAYLOAD_TIP, PAYLOAD_GUIDE)}</h2>
       <button class="ghost text-btn" @click=${() => chooseFile('json')}>${icon('upload')}Import JSON</button>
     </div>
     <div class="payload">
-      <textarea rows="6" spellcheck="false" autocapitalize="off" aria-label="Transaction to copy" placeholder=${placeholder}
-        .value=${live(S.d.source)} @input=${(e: any) => setSource(e.target.value)}></textarea>
+      ${S.importLink.startsWith(PRIVATE) ? html`<div class="row unlock-source">
+        ${S.d.signing === 'link' ? html`<input id="source-code" class="mono" type="password" autocomplete="off" spellcheck="false"
+          aria-label="Access code" placeholder="Access code" maxlength="128" @keydown=${(e: KeyboardEvent) => { if (e.key === 'Enter') unlock() }}>
+          <button ?disabled=${S.loadingSource} @click=${unlock}>${icon('lock')}Unlock</button>`
+          : html`<span class="grow small" role="status">Choose Private via URL to unlock this link.</span>`}
+        <button class="ghost icon-btn" aria-label="Cancel import" data-tip="Cancel import" @click=${() => {
+          setSource(''); focusAfterRender('.payload textarea')
+        }}>${icon('close')}</button>
+      </div>` : html`<textarea rows="6" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="Transaction to copy" placeholder=${placeholder}
+        .value=${live(S.d.source)} @input=${(e: any) => setSource(e.target.value)}></textarea>`}
       ${S.lines ? html`<div class="small good" role="status">${icon('check')} ${S.sourceNote}</div>` : nothing}
     </div>`
 }
@@ -2737,7 +2783,11 @@ function leaveProposers(stage: 1 | 2, mode?: Draft['mode']) {
   const out = new Set(S.d.excluded.map(lower))
   const same = S.pSafes.every(f => mine.has(lower(f.safe)) && !out.has(lower(keyOf(f))))
   const changed = !same || (mode && mode !== S.d.mode)
-  if (!same) { cancelSearches(); S.previousTarget = null; S.ownerCheck = false; S.d = asDraft({ ...onlyOn(S.pSafes), mode: S.d.mode, signing: S.d.signing }); S.found = []; S.lines = ''; S.sourceNote = '' }
+  if (!same) {
+    cancelSearches(); S.previousTarget = null; S.ownerCheck = false
+    S.d = asDraft({ ...onlyOn(S.pSafes), mode: S.d.mode, signing: S.d.signing })
+    S.found = []; S.lines = ''; S.sourceNote = ''; S.importLink = ''; S.protectedSource = false
+  }
   if (mode) S.d.mode = mode
   S.errors = []
   if (changed) edited()
@@ -2777,13 +2827,14 @@ const SIGNING_TEXT: Record<Signing, { label: string; about: string; status: stri
   service: { label: 'Safe API', status: '', signer: '',
     about: 'Sign without gas. Proposals and signatures go to the Safe Transaction Service and can be viewed by others in Safe{Wallet}.' },
   link: { label: 'Private via URL', status: 'Signatures by link',
-    about: 'Share one link with your multisig group. Anyone with the link can read it. Your RPC sees calldata. Nothing goes to the Safe service.',
-    signer: 'Signatures travel in the link, not through the Safe service. Anyone with access and enough signatures can execute.' },
+    about: 'Nothing goes to the Safe service. Anyone with the link can read it unless you require a code in Review. Your RPC sees calldata. Ordinary links look up contract addresses on Sourcify.',
+    signer: 'The link carries signatures. Anyone with enough signatures can execute. Your RPC sees calldata. Sourcify receives chain IDs and contract addresses.' },
   onchain: { label: 'Approve on-chain', status: 'Approvals on-chain · gas required',
     about: "Each signer sends an approveHash transaction to each Safe and pays its gas. Approvals are public and stay on-chain, so anyone can count them. Nothing goes to the Safe service.",
     signer: 'Each approval is public and costs gas. Safe Sync reads approvals directly from the Safe.' },
 }
-const how = (m: Signing) => icon(m === 'service' ? 'cloud' : m === 'link' ? 'lock' : 'cube')
+const how = (m: Signing, encrypted = false) => icon(m === 'service' ? 'cloud' : m === 'onchain' ? 'cube' : encrypted ? 'lock' : 'link')
+const PROTECTED_TIP = 'The link and access code unlock the batch. Your RPC sees calldata. Sourcify receives chain IDs and contract addresses only if you choose to look them up.'
 const NONCE_TIP = "Each Safe's on-chain nonce is used. Without the Safe service, what's queued isn't checked: agree on nonces with the other owners."
 const PROPOSERS_TIP = 'Proposers live in the Safe API: an owner adds or removes one with a signature, no transaction'
 
@@ -2985,7 +3036,7 @@ function reviewStage() {
   return html`<section class="card review-card">
     <div class="title-row">
       <h1 tabindex="-1">Review batch</h1>
-      <span class="review-method small">${how(mode)}<b>${SIGNING_TEXT[mode].label}</b>
+      <span class="review-method small">${how(mode, S.d.protect)}<b>${SIGNING_TEXT[mode].label}</b>
         ${mode === 'onchain' ? html`<span class="muted">· gas required</span>` : nothing}${viaService ? nothing : info(NONCE_TIP)}
         ${mode === 'link' ? html`<label class="protect" data-tip="Encrypt this batch. Anyone opening it will need a separate access code.">
           <input type="checkbox" id="protect-link" .checked=${S.d.protect === true} @change=${(e: Event) => {
@@ -3363,6 +3414,13 @@ function pendingView(p: Pending) {
   </section>`
 }
 
+// The URL fragment holds the batch. Move focus without navigating or changing that fragment.
+function reviewCalls() {
+  const heading = document.getElementById('calls-heading')
+  heading?.focus({ preventScroll: true })
+  heading?.closest('section')?.scrollIntoView({ block: 'start', behavior: motion.matches ? 'instant' : 'smooth' })
+}
+
 function batchView() {
   if (S.pending) return pendingView(S.pending)
   if (S.loadError) return html`<section class="card invalid-batch">
@@ -3379,10 +3437,10 @@ function batchView() {
   <section class="card batch">
     <div class="title-row">
       <h1 tabindex="-1">${titleFor(b.txs)}</h1>
-      <button class="ghost text-btn" @click=${edit} ?disabled=${S.signing || S.executing || S.waiting}>${icon('edit')}Edit</button>
+      <button class="ghost text-btn review-jump" @click=${reviewCalls}>Review calls${icon('jump')}</button>
     </div>
     <div class="batch-meta">
-      <span class="method small">${how(mode)}${app ? SIGNING_TEXT[mode].label : SIGNING_TEXT[mode].status}${info(app ? SIGNING_TEXT[mode].about : SIGNING_TEXT[mode].signer)}</span>
+      <span class="method small">${how(mode, !!S.privatePage)}${app ? SIGNING_TEXT[mode].label : SIGNING_TEXT[mode].status}${info(S.privatePage ? PROTECTED_TIP : app ? SIGNING_TEXT[mode].about : SIGNING_TEXT[mode].signer)}</span>
       <button class="ghost verify-toggle" aria-expanded=${S.showFingerprint} aria-controls="batch-verification"
         @click=${() => { S.showFingerprint = !S.showFingerprint; update() }}>${icon('fingerprint')}Verify batch${icon('down')}</button>
       <div id="batch-verification" ?hidden=${!S.showFingerprint}>

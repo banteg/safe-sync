@@ -339,8 +339,8 @@ export function linesFromTx(t: { safe: string; to: string; value: string; data: 
 }
 
 /**
- * One Safe transaction as Transaction Builder JSON, its calls exactly as they are. A link doesn't carry the source its
- * batch was made from, so Edit starts from this: read back, it gives the same action lines. `self` says the Safe's own
+ * One Safe transaction as Transaction Builder JSON, its calls exactly as they are. Importing a link uses only the
+ * transaction itself, regardless of any draft supplied alongside it. `self` says the Safe's own
  * address in its calls means "this Safe", whichever Safe repeats them; without it the address stays as written.
  */
 export function txBuilderFrom(tx: Tx, name = '', self = true): string {
@@ -927,7 +927,7 @@ export function reviewBatch(b: Batch): Batch {
     Object.freeze(tx)
   }
   Object.freeze(b.txs)
-  // Display and Edit are derived solely from the transaction fields. Discard all untrusted presentation and draft data.
+  // Review and import use the transaction fields alone. Discard all untrusted presentation and draft data.
   return Object.freeze({ ...b, title: '', labels: {}, src: null })
 }
 

@@ -16,9 +16,10 @@
 .review-method .info, .method .info { margin-left: -5px; }
 .share-review { gap: 7px; }
 .batch h1 { flex: 1; }
-.batch > .title-row .text-btn { margin-right: -8px; }
+.batch .review-jump { margin-right: -8px; gap: 4px; }
+.card.review-calls { scroll-margin-top: 12px; }
 .batch-meta { margin-top: -5px; gap: 5px 12px; }
-.batch-copy { margin-left: auto; }
+.batch-copy { margin-left: auto; margin-right: -8px; }
 .verify-toggle, .fingerprint { font-size: 12.5px; padding: 3px 6px; min-height: 28px; }
 .verify-toggle { gap: 5px; margin-left: -6px; }
 .verify-toggle .icon:last-child { width: 14px; transition: transform .16s; }
@@ -157,7 +158,7 @@ a.count:hover { color: var(--accent); background: var(--active); }
 .sticky { align-self: start; padding-block: 12px; gap: 7px; }
 @media (min-width: 681px) and (min-height: 740px) {
   .sticky:not(:has(.current, .notice, textarea, .executed)) { position: sticky; top: 10px; z-index: 2; box-shadow: var(--float); }
-  .checklist :is(a, button, input, textarea, tr), .card.review-calls :is(a, button) { scroll-margin-top: 195px; }
+  .checklist :is(a, button, input, textarea, tr), .card.review-calls, .card.review-calls :is(a, button) { scroll-margin-top: 195px; }
 }
 .sticky .connect-row .menu { left: auto; right: 0; }
 .sticky strong.grow, .done-msg { font-size: 14px; font-weight: 590; }
