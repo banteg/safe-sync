@@ -2062,14 +2062,19 @@ function copy(text: string, done = 'Copied.') {
  * A copy button that answers with a check (or turns red) for a moment. The feedback lives on the button itself, so only
  * the one clicked answers, wherever else the same address shows.
  */
-const copyClick = (text: string, tip: string) => (e: Event) => {
+const copyClick = (text: string, tip?: string) => (e: Event) => {
   e.stopPropagation() // rows open and close on click
   const b = e.currentTarget as HTMLElement
   const answer = (ok: boolean) => {
     b.classList.remove('ok', 'failed'); void b.offsetWidth // restart the check's animation on a second click
     b.classList.add(ok ? 'ok' : 'failed'); b.dataset.tip = ok ? 'Copied' : "Couldn't copy"; showTip(b)
     clearTimeout(Number(b.dataset.timer))
-    b.dataset.timer = String(setTimeout(() => { b.classList.remove('ok', 'failed'); b.dataset.tip = tip; if (tipFor === b) showTip(b) }, 1500))
+    b.dataset.timer = String(setTimeout(() => {
+      b.classList.remove('ok', 'failed')
+      if (tip) b.dataset.tip = tip
+      else delete b.dataset.tip
+      if (tipFor === b) showTip(tip ? b : null)
+    }, 1500))
   }
   if (!navigator.clipboard?.writeText) return answer(false)
   navigator.clipboard.writeText(text).then(() => answer(true), () => answer(false))
@@ -2092,9 +2097,12 @@ const addr = (a: string, labels: Record<string, string> = S.batch?.labels ?? {},
   html`<span class="addr"><span class=${cls} data-tip=${a} tabindex="0">${short(a)}</span>${copyButton(a)}</span>${labels[a.toLowerCase()] ? html` <span class="label">(${labels[a.toLowerCase()]})</span>` : nothing}`
 // Give small screens one natural break between the two halves without changing the copied address.
 const fullAddress = (a: string) => html`${a.slice(0, 22)}<wbr>${a.slice(22)}`
-/** Always show the full address for a transaction target or argument. */
-const tapAddr = (a: string, labels: Record<string, string>, full = false) =>
-  html`<button class="tap" aria-label=${`Copy ${full ? a : short(a)}`} aria-description=${a} data-tip=${a} @click=${copyClick(a, a)}>${full ? fullAddress(a) : short(a)}</button>${labels[a.toLowerCase()] ? html` <span class="label">(${labels[a.toLowerCase()]})</span>` : nothing}`
+/** Only shortened addresses need a tooltip to reveal the full value. */
+const tapAddr = (a: string, labels: Record<string, string>, full = false) => {
+  const tip = full ? undefined : a
+  return html`<button class="tap" aria-label=${`Copy ${full ? a : short(a)}`} aria-description=${tip ?? nothing} data-tip=${tip ?? nothing}
+    @click=${copyClick(a, tip)}>${full ? fullAddress(a) : short(a)}</button>${labels[a.toLowerCase()] ? html` <span class="label">(${labels[a.toLowerCase()]})</span>` : nothing}`
+}
 /** Custom chains keep the same space for an icon as the built-in networks. */
 const logo = (id: number) => LOGO[id] ? html`<img class="logo" src=${LOGO[id]} alt="">` : html`<span class="logo fallback-logo" aria-hidden="true">${icon('chain')}</span>`
 const chainChip = (id: number) => html`<span class="chip" data-tip=${chainName(id)}>${logo(id)}${chainOf(id)?.short ?? id}</span>`

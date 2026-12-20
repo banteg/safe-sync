@@ -1458,9 +1458,19 @@ test.skipIf(!enabled)('a signing link puts the workflow and signature status bef
   await p.until(`document.querySelectorAll('.calls > li').length === 5`, 'the list folded again')
   await p.click('Show 7 more calls')
   await p.until(`document.querySelectorAll('.calls > li').length === 12`, 'all twelve calls again')
-  // An address in a call is copied by clicking it.
+  // Full targets and arguments need no address tooltip, even after the copy feedback clears.
+  expect(await p.js(`
+    const target = document.querySelector('.calls-head .tap'), arg = document.querySelector('.calls .tap')
+    target.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }))
+    const hover = !!document.querySelector('.tip.on')
+    arg.focus({ preventScroll: true })
+    return [hover, !!document.querySelector('.tip.on'), arg.ariaLabel]
+  `)).toEqual([false, false, `Copy ${VAULT}`])
   await p.js(`document.querySelector('.calls .tap').click()`)
   expect(await p.copied()).toBe(VAULT)
+  expect(await p.js("return document.querySelector('.tip.on')?.textContent")).toBe('Copied')
+  await p.until("!document.querySelector('.calls .tap.ok')", 'copy feedback to clear')
+  expect(await p.js("return !!document.querySelector('.review-calls .tap[data-tip], .tip.on')")).toBe(false)
 }, 60_000)
 
 /** Watch the sandbox's own requests. Its local test wallet signs via eth_signTypedData_v4 on the local chain. */
