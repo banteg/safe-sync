@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 import { deflateRawSync } from 'node:zlib'
-import { concat, getAddress, keccak256, pad, toHex, type Address, type Hex } from 'viem'
+import { concat, encodeAbiParameters, getAddress, keccak256, pad, toHex, type Address, type Hex } from 'viem'
 import { compactBatches, readCompact } from '../src/compact'
 import { separateOperands, restoreOperands } from '../src/operands'
 import { batchKey, decodeBatch, decodeLink, packMultiSend, reviewBatch, safeTxHash, type Batch, type Tx } from '../src/safe'
@@ -16,12 +16,18 @@ const varied = send((['0x00ff', '0x0100', '0xabcd', '0x0000'] as Hex[]).map(data
 const code: Tx = { ...base, data: `0x${'5b6100005b610004'.repeat(5)}61` }
 
 test('published v4 layouts decode independently of the writer, including carry and wraparound', async () => {
+  const array = concat(['0x01020304', encodeAbiParameters([{ type: 'bytes[]' }], [['0x', '0xff', '0x010203']])])
+  const prefixed = concat(['0x01020304', encodeAbiParameters([{ type: 'bytes32' }, { type: 'bytes[]' }],
+    [`0x${'11'.repeat(32)}`, ['0x0a00ff', '0x0a0100', '0x0a0000']])])
   const examples: [string, Tx][] = [
     ['Y2l8wc4oiAWwczCU81rOAQA', base],
     ['Y2l8wc4oiAWwC7NwsDD852BhZOBgWX0WyGYQ-emUCwA', varied],
     ['Y-l8wc4oiAWwC7OwMHOwMDCuZvjPcJbBONhNEgA', varied],
     ['Y5n5gp1REAtgF2ZhYeBgYPjPAsQMDKtC_jOeNbZYJDgXAA', varied],
     ['YznI4Mwg9YKdURALYOcIik7EhImMjKysnJy8vAKC_9ZkpgMA', code],
+    ['Y2l9wc4oiAWwczAwMjGzMDMw_WdjZGLOqe9rBwA', { ...base, data: array }],
+    ['Y-l9wc4oiAWwczAyMjGzYJNCBszMjFwMjAz_GRjOl29fAAA', { ...base, data: prefixed }],
+    ['Y5n7gp1REAtg52BkZGJmwSaFDJiZGbgY_jMw_P_PyFAZWmYAAA', { ...base, data: prefixed }],
   ]
   for (const [encoded, tx] of examples) {
     expect(await decodeLink(encoded)).toEqual({ batch: batch(tx), legacy: false })
@@ -77,7 +83,7 @@ test('compact framing rejects a wrong version, mode, layout, checksum or incompl
     expect(() => readCompact(Uint8Array.from([...bytes, 0]))).toThrow()
   }
   const [bytes] = compactBatches(batch(base))
-  for (const flags of [0, 1, 3, 0x83, 0x84, 0x90, 0xa1, 0xc9]) {
+  for (const flags of [0, 1, 3, 0x83, 0x94, 0x90, 0xa1, 0xc4, 0xc9]) {
     const changed = bytes.slice()
     changed[1] = flags
     expect(() => readCompact(changed)).toThrow('Unsupported')
@@ -90,6 +96,20 @@ function frame(flags: number, ...tail: number[]) {
   const bytes = Uint8Array.from([4, flags, 0, 1, ...new Uint8Array(20).fill(17), 0, ...tail])
   return Uint8Array.from([...bytes, ...keccak256(bytes, 'bytes').subarray(0, 4)])
 }
+
+test('bytes[] expansion counts offsets, lengths and padding before restoring calldata', () => {
+  const prefix = [8, 0, 1, 2, 3, 4]
+  const empty = new Array(1022).fill(0)
+  const largest = readCompact(frame(0x85, ...prefix, 0xfe, 7, ...empty))
+  expect(largest.txs[0].data).toBe(concat(['0x01020304', encodeAbiParameters([{ type: 'bytes[]' }], [empty.map(() => '0x' as const)])]))
+  for (const bytes of [
+    frame(0x85, 8, 4), frame(0x85, 10, 0, 1, 2, 3, 4, 2, 0, 0),
+    frame(0x85, ...prefix, 0), frame(0x85, ...prefix, 1, 0), frame(0x85, ...prefix, 2, 0),
+    frame(0x85, ...prefix, 2, 0, 0, 0), frame(0x85, ...prefix, 0xff, 7, ...empty, 0),
+    frame(0x85, ...prefix, 0xfe, 7, ...empty.slice(2), 2, 0, 2, 0),
+    frame(0x8d, ...prefix, 0xfe, 7, 2, 3, 0, 0), frame(0x9d, ...prefix, 2, 2, 7, 0, 0),
+  ]) expect(() => readCompact(bytes)).toThrow()
+})
 
 test('v4 address IDs stay fixed when the list of supported deployments changes', () => {
   const targets = Array.from({ length: 9 }, (_, i) => readCompact(frame(0x81, (i + 2) << 3, 0)).txs[0].to)

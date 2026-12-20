@@ -2,15 +2,16 @@
 // shared payloads across chains, presentation data and larger batches.
 import { getAddress, hexToBytes, keccak256 } from 'viem'
 import {
-  getData, hex, joinMultiSend, MAX_CALLS, putData, reader, sameBytes, spend, splitMultiSend, writer,
+  COMPACT_LIMIT as LIMIT, getData, hex, joinBytesArray, joinMultiSend, MAX_CALLS, MAX_PREFIX_WORDS,
+  paddedSize, putData, reader, sameBytes, spend, splitMultiSend, writer,
   type Inner, type Reader, type Room, type Writer,
 } from './linkBytes'
 import { restoreOperands, separateOperands } from './operands'
 import type { Batch, Tx } from './safe'
 
-const LIMIT = 0xffff, CHECK = 4
+const CHECK = 4
 const MODES = ['service', 'link', 'onchain'] as const
-const ROWS = 0, COLUMNS = 8, DIFFERENCES = 24, OPERANDS = 64
+const ROWS = 0, ARRAY = 4, COLUMNS = 8, DIFFERENCES = 24, OPERANDS = 64
 // Permanent wire IDs, independent of the app's supported deployments or trust checks.
 // 0 is a literal address, 1 is the Safe. Never reorder or repurpose an ID.
 const TARGETS = [
@@ -47,9 +48,10 @@ const shared = (mask: Uint8Array, i: number) => mask[i >> 3] & (1 << (i & 7))
 
 // Equal-width calls can share constant byte positions. Store each changing
 // column together. Differences are big-endian subtraction modulo 256 ** width.
-function readColumns(r: Reader, count: number, differences: boolean) {
+function readColumns(r: Reader, count: number, differences: boolean, arrayRoom?: Room) {
   const width = r.int()
   if (count < 2 || width < 2 || width > Math.floor(LIMIT / count)) throw new Error('Bad call dimensions')
+  if (arrayRoom) spend(arrayRoom, count * paddedSize(width))
   const mask = r.take(Math.ceil(width / 8))
   if (width % 8 && mask[mask.length - 1] >> (width % 8)) throw new Error('Bad column mask')
   const template = new Uint8Array(width)
@@ -84,13 +86,30 @@ function readCalls(r: Reader, safe: Uint8Array, room: Room, columns: boolean, di
   return joinMultiSend(calls)
 }
 
+// The prefix is literal. Rebuild only the final bytes[] and its offset. Each
+// element is data, never another layout, even when it contains nested calls.
+function readArray(r: Reader, room: Room, layout: number) {
+  const words = r.u8()
+  if (words > MAX_PREFIX_WORDS) throw new Error('Bad array prefix')
+  const prefix = r.take(4 + 32 * words), count = r.int()
+  if (count < 2 || count > MAX_CALLS) throw new Error('Bad array count')
+  spend(room, prefix.length + 64 + 64 * count)
+  const items = layout === ROWS ? Array.from({ length: count }, () => {
+    const item = getData(r, room)
+    spend(room, paddedSize(item.length) - item.length)
+    return item
+  }) : readColumns(r, count, layout === DIFFERENCES, room)
+  return joinBytesArray(prefix, items)
+}
+
 // 4, 1xxxxxxx (layout and two mode bits), body, checksum. The high bit keeps the
 // v3 and v4 headers disjoint even if the version byte alone is changed.
 export function readCompact(bytes: Uint8Array): Batch {
-  const flags = bytes[1], mode = MODES[flags & 3], layout = flags & 0x7c
+  const flags = bytes[1], mode = MODES[flags & 3], array = !!(flags & ARRAY), layout = flags & 0x78
   if (bytes[0] !== 4 || !(flags & 0x80)) throw new Error('Unsupported batch version')
   if (!mode) throw new Error('Unsupported signing mode')
-  if (![ROWS, COLUMNS, DIFFERENCES, OPERANDS].includes(layout)) throw new Error('Unsupported batch layout')
+  if (![ROWS, COLUMNS, DIFFERENCES, OPERANDS].includes(layout) || (array && layout === OPERANDS))
+    throw new Error('Unsupported batch layout')
   if (bytes.length > LIMIT || bytes.length < 2 + CHECK) throw new Error('Bad batch length')
   const payload = bytes.subarray(2, -CHECK)
   const body = layout === OPERANDS ? restoreOperands(payload) : payload
@@ -98,8 +117,10 @@ export function readCompact(bytes: Uint8Array): Batch {
   const r = reader(body), room = { left: LIMIT }
   const created = r.int(), chainId = r.int(), safe = r.take(20), nonce = r.int()
   const call = readCall(r, safe), columns = layout === COLUMNS || layout === DIFFERENCES
-  if (columns && !call.multi) throw new Error('Missing calls')
-  const data = call.multi ? readCalls(r, safe, room, columns, layout === DIFFERENCES) : getData(r, room)
+  if (array && call.multi) throw new Error('Conflicting call layouts')
+  if (columns && !call.multi && !array) throw new Error('Missing calls')
+  const data = array ? readArray(r, room, layout)
+    : call.multi ? readCalls(r, safe, room, columns, layout === DIFFERENCES) : getData(r, room)
   if (!r.end()) throw new Error('Trailing batch bytes')
   const tx = { chainId, safe: getAddress(hex(safe)), nonce, to: getAddress(hex(call.to)), operation: call.op, value: call.value.toString(), data: hex(data) }
   return { title: '', created, labels: {}, src: null, txs: [tx], ...(mode === 'service' ? {} : { signing: mode }) }

@@ -3,6 +3,7 @@
 import { bytesToHex, hexToBigInt, hexToBytes, toHex, type Hex } from 'viem'
 
 export const MAX_TXS = 256, MAX_CALLS = 4096
+export const COMPACT_LIMIT = 0xffff, MAX_PREFIX_WORDS = 3
 export function checkCount(n: number) {
   if (!n || n > MAX_TXS) throw new Error(`A batch needs 1 to ${MAX_TXS} transactions`)
 }
@@ -114,4 +115,27 @@ export function joinMultiSend(calls: Inner[]): Uint8Array {
     i += 85 + c.data.length
   }
   return d
+}
+
+// An ABI bytes[] after a selector and up to three opaque words. Offsets within
+// the array are relative to the first element offset, just after the count.
+export const paddedSize = (n: number) => Math.ceil(n / 32) * 32
+export function joinBytesArray(prefix: Uint8Array, items: Uint8Array[]): Uint8Array {
+  const size = items.reduce((total, item) => total + 64 + paddedSize(item.length), prefix.length + 64)
+  if (size > COMPACT_LIMIT) throw new Error('Too long')
+  const data = new Uint8Array(size), view = new DataView(data.buffer)
+  // Every offset, count and length fits in the final two bytes of its ABI word.
+  const put = (at: number, n: number) => view.setUint16(at + 30, n)
+  data.set(prefix)
+  put(prefix.length, prefix.length - 4 + 32)
+  put(prefix.length + 32, items.length)
+  const start = prefix.length + 64
+  let at = start + 32 * items.length
+  for (const [i, item] of items.entries()) {
+    put(start + 32 * i, at - start)
+    put(at, item.length)
+    data.set(item, at + 32)
+    at += 32 + paddedSize(item.length)
+  }
+  return data
 }
