@@ -115,6 +115,22 @@ test('multicall decodes exact children in order, with their own ABI provenance, 
   expect(describe(call(concat([data, '0x00'])), decode)[0].nested).toBeUndefined()
 })
 
+test('only an exact call to the Immutable Create2 Factory predicts an address', () => {
+  const to = '0x0000000000FFe8B47B3e2130213B802212439497'
+  const explain = knows(fns(wrappers), { called: contract(to, 'ImmutableCreate2Factory') })
+  const salt = `0x${'00'.repeat(31)}42` as Hex, code = '0x6001600c60003960016000f300'
+  const data = encodeFunctionData({ abi: wrappers, functionName: 'safeCreate2', args: [salt, code] })
+  const [step] = describe(call(packMultiSend([{ to, value: 0n, data }]), { to: MULTISEND, operation: 1 }), explain)
+  // Factory.findCreate2Address(salt, code)
+  expect(step.predictedAddress).toBe('0x8f5216819AcCBADa7Ae6396Da34DB400BeB06c1c')
+  expect(step.args.map(a => a.value)).toEqual([salt, code])
+  expect(step.nested).toBeUndefined()
+  expect(describe(call(data, { to }))[0].predictedAddress).toBeUndefined()
+  expect(describe(call(data), decode)[0].predictedAddress).toBeUndefined()
+  expect(describe(call(data, { to, operation: 1 }), explain)[0].predictedAddress).toBeUndefined()
+  expect(describe(call(concat([data, '0x00']), { to }), explain)[0].predictedAddress).toBeUndefined()
+})
+
 test('an opaque argument never triggers an inner lookup even if it contains a known call', () => {
   const { asked, explain } = asking(decode)
   const data = [

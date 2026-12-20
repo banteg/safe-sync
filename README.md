@@ -185,6 +185,11 @@ Fold a group with its chevron. An amber triangle counts unresolved calls inside 
 count to inspect a long argument. **Raw** always shows the original calldata. A warning appears
 if decoding would exceed four nested levels or 128 inner calls per transaction.
 
+For a verified `safeCreate2(bytes32,bytes)` call to the
+[Immutable Create2 Factory](https://etherscan.io/address/0x0000000000FFe8B47B3e2130213B802212439497#code),
+**Predicted address** shows the [CREATE2 address](https://eips.ethereum.org/EIPS/eip-1014) computed
+locally from the factory, salt and initialization code. Deployment can still revert.
+
 ## Good to know
 
 - **Local storage.** Private drafts stay in memory. This browser can remember signatures for the same
