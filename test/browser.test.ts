@@ -551,9 +551,13 @@ test.skipIf(!enabled)('owner calls use the common verified ABI review and group 
   const txs = [tx(ONE, first), { ...tx(ONE, second), nonce: 1 }, tx(TWO, first), { ...tx(ONE, first), safe: A0.address }, { ...tx(ONE, first), safe: A4.address }]
   const batch: Batch = { title: 'Review calldata', created: Date.now(), labels: {}, src: null, signing: 'link', txs }
   const p = await chrome.page()
+  let sourceAvailable = false
   const requests = await fakeSourcify(p, (chainId, address, fields) => {
     const base = { chainId: String(chainId), address, match: 'exact_match', runtimeMatch: 'exact_match', creationMatch: 'exact_match' }
     if (chainId === TWO) return { status: 404 }
+    if (address === implementation && fields === 'sources') return sourceAvailable
+      ? { body: { ...base, sources: { 'Safe.sol': { content: 'contract Safe {}' } } } }
+      : { status: 404 }
     if (address === safe && fields === 'proxyResolution') return { body: { ...base, proxyResolution: { isProxy: true, implementations: [{ address: implementation, name: 'Safe' }] } } }
     if (address === safe) return { body: { ...base, abi: [], compilation: { name: 'SafeProxy' } } }
     if (address === implementation) return { body: { ...base, abi, compilation: { name: 'Safe' } } }
@@ -591,7 +595,19 @@ test.skipIf(!enabled)('owner calls use the common verified ABI review and group 
   expect(await p.js("return !!document.querySelector('tr.details, .transaction-toggle')")).toBe(false)
   await p.js("document.querySelector('button[aria-label^=\"Details for\"]').click()")
   const detail = await p.js("return document.querySelector('tr.details').innerText")
-  for (const value of ['swapOwner', 'prevOwner', A0.address, A1.address, EXECUTOR.address, implementation.slice(0, 6), 'View verified source']) expect(detail).toContain(value)
+  for (const value of ['swapOwner', 'prevOwner', A0.address, A1.address, EXECUTOR.address, implementation.slice(0, 6), 'Source']) expect(detail).toContain(value)
+  // A proxy shows both addresses, but only the implementation supplied the ABI and source.
+  expect(requests).toHaveLength(4)
+  await p.click('Source for Safe')
+  await p.until("document.querySelector('.origin .warn')", 'a missing source')
+  await p.click('Source for Safe')
+  expect(await p.js("return !!document.querySelector('.origin .warn')")).toBe(false)
+  await p.click('Source for Safe')
+  await p.until("document.querySelector('.origin .warn')", 'the retry option')
+  sourceAvailable = true
+  await p.click('Try again')
+  await p.until("document.querySelector('.origin pre')?.textContent === 'contract Safe {}'", 'the implementation source')
+  expect(requests.slice(4).map(askedFor)).toEqual(Array(3).fill(`${ONE} ${implementation} sources`))
   await leave(p)
 }, 45_000)
 
@@ -921,7 +937,7 @@ test.skipIf(!enabled)("before any wallet: calls decoded by their contracts' veri
   await p.js(`[...document.querySelectorAll('.change button')].find(b => b.textContent.trim() === 'Retry lookup').click()`)
   await p.until(`document.querySelectorAll('.change .verified').length === 5 && ![...document.querySelectorAll('button')].some(b => b.textContent.trim() === 'Retry lookup')`, 'the call decoded on a second try')
   // A check's tooltip says whose verified ABI decoded the call; how Sourcify matched it is in the details only.
-  expect(await p.js(`return [...document.querySelectorAll('.change .verified')].map(e => e.dataset.tip).filter(t => !t.startsWith('Decoded with the verified ABI of ') || /match/.test(t))`)).toEqual([])
+  expect(await p.js(`return [...document.querySelectorAll('.change .verified')].map(e => e.dataset.tip).filter(t => !t.startsWith('Verified ABI · ') || /match/.test(t))`)).toEqual([])
   marks = await summaries(p)
   expect(marks.map(s => [s.undecoded, s.retry, s.verified])).toEqual([[false, 0, 3], [false, 0, 1], [true, 0, 0], [false, 0, 1]])
   expect(marks[3].text).toContain(`1 call on ${OFFLINE}`)
@@ -932,19 +948,24 @@ test.skipIf(!enabled)("before any wallet: calls decoded by their contracts' veri
 
   kv = await details('OP Mainnet')
   expect(kv).toContain(`rebalance on ${PROXY} amounts uint256[] [1, ${big}] to address this Safe`)
-  expect(kv).toContain(`Called proxy ReserveProxy ${short(PROXY)} (match, metadata differs). Decoded with the ABI Sourcify verified for its implementation ReserveV2 ${short(IMPL)} (exact match), as Sourcify resolved it at`)
+  expect(kv).toContain(`Proxy ReserveProxy ${short(PROXY)} Match (metadata differs)`)
+  expect(kv).toMatch(/Resolved \d\d:\d\d UTC/)
+  expect(kv).toContain(`Implementation ReserveV2 ${short(IMPL)} Sourcify · Exact match`)
+  await p.js(`document.querySelector('tr.details .contract-ref[aria-description="${IMPL}"]').click()`)
+  expect(await p.copied()).toBe(IMPL)
   kv = await details('Arbitrum One')
   expect(kv).toContain('Not verified on Sourcify for this chain')
   kv = await details('Ethereum Mainnet')
   expect(kv).toContain(`configureReserve on ${VAULT} reserve address ${VAULT}`)
-  expect(kv).toContain('Decoded with the ABI Sourcify verified for ReserveVault')
+  expect(kv).toContain('ReserveVault Sourcify · Exact match')
   expect(asked.filter(a => a.url.searchParams.get('fields') === 'sources')).toEqual([])
-  await p.js(`[...document.querySelectorAll('tr.details button')].find(b => b.textContent.trim() === 'View verified source').click()`)
+  await p.click('Source for ReserveVault')
   await p.until(`document.querySelector('.source pre')?.textContent.includes('ReserveVault')`, 'the source')
   expect(await p.js(`return [document.querySelector('.source pre').textContent, document.querySelector('.source pre b'), [...document.querySelectorAll('.source option')].map(o => o.textContent)]`))
     .toEqual(['contract ReserveVault { /* <b>not markup</b> */ }', null, ['src/ReserveVault.sol', 'lib/Math.sol']])
-  await p.click('Hide source')
-  await p.js(`[...document.querySelectorAll('tr.details button')].find(b => b.textContent.trim() === 'View verified source').click()`)
+  await p.click('Source for ReserveVault')
+  expect(await p.js("return !!document.querySelector('.source')")).toBe(false)
+  await p.click('Source for ReserveVault')
   await p.until(`document.querySelector('.source pre')`, 'the source again')
   expect(asked.filter(a => a.url.searchParams.get('fields') === 'sources')).toHaveLength(1)
 
@@ -1612,12 +1633,17 @@ test.skipIf(!enabled)('nested review opens in order, folds to a warning count, a
     expect(await page.copied()).toBe(bytes)
   }
   expect(asked.map(askedFor)).toEqual([`${ONE} ${A4.address} abi,compilation.name`, `${ONE} ${A4.address} proxyResolution`])
-  await page.click('View verified source')
+  expect(await page.js("return document.querySelector('.abi-signature').textContent")).toBe('setController(address)')
+  const toggle = "document.querySelector('.call-verification .source-toggle')"
+  expect(await page.js(`return [${toggle}.textContent, ${toggle}.ariaExpanded]`)).toEqual(['Source', 'false'])
+  await page.click('Source')
   await page.until("document.querySelector('.source pre')?.textContent === 'contract Example {}'", 'inline source')
   await page.js("const s = document.querySelector('.source select'); s.selectedIndex = 1; s.dispatchEvent(new Event('change'))")
   expect(await page.js("return document.querySelector('.source pre').textContent")).toBe('library Helper {}')
   await checkNoOverflow(page)
-  await page.click('Hide source')
+  expect(await page.js(`return ${toggle}.ariaExpanded`)).toBe('true')
+  await page.click('Source')
+  expect(await page.js(`return ${toggle}.ariaExpanded`)).toBe('false')
   await page.click('Verified ABI for setController, call 1.1.1')
   expect(await page.js("return !!document.querySelector('.call-verification, .source')")).toBe(false)
   expect(asked.slice(2).map(askedFor)).toEqual([`${ONE} ${A4.address} sources`])

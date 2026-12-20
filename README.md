@@ -176,8 +176,8 @@ Ordinary signing links automatically look up verified ABIs. Access-code links an
 drafts use fresh cached ABIs until you choose **Decode with Sourcify** to look up missing details.
 [Sourcify](https://sourcify.dev) receives the chain, contract address and requested
 fields. Decoding happens locally. The app checks the function encoding against the original bytes,
-identifies proxy implementations and shows undecoded bytes. **View verified source** fetches source
-files on demand. Even a matching ABI cannot establish what a call will do when it executes.
+identifies proxy implementations and shows undecoded bytes. Select **Source** to load verified code
+on demand. Even a matching ABI cannot establish what a call will do when it executes.
 
 **Decoded** opens recognized nested calls in order. Safe Sync uses the same contract's ABI for
 `multicall` entries and each encoded target's ABI for supported Safe, MultiSend and Multicall3 calls.

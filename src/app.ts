@@ -4,7 +4,7 @@ import { html, nothing, render, type TemplateResult } from 'lit-html'
 import { guard } from 'lit-html/directives/guard.js'
 import { keyed } from 'lit-html/directives/keyed.js'
 import { live } from 'lit-html/directives/live.js'
-import { formatEther, getAddress, isAddress, toHex, type AbiParameter, type Address, type Hex } from 'viem'
+import { formatEther, getAddress, isAddress, toFunctionSignature, toHex, type AbiParameter, type Address, type Hex } from 'viem'
 import { CHAINS } from './chains'
 import { LOGO } from './logos'
 import { icon, avatar } from './icons'
@@ -2248,9 +2248,8 @@ const lookupChoice = () => html`<button class="ghost text-btn" data-tip="Sourcif
   @click=${() => { S.allowLookup = true; verified.beginReview(); update() }}>Decode with Sourcify</button>`
 const decoding = (s: Step) => s.look?.state === 'idle' || s.look?.state === 'loading'
 const MAX_SHOWN = 300_000
-/** Shows (or hides) a verified contract's source under the call `where`: one request per contract, when asked. */
-function viewSource(c: verified.Contract, where: string) {
-  if (S.viewing?.where === where && S.viewing.chainId === c.chainId && eq(S.viewing.address, c.address) && S.viewing.state !== 'error') return void ((S.viewing = null), update())
+/** Load source only on request. Each call can show its own contract or proxy implementation. */
+function viewSource(c: verified.Contract | Viewing, where: string) {
   const v: Viewing = (S.viewing = { where, chainId: c.chainId, address: c.address, name: c.name, state: 'loading' })
   update()
   verified.source(c.chainId, c.address).then(src => {
@@ -2262,9 +2261,9 @@ function viewSource(c: verified.Contract, where: string) {
 }
 function sourceView(v: Viewing) {
   const repo = html`<a href=${verified.repoLink(v.chainId, v.address)} target="_blank" rel="noopener noreferrer">Sourcify ↗</a>`
-  if (v.state === 'loading') return busyLine('Loading the verified source from Sourcify…')
+  if (v.state === 'loading') return busyLine('Loading source…')
   if (v.state === 'error') return html`<div class="small"><span class="warn">The source didn't load: ${v.error}.</span>
-    <button class="ghost" @click=${() => viewSource({ chainId: v.chainId, address: v.address, name: v.name, match: 'match', at: 0 }, v.where)}>Try again</button> or read it on ${repo}</div>`
+    <button class="ghost" @click=${() => viewSource(v, v.where)}>Try again</button> or read it on ${repo}</div>`
   const files = v.src!.files, f = files[v.pick ?? 0] ?? files[0], cut = f.content.length > MAX_SHOWN
   return html`<div class="source">
     <div class="row small">${files.length > 1 ? html`<select aria-label="Source file" @change=${(e: any) => { v.pick = Number(e.target.value); update() }}>
@@ -2275,28 +2274,56 @@ function sourceView(v: Viewing) {
   </div>`
 }
 /** "exact match": Sourcify matched the deployed code including its metadata; "match": all but the metadata. */
-const matchText = (m: verified.Match) => (m === 'exact_match' ? 'exact match' : 'match, metadata differs')
-const contractRef = (c: verified.Contract) => html`${c.name ? html`<b>${c.name}</b> ` : nothing}<span class="mono" data-tip=${c.address}>${short(c.address)}</span>${copyButton(c.address)}
-  <span class="muted">(${matchText(c.match)})</span>`
+const matchText = (m: verified.Match) => m === 'exact_match' ? 'Exact match' : 'Match (metadata differs)'
+// The target is already shown with the call. When a proxy adds a second address, show both side by side with their names.
+function contractRef(c: verified.Contract, proxy: boolean) {
+  const label = c.name && proxy ? `${c.name} ${short(c.address)}` : c.name || short(c.address)
+  return html`<button class="tap contract-ref" aria-label=${`Copy ${label} address`} aria-description=${c.address}
+    data-tip=${c.address} @click=${copyClick(c.address, c.address)}>${label}</button>`
+}
 const clock = (t: number) => `${new Date(t).toISOString().slice(11, 16)} UTC`
 /** Where a decoded call's ABI came from, and its source on request. */
 function originView(o: verified.Origin, where: string) {
   const used = o.impl ?? o.called, open = S.viewing?.where === where && S.viewing.chainId === used.chainId && eq(S.viewing.address, used.address)
+  const toggle = (e: Event) => {
+    e.stopPropagation()
+    showTip(null)
+    if (!open) return viewSource(used, where)
+    S.viewing = null
+    update()
+  }
   return html`<div class="small origin">
-    <span class="good">✓</span> ${o.impl
-      ? html`Called proxy ${contractRef(o.called)}. Decoded with the ABI Sourcify verified for its implementation ${contractRef(o.impl)}, as Sourcify resolved it at ${clock(o.impl.asOf)}.`
-      : html`Decoded with the ABI Sourcify verified for ${contractRef(o.called)} on this chain.`}
-    <button class="ghost" data-tip="Request source from Sourcify for this chain and contract address" @click=${(e: Event) => { e.stopPropagation(); viewSource(used, where) }}>${open && S.viewing!.state !== 'error' ? 'Hide source' : 'View verified source'}</button>
+    <div class=${o.impl ? 'proxy-route' : 'origin-line'}>
+      ${o.impl ? html`<div class="origin-line">
+        <span>Proxy</span> ${contractRef(o.called, true)}
+        <span>${matchText(o.called.match)}</span><span>Resolved ${clock(o.impl.asOf)}</span>
+      </div>` : nothing}
+      <div class="abi-origin">
+        ${o.impl ? html`<span>Implementation</span>` : nothing} ${contractRef(used, !!o.impl)}
+        <span class="origin-match">Sourcify · ${matchText(used.match)}</span>
+        <button class="ghost source-toggle" aria-expanded=${open} aria-label=${`Source for ${used.name || short(used.address)}`}
+          data-tip=${open ? nothing : 'Verified source from Sourcify'} @click=${toggle}>Source${icon('down')}</button>
+      </div>
+    </div>
     ${open ? sourceView(S.viewing!) : nothing}
   </div>`
 }
-const selectorView = (s: Step) => html`<div class="small muted">selector <span class="mono">${s.data.slice(0, 10)}</span>, ${(s.data.length - 2) / 2} bytes${copyButton(s.data, 'Copy bytes')}</div>`
+// The full row already lists every input type. Inline details use the ABI signature, including tuple components.
+function selectorView(s: Step, inline = false) {
+  return html`<div class="call-encoding mono muted">
+    ${inline ? html`<span class="abi-signature">${toFunctionSignature({
+      type: 'function', name: s.fn, inputs: s.args.map(a => a.param), outputs: [], stateMutability: 'nonpayable',
+    })}</span>` : nothing}
+    <span><span data-tip="Function selector"><span class="sr-only">Selector </span>${s.data.slice(0, 10)}</span> · <span class="nowrap">${(s.data.length - 2) / 2} bytes${copyButton(s.data, 'Copy bytes')}</span></span>
+  </div>`
+}
 
 /** A shared call can have different ABI sources on each chain. Only inspect it inline for one transaction. */
 function verification(s: Step, path: string) {
   const o = s.from
   if (!o) return {}
-  const tip = `Decoded with the verified ABI of ${(o.impl ?? o.called).name || 'this contract'}${o.impl ? `, the implementation Sourcify resolves this proxy to` : ''}`
+  const used = o.impl ?? o.called
+  const tip = `Verified ABI · ${used.name || short(used.address)}${o.impl ? ' (implementation)' : ''}`
   if (S.mode !== 'batch' || S.rows.length !== 1) return {
     mark: html`<span class="verified" tabindex="0" role="img" aria-label="Verified" data-tip=${tip}>✓</span>`,
   }
@@ -2309,10 +2336,9 @@ function verification(s: Step, path: string) {
   }
   return {
     mark: html`<button class="verified" aria-label=${`Verified ABI for ${s.fn}, call ${path}`} aria-expanded=${open}
-      data-tip=${open ? nothing : `${tip}. Show verification details`} @click=${toggle}>✓${icon('down')}</button>`,
+      data-tip=${open ? nothing : tip} @click=${toggle}>✓${icon('down')}</button>`,
     details: open ? html`<div class="call-verification">
-      ${s.args.length ? html`<div class="small muted">Inputs <span class="mono">${s.args.map(a => a.param.type).join(', ')}</span></div>` : nothing}
-      ${selectorView(s)}
+      ${selectorView(s, true)}
       ${originView(o, path)}
     </div>` : nothing,
   }
@@ -2379,10 +2405,10 @@ function steps(tx: Tx, labels: Record<string, string>, retryInDetails = false, l
     ${s.value ? html` <span class="muted">with</span> ${s.value.toString()} wei` : nothing}
     ${failurePolicy(s)}
     ${s.args.length ? argumentsView(s, c) : nothing}
-    ${s.from ? originView(s.from, `${tx.chainId}:${tx.safe}:${tx.nonce}:${path}${n}`) : nothing}
+    ${s.from ? html`${selectorView(s)}${originView(s.from, `${tx.chainId}:${tx.safe}:${tx.nonce}:${path}${n}`)}` : nothing}
     ${s.raw ? html`<div class="small">${s.look && !decoding(s) ? html`<div class=${s.look.state === 'error' ? 'warn' : 'muted'}>${s.look.why}
         ${retryInDetails && s.look.state === 'error' ? html`<button class="ghost" @click=${() => retryLookup(s, tx)}>Retry lookup</button>` : nothing}</div>` : nothing}<span class="muted">${(s.raw.length - 2) / 2} bytes</span>${copyButton(s.raw, 'Copy bytes')}<div class="mono wrap">${s.raw}</div></div>`
-      : s.from ? selectorView(s) : nothing}
+      : nothing}
     ${s.nestedError ? html`<div class="warn">${s.nestedError}</div>` : nothing}
     ${s.nested ? steps(tx, labels, retryInDetails, s.nested.calls, `${path}${n}.`) : nothing}
   </li>`)}</ol>`
