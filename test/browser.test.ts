@@ -3,6 +3,7 @@
 // On the simple sandbox (a 2-of-2 Safe on three local chains, one made 3-of-3); the mock Safe service logs every request,
 // and the link and on-chain batches must send none. Needs anvil, and CHROME set to a Chrome or Chromium binary.
 import { afterAll, beforeAll, expect, test } from 'bun:test'
+import { deflateRawSync, inflateRawSync } from 'node:zlib'
 import { createWalletClient, encodeFunctionData, getAddress, http, parseAbi, publicActions, toFunctionSelector, type Address, type Hex } from 'viem'
 import { build } from '../scripts/build'
 import { createAccess, openLink, readAccess, sealLink } from '../src/private'
@@ -2330,6 +2331,24 @@ test.skipIf(!enabled)('protected mobile batches keep the access code separate an
   await leave(p)
 }, 30_000)
 
+test.skipIf(!enabled)('a plain v3 batch can shrink under existing signatures but an access code pins its original bytes', async () => {
+  const tx = { ...await noop(ONE, A1.address), data: `0x12345678${'ab'.repeat(512)}` as Hex }
+  const b = signingFixture(tx), encoded = await encodeBatch(b)
+  const raw = inflateRawSync(Buffer.from(encoded, 'base64url'))
+  const longer = deflateRawSync(raw, { level: 0 }).toString('base64url')
+  expect(longer.length).toBeGreaterThan(encoded.length)
+  const sigs = encodeSigs(b, [await ownerProof(tx, A0)])
+  const p = await chrome.page()
+  await fakeSourcify(p, () => ({ status: 404 }))
+  await p.go(`${app}#${longer}.${sigs}`)
+  expect(await copyLinkOf(p)).toBe(`${app}#${encoded}.${sigs}`)
+  const access = await createAccess(longer), sealed = await sealLink(access, longer, sigs)
+  await p.go(`${app}#${sealed}`)
+  await unlock(p, access.code)
+  expect(await copyLinkOf(p)).toBe(`${app}#${sealed}`)
+  await leave(p)
+}, 30_000)
+
 test.skipIf(!enabled)('a full Telegram message fits all 42 approvals, one more character switches to a file', async () => {
   const tx = await noop(THREE)
   const b = { ...signingFixture(tx), txs: Array.from({ length: 14 }, (_, i) => ({ ...tx, nonce: tx.nonce + i })) }
@@ -2348,6 +2367,15 @@ test.skipIf(!enabled)('a full Telegram message fits all 42 approvals, one more c
   expect(await signaturesFor(b, readFile(fileText(text)))).toEqual(await signaturesFor(b, { sigs: indexed }))
   await receiver.go(text)
   await receiver.until("document.querySelector('.signature-counts')?.textContent === '3 signers' && document.querySelectorAll('.count.full').length === 14", 'all approvals recovered')
+  // An empty, non-final DEFLATE block makes an otherwise identical v3 batch a few bytes longer.
+  // If shortening it brings back 112 characters of row numbers, prefer the smaller complete link.
+  const longer = Buffer.concat([Buffer.from([0, 0, 0, 255, 255]), Buffer.from(encoded, 'base64url')]).toString('base64url')
+  const edge = url(MAX_MESSAGE - (indexed.length - compact.length)).split('#')[0] + '#'
+  expect(edge + encoded + '.' + indexed).toHaveLength(MAX_MESSAGE)
+  const previous = edge + longer + '.' + compact
+  expect(previous.length).toBeLessThan(MAX_MESSAGE)
+  await sender.go(previous)
+  expect(await copyLinkOf(sender)).toBe(previous)
   await sender.go(url(MAX_MESSAGE + 1))
   await sender.until(`document.querySelector('button[aria-label="Save signed file"]:not(:disabled)')`, 'the oversized file')
   expect(await sender.js(`return !!document.querySelector('button[aria-label="Copy signed link"]')`)).toBe(false)

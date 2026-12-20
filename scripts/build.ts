@@ -9,7 +9,9 @@ const root = decodeURIComponent(new URL('..', import.meta.url).pathname)
 export async function build(): Promise<string> {
   const out = await Bun.build({ entrypoints: [`${root}src/app.ts`], minify: true, target: 'browser' })
   if (!out.success) throw new AggregateError(out.logs, 'build failed')
-  const js = (await out.outputs[0].text()).replaceAll('</script', '<\\/script')
+  const licenses = await Promise.all(['fflate', 'pako'].map(async name =>
+    `/* ${name}\n${await Bun.file(`${root}node_modules/${name}/LICENSE`).text()} */\n`))
+  const js = (licenses.join('') + await out.outputs[0].text()).replaceAll('</script', '<\\/script')
     // Bun emits literal tabs and line breaks in Lit's whitespace sets. Keep the same characters escaped
     // so trimming trailing whitespace during checkout cannot change the script's CSP digest.
     .replace(/(`\[\^? )\t\n(?=\\f\\r)/g, '$1\\t\\n')

@@ -1,5 +1,7 @@
 // Core logic: parse the proposer's input, build one Safe transaction per target,
 // hash/simulate/sign/execute it. No UI and no network state beyond RPC reads.
+import { deflateSync } from 'fflate'
+import { deflateRaw } from 'pako'
 import {
   bytesToHex, concat, createClient, decodeAbiParameters, decodeFunctionData, encodeFunctionData, encodePacked,
   getAddress, getCreate2Address, hashDomain, hashMessage, hashStruct, hashTypedData, fallback, hexToBigInt, hexToBytes, http, isAddress, keccak256,
@@ -958,9 +960,9 @@ export function execData(tx: Tx, sigs: { owner: Address; sig: Hex }[], threshold
 
 // ---------------------------------------------------------------- batch link
 
-// A link is its batch, deflated, as base64url. What's written now is version 3, in bytes, and as short as the batch
-// allows: each distinct payload once, without the Safe's own address (so the same change on 30 Safes costs barely more
-// than on one), a MultiSend as its calls, and each ABI word without its zero padding. Versions 1 and 2 were JSON and
+// A link is its batch, deflated, as base64url. Version 3 stores each distinct payload once and a MultiSend as
+// its calls. It can omit the Safe's own address (so many Safes can share one payload) and the zero padding in
+// ABI words. Sometimes DEFLATE does better with those bytes left in place. Versions 1 and 2 were JSON and
 // still open: 1 an ordinary link, 2 a link or on-chain batch with its mode in `m`. A link whose version or mode isn't
 // known is refused, never read as something else.
 type Packed = { v: 1 | 2; m?: Batch['signing']; title: string; created: number; labels: Record<string, string>; src: unknown; p: [string, string, string, number][]; t: [number, string, number, number][] }
@@ -1058,8 +1060,8 @@ async function inflate(s: string): Promise<Uint8Array> {
 //   the draft as JSON (empty: none), the payloads, then each transaction: chain, Safe, nonce, which payload.
 // A payload: flags (1 DELEGATECALL, 2 to the Safe itself, 4 a MultiSend as its calls), its target unless that's the
 // Safe, its value, its calldata, and where in that calldata the Safe's own address goes back.
-// Calldata: a selector and whole ABI words go word by word, each as how many zero bytes lead it (or, from 0x40, trail
-// it) and then the rest; anything else as it is. A MultiSend is each call's operation, target, value and calldata.
+// Calldata: literal bytes (even header), or a selector and whole ABI words (odd header), each as how many zero
+// bytes lead it (or, from 0x40, trail it) and then the rest. A MultiSend is each call's operation, target, value and calldata.
 type Writer = ReturnType<typeof writer>
 type Reader = ReturnType<typeof reader>
 function writer() {
@@ -1112,9 +1114,9 @@ const sameBytes = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.e
 type Room = { left: number }
 const spend = (room: Room, n: number) => { if (!((room.left -= n) >= 0)) throw new Error('Too long') }
 
-function putData(w: Writer, d: Uint8Array) {
+function putData(w: Writer, d: Uint8Array, raw: boolean) {
   const words = (d.length - 4) / 32
-  if (words < 1 || !Number.isInteger(words)) { w.int(d.length * 2); return w.bytes(d) }
+  if (raw || words < 1 || !Number.isInteger(words)) { w.int(d.length * 2); return w.bytes(d) }
   w.int(words * 2 + 1); w.bytes(d.subarray(0, 4))
   for (let i = 4; i < d.length; i += 32) {
     const x = d.subarray(i, i + 32)
@@ -1171,12 +1173,12 @@ function joinMultiSend(calls: Inner[]): Uint8Array {
 
 /** One distinct payload. `data` has zeros where the Safe's own address goes, at each offset in `at`. */
 type Payload = { self: boolean; to: Uint8Array; value: bigint; op: 0 | 1; data: Uint8Array; at: number[] }
-function putPayload(w: Writer, p: Payload, calls?: Inner[]) {
+function putPayload(w: Writer, p: Payload, raw: boolean, calls?: Inner[]) {
   w.u8(p.op | (p.self ? 2 : 0) | (calls ? 4 : 0))
   if (!p.self) w.bytes(p.to)
   w.num(p.value)
-  if (calls) { w.int(calls.length); for (const c of calls) { w.u8(c.op); w.bytes(c.to); w.num(c.value); putData(w, c.data) } }
-  else putData(w, p.data)
+  if (calls) { w.int(calls.length); for (const c of calls) { w.u8(c.op); w.bytes(c.to); w.num(c.value); putData(w, c.data, raw) } }
+  else putData(w, p.data, raw)
   w.int(p.at.length)
   p.at.forEach((o, i) => w.int(o - (i ? p.at[i - 1] : 0)))
 }
@@ -1204,21 +1206,20 @@ function getPayload(r: Reader, room: Room): Payload {
   }
   return { self, to, value, op: (flags & 1) as 0 | 1, data, at }
 }
-/** The shortest way these bytes go in a link, kept only if reading it gives back exactly them. */
-function payloadBytes(p: Payload): Uint8Array {
+/** Split a MultiSend only if reading the result gives back the exact calldata. */
+function payloadBytes(p: Payload, raw: boolean): Uint8Array {
   const calls = splitMultiSend(p.data)
   for (const form of calls ? [calls, undefined] : [undefined]) {
     const w = writer()
-    putPayload(w, p, form)
+    putPayload(w, p, raw, form)
     const bytes = w.done(), r = reader(bytes)
     try { if (sameBytes(getPayload(r, { left: MAX_DATA }).data, p.data) && r.end()) return bytes } catch { /* The plain form follows. */ }
   }
   throw new Error("This calldata is too long for a link")
 }
 
-export async function encodeBatch(b: Batch): Promise<string> {
-  validateBatch(b)
-  const w = writer(), payloads: Uint8Array[] = [], keys = new Map<string, number>()
+function batchHeader(b: Batch) {
+  const w = writer()
   w.u8(3); w.u8(SIGNINGS.indexOf(signingOf(b)))
   w.text(b.title); w.int(b.created)
   const labels = Object.entries(b.labels)
@@ -1228,23 +1229,36 @@ export async function encodeBatch(b: Batch): Promise<string> {
     w.bytes(hexToBytes(a)); w.text(name)
   }
   w.text(b.src == null ? '' : JSON.stringify(b.src))
+  return w.done()
+}
+
+const samePayload = (a: Tx, b: Tx) =>
+  a.data === b.data && a.to === b.to && a.value === b.value && a.operation === b.operation
+
+// All three layouts use the same v3 fields. Only 'shared' replaces the Safe in calldata. Only 'raw'
+// skips ABI word packing. In all three, a call to the Safe itself can omit its target.
+function batchBytes(header: Uint8Array, txs: Tx[], layout: 'shared' | 'words' | 'raw') {
+  const w = writer(), payloads: Uint8Array[] = [], keys = new Map<string, number>()
+  w.bytes(header)
+  let replaced = false
   // The same Safe often performs the same calls on many chains. Compare the exact fields first
   // so repeated rows need no hex conversion or scan for the Safe's address.
   const last = new Map<Address, { tx: Tx; safe: Uint8Array; i: number }>()
-  const rows = b.txs.map(tx => {
+  const rows = txs.map(tx => {
     const prev = last.get(tx.safe)
-    if (prev && prev.tx.data === tx.data && prev.tx.to === tx.to && prev.tx.value === tx.value && prev.tx.operation === tx.operation)
-      return { tx, safe: prev.safe, i: prev.i }
+    if (prev && samePayload(prev.tx, tx)) return { tx, safe: prev.safe, i: prev.i }
     const safe = hexToBytes(tx.safe), data = hexToBytes(tx.data), at: number[] = []
-    // The Safe's own address, wherever it is in the calldata, stays out of the payload: every Safe shares one.
-    scan: for (let i = 0; i + 20 <= data.length; i++) {
-      for (let k = 0; k < 20; k++) if (data[i + k] !== safe[k]) continue scan
-      at.push(i); data.fill(0, i, i + 20); i += 19
+    if (layout === 'shared') {
+      scan: for (let i = 0; i + 20 <= data.length; i++) {
+        for (let k = 0; k < 20; k++) if (data[i + k] !== safe[k]) continue scan
+        replaced = true
+        at.push(i); data.fill(0, i, i + 20); i += 19
+      }
     }
     const p: Payload = { self: same(tx.to, tx.safe), to: hexToBytes(tx.to), value: BigInt(tx.value), op: tx.operation, data, at }
     const key = [p.self ? 'self' : tx.to.toLowerCase(), p.value, p.op, hex(data), at].join(' ')
     let i = keys.get(key)
-    if (i === undefined) { i = payloads.length; keys.set(key, i); payloads.push(payloadBytes(p)) }
+    if (i === undefined) { i = payloads.length; keys.set(key, i); payloads.push(payloadBytes(p, layout === 'raw')) }
     const row = { tx, safe, i }
     last.set(tx.safe, row)
     return row
@@ -1252,11 +1266,66 @@ export async function encodeBatch(b: Batch): Promise<string> {
   w.int(payloads.length); payloads.forEach(w.bytes)
   w.int(rows.length)
   for (const { tx, safe, i } of rows) { w.int(tx.chainId); w.bytes(safe); w.int(tx.nonce); w.int(i) }
-  const bytes = w.done()
+  return { bytes: w.done(), replaced }
+}
+
+// Limit the extra work, never the accepted batch size. Count repeated cross-chain payloads once,
+// just as batchBytes does. Use a byte budget so the choice never depends on device speed.
+const TRIAL_BYTES = 64 * 1024
+function canOptimize(txs: Tx[]) {
+  let left = TRIAL_BYTES
+  const last = new Map<Address, Tx>()
+  for (const tx of txs) {
+    const prev = last.get(tx.safe)
+    if (prev && samePayload(prev, tx)) continue
+    if ((left -= (tx.data.length - 2) / 2) < 0) return false
+    last.set(tx.safe, tx)
+  }
+  return true
+}
+
+/** Compare raw DEFLATE streams, not uncompressed sizes. Unpadded base64url preserves that order.
+ * Pin the encoders and break ties by trial order. Browser CompressionStream output varies by engine. */
+export async function encodeBatch(b: Batch): Promise<string> {
+  validateBatch(b)
+  const header = batchHeader(b), { bytes, replaced } = batchBytes(header, b.txs, 'shared')
   if (bytes.length > MAX_LINK) throw new Error('Too long')
-  const packed = await deflate(bytes)
+  const compress = (input: Uint8Array, level: 6 | 9, windowBits = 15) =>
+    deflateRaw(input, { level, windowBits, memLevel: 8, strategy: 0 })
+  let best: Uint8Array = compress(bytes, 6)
+  if (bytes.length <= TRIAL_BYTES && canOptimize(b.txs)) {
+    const consider = (s: Uint8Array) => { if (s.length < best.length) best = s }
+    consider(compress(bytes, 9))
+    consider(compress(bytes, 9, 9))
+    const inputs = [bytes]
+    for (const layout of ['raw', 'words'] as const) {
+      if (layout === 'words' && !replaced) continue
+      const next = batchBytes(header, b.txs, layout).bytes
+      if (next.length > TRIAL_BYTES || inputs.some(input => sameBytes(input, next))) continue
+      inputs.push(next)
+      consider(compress(next, 9))
+    }
+    for (const input of inputs) consider(deflateSync(input, { level: 9 }))
+  }
+  const packed = base64url(best)
   if (packed.length > MAX_LINK) throw new Error('Too long')
   return packed
+}
+
+/** Check the exact signing identity and the execution search time before sharing. An already reviewed,
+ * clean v3 link is a valid fallback even if it was made by a better encoder or is too large to optimize. */
+export async function encodeReviewedBatch(batch: Batch, original?: string): Promise<string> {
+  if (original && !canOptimize(batch.txs)) return original
+  try {
+    const encoded = await encodeBatch(batch)
+    if (original && encoded.length >= original.length) return original
+    const back = await decodeBatch(encoded)
+    if (back.created !== batch.created || batchKey(back) !== batchKey(batch)) throw new Error('The link does not match the reviewed transactions')
+    return encoded
+  } catch (e) {
+    if (original) return original
+    throw e
+  }
 }
 
 function readBatch(bytes: Uint8Array): Batch {

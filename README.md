@@ -136,6 +136,8 @@ its nonce is current. Deleting a message cannot revoke a copy.
   For a one-click batch, **Batch details** (ⓘ) also lets you copy just the signature data.
 - **Large batches.** Safe Sync counts the full signing link against
   [Telegram's 4,096-character message limit](https://core.telegram.org/bots/api#sendmessage).
+  It compresses the calls in your browser. Opening an older one-click link can shorten it for
+  sharing without changing the transactions or signatures. Access codes keep the original batch bytes.
   When every transaction has the same number of signatures, Safe Sync can omit repeated row numbers
   to fit the message. These compact links require a current build. If the link still exceeds the limit,
   use **Save file** beside **Connect** or **Sign**, or **Save signed file** after signing.
@@ -268,6 +270,11 @@ same machine with the same browser.
 `src/safe.ts` is the core: finding Safes, owner sync, hashing, simulation and the link format.
 `src/service.ts` is the Safe service client, `src/sharing.ts` handles signed links and on-chain approvals,
 `src/private.ts` handles optional access codes and encryption, and `src/app.ts` is the UI.
+
+The v3 encoder compares up to eight raw DEFLATE streams in a fixed order. It tries calldata with
+and without ABI padding and Safe address substitution. Both compressors are pinned and bundled
+in the HTML. Inputs over the 64 KiB trial budget use one pass. The normal link limits still apply.
+`bun test test/compression.test.ts` checks the exact output and previous sizes on fixed examples.
 
 ## Host it
 
