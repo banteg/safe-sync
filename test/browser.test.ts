@@ -921,9 +921,10 @@ test.skipIf(!enabled)('Manage proposers is Action for the selected Safes, and le
   // It's Action, as the steps say: Safe before it, and no Review, since each change is made from here.
   const steps = `return [...document.querySelectorAll('.stages .stage')].map(b => b.textContent.trim() + (b.getAttribute('aria-current') ? ' now' : b.disabled ? ' off' : ''))`
   expect(await p.js(steps)).toEqual(['1Safe', '2Action now', '3Review off'])
-  // The same two rows: proposers live in the Safe API, so it's the only way their signatures are collected.
-  expect(await p.js(`return [[...document.querySelectorAll('.signing .seg.on')].map(b => b.textContent.trim()), [...document.querySelectorAll('.signing .seg:disabled')].map(b => b.textContent.trim())]`))
-    .toEqual([['Safe API'], ['Private via URL', 'Approve on-chain']])
+  // Proposers have a fixed collection method. The original draft keeps its own selection.
+  expect(await p.js(`return [document.querySelector('.fixed-method').textContent.trim(), !!document.querySelector('.signing')]`))
+    .toEqual(['Safe API', false])
+  expect(await p.js(`return document.querySelector('.fixed-method .info').dataset.tip`)).toContain('without sending a transaction')
   const proposerPage = await here(p)
   expect(sb.service.requests.filter(r => r.startsWith('GET ') && r.includes('/delegates/?safe='))).toHaveLength(2)
   // Another type is Action as it was left.

@@ -131,7 +131,7 @@ details[open] > summary .icon:last-child { transform: rotate(180deg); }
 .choices .segs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .choices .seg { padding-inline: 4px; font-size: 12.5px; }
 .choice-text { display: block; text-align: center; line-height: 1.32; white-space: nowrap; }
-.choices .seg:disabled { opacity: .55; }
+.fixed-method { white-space: nowrap; }
 span.choice-label, .field-name { display: inline-flex; align-items: center; font-size: 13px; font-weight: 530; }
 .field-name { height: 21px; }
 .payload { margin-top: -6px; display: grid; gap: 8px; }
@@ -185,7 +185,9 @@ span.choice-label, .field-name { display: inline-flex; align-items: center; font
 .adding button { color: var(--accent); }
 @media (max-width: 810px) {
   .choices { grid-template-columns: minmax(0, 1fr); gap: 5px; }
-  .choices .choice-label:not(:first-child) { margin-top: 5px; }
+  .choices:has(.fixed-method) { grid-template-columns: minmax(0, 1fr) auto; }
+  .choices:has(.fixed-method) > :is(:first-child, .segs) { grid-column: 1 / -1; }
+  .choices .choice-label:has(+ .signing) { margin-top: 5px; }
   .reference { grid-template-columns: minmax(0, 1fr) 135px; gap: 12px; }
 }
 @media (max-width: 660px) {

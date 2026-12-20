@@ -1,6 +1,6 @@
 // Layout, focus and recovery in the built page. A real Safe on three isolated local chains, no remote services.
 import { afterAll, beforeAll, expect, test } from 'bun:test'
-import { createWalletClient, http, publicActions } from 'viem'
+import { createWalletClient, http, publicActions, toFunctionSelector } from 'viem'
 import { build } from '../scripts/build'
 import { decodeBatch, encodeBatch, execData, normalizeSig, parseActions, prepareTarget, safeTxHash, walletTypedData, type Tx } from '../src/safe'
 import * as service from '../src/service'
@@ -57,7 +57,13 @@ const measureChoices = `
   const same = (a, b) => Math.abs(a - b) <= 1
   const cx = r => r.left + r.width / 2
   const rows = [...document.querySelectorAll('.choices .segs')].map(group => [...group.children])
-  if (rows.length !== 2 || rows.some(r => r.length !== 3)) return ['missing choices']
+  const proposers = !!document.querySelector('.p-safes')
+  if (rows.length !== (proposers ? 1 : 2) || rows.some(r => r.length !== 3)) return ['missing choices']
+  if (proposers) {
+    const method = document.querySelector('.fixed-method'), label = method.previousElementSibling
+    const a = method.getBoundingClientRect(), b = label.getBoundingClientRect()
+    if (!same(a.top + a.height / 2, b.top + b.height / 2) || b.right > a.left || method.scrollWidth > method.clientWidth + 1) issues.push('fixed method misaligned')
+  }
   const grids = rows.map(row => row.map(el => {
     const cell = el.getBoundingClientRect(), icon = el.querySelector('svg').getBoundingClientRect()
     const text = el.querySelector('.choice-text')
@@ -94,7 +100,10 @@ ui('Action aligns all six icons and text lines at narrow, wide and breakpoint wi
   await resize(p, 390)
   await click(p, '.choices a')
   await p.until("document.querySelector('.p-safes')", 'the proposer editor')
-  expect(await p.js(measureChoices)).toEqual([])
+  for (const width of [320, 390, 660, 661, 810, 811, 1280]) {
+    await resize(p, width)
+    expect({ width, issues: await p.js(measureChoices) }).toEqual({ width, issues: [] })
+  }
 }, 30_000)
 
 ui('Network names, warnings and signature counts share the available width without breaking words', async () => {
@@ -128,6 +137,27 @@ ui('Network names, warnings and signature counts share the available width witho
     `)
     expect({ width, issues }).toEqual({ width, issues: [] })
   }
+}, 30_000)
+
+ui('One available chain has one toggle and no redundant bulk controls', async () => {
+  const p = await chrome.page()
+  await p.cdp('Page.addScriptToEvaluateOnNewDocument', { source: `
+    const send = window.fetch
+    window.fetch = (url, init) => {
+      if (init?.body && !String(url).startsWith('${sb.rpc[SIMPLE_CHAIN_IDS[0]]}')) {
+        const request = JSON.parse(init.body)
+        if (request.method === 'eth_getCode') return Promise.resolve(Response.json({jsonrpc:'2.0', id:request.id, result:'0x'}))
+      }
+      return send(url, init)
+    }` })
+  await p.go(app)
+  await p.until(p.button('Continue with 1 Safe'), 'the only deployed Safe')
+  expect(await p.js("return document.querySelectorAll('.network, .chain-tools').length")).toBe(1)
+  await click(p, '.network')
+  expect(await p.js("return document.querySelector('.footer .primary').disabled")).toBe(true)
+  await click(p, '.network')
+  await p.click('Continue with 1 Safe')
+  await p.until("document.querySelector('.choices')", 'single-chain configuration')
 }, 30_000)
 
 ui('Discovery distinguishes a threshold-only change, supports bulk selection and guards incomplete owner edits', async () => {
@@ -300,8 +330,10 @@ async function checkTable(p: Page, signing: boolean) {
         const address = bounds(row, '.safe-cell .addr .mono'), copy = bounds(row, '.safe-cell .copy')
         if (Math.abs(middle(address) - middle(copy)) > 1) issues.push('copy wrapped')
         if (Math.abs(middle(bounds(row, '.chain-name')) - middle(bounds(row, '.nonce, .pick-nonce'))) > 1) issues.push('nonce wrapped')
-        const status = bounds(row, '.grow-cell')
-        if (copy.right > status.left && copy.bottom > status.top && copy.top < status.bottom) issues.push('status overlaps copy')
+        const status = row.querySelector('.grow-cell')?.getBoundingClientRect()
+        if (status && copy.right > status.left && copy.bottom > status.top && copy.top < status.bottom) issues.push('status overlaps copy')
+        if (row.cells.length !== document.querySelectorAll('.transactions th').length) issues.push('column count mismatch')
+        if (!mobile && copy.right > bounds(row, '.nonce-cell').left) issues.push('copy overlaps nonce')
       }
       if (document.documentElement.scrollWidth > document.documentElement.clientWidth) issues.push('page overflows')
       return issues
@@ -316,10 +348,16 @@ ui('Review and signing keep columns aligned, and blocked clipboard access leaves
   await p.click('Continue with 3 Safes')
   await p.click('Review 3 Safes')
   await p.until("document.querySelector('.share-review a')", 'the signing link')
+  expect(await p.js("return document.querySelector('.summary').innerText")).toContain('All simulated')
+  expect(await p.js("return document.querySelectorAll('.transactions .grow-cell').length")).toBe(0)
+  expect(await p.js("return [...document.querySelectorAll('.prepared')].map(el => el.dataset.tip)"))
+    .toEqual(Array(3).fill(expect.stringContaining('Estimated gas')))
   await checkTable(p, false)
   await resize(p, 320)
   const href = await p.js("return document.querySelector('.share-review a').href")
   await click(p, '.transactions .disclose')
+  expect(await p.js("return document.querySelector('.transactions .details').innerText")).toMatch(/Passed · Estimated gas [\d,]+/)
+  expect(await p.js("return document.querySelector('.transactions .details td').colSpan")).toBe(5)
   await p.js("scrollTo(0, 0); navigator.clipboard.writeText = async () => { throw new DOMException('blocked') }")
   await p.click('Copy signing link')
   await p.until(`document.activeElement.matches('input[aria-label="Signing link"]')`, 'manual copy')
@@ -332,6 +370,30 @@ ui('Review and signing keep columns aligned, and blocked clipboard access leaves
   await p.until("document.querySelectorAll('.transactions .count').length === 3", 'all signature counts')
   expect(await p.js('return [location.href, scrollY]')).toEqual([href, 0])
   await checkTable(p, true)
+}, 30_000)
+
+ui('Review counts only successful simulations and keeps the unavailable one visible', async () => {
+  const p = await load()
+  await p.click('Continue with 3 Safes')
+  await p.js(`
+    const send = window.fetch
+    window.fetch = (url, init) => {
+      if (String(url).startsWith('${sb.rpc[SIMPLE_CHAIN_IDS[1]]}') && init?.body) {
+        const request = JSON.parse(init.body)
+        if (request.method === 'eth_call' && request.params[0].data.startsWith('${toFunctionSelector('simulateAndRevert(address,bytes)')}')) {
+          return Promise.resolve(Response.json({ jsonrpc: '2.0', id: request.id, error: { code: -32000, message: 'Simulation unavailable' } }))
+        }
+      }
+      return send(url, init)
+    }`)
+  await p.click('Review 3 Safes')
+  await p.until("document.querySelector('.share-review a')", 'the partial simulation result')
+  const summary = await p.js("return document.querySelector('.summary').innerText")
+  expect(summary).toContain('2 simulated')
+  expect(summary).not.toContain('All simulated')
+  expect(await p.js("return [...document.querySelectorAll('.transactions .grow-cell .warn')].map(el => el.textContent)"))
+    .toEqual([expect.stringContaining('Could not simulate')])
+  await checkTable(p, false)
 }, 30_000)
 
 ui('The queue stays aligned and selecting a replacement updates the exact link Review opens', async () => {

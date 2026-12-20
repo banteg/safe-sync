@@ -2454,10 +2454,10 @@ function pickedChains(ok: Pick[], reference?: Pick) {
   const diffCount = items.filter(x => x.diff).length, n = ok.filter(f => f.selected).length
   const all = n === ok.length
   return html`<div class="chain-group">
-    <div class="chain-tools">
+    ${ok.length > 1 ? html`<div class="chain-tools">
       <strong aria-live="polite">${n} of ${plural(ok.length, 'chain')}</strong>
       <button class="ghost text-btn" @click=${() => selectChains(ok, !all)}>${all ? 'Clear all' : 'Select all'}</button>
-    </div>
+    </div>` : nothing}
     <div class="chips network-grid">${items.map(({ f, diff }) => {
       const state = f.state!, title = `${chainName(f.chainId)}, ${fmt([state.threshold, state.owners.length])}${diff ? ', different ' + diff.reason : ''}`
       return html`<button class=${`pick network ${f.selected ? 'on' : ''} ${diff ? 'drift' : ''}`} aria-pressed=${f.selected} aria-description=${`${state.threshold} signatures required from ${state.owners.length} owners`}
@@ -2874,7 +2874,7 @@ const SIGNING_TEXT: Record<Signing, { label: string; about: string; status?: str
 const how = (m: Signing, encrypted = false) => icon(m === 'service' ? 'cloud' : m === 'onchain' ? 'cube' : encrypted ? 'lock' : 'link')
 const PROTECTED_TIP = 'The link and access code unlock the batch. Your RPC sees calldata. Sourcify receives chain IDs and contract addresses only if you choose to look them up.'
 const NONCE_TIP = "Each Safe's on-chain nonce is used. Without the Safe service, what's queued isn't checked: agree on nonces with the other owners."
-const PROPOSERS_TIP = 'Proposers live in the Safe API: an owner adds or removes one with a signature, no transaction'
+const PROPOSERS_TIP = 'The Safe API manages proposers. An owner signs each change without sending a transaction.'
 
 /**
  * Action's two rows, three choices each, in line: what the batch does, and how its signatures are collected. Manage
@@ -2924,10 +2924,11 @@ function choicesView() {
     <span class="segs" role="group" aria-label="Type">${mode('owners', 'Manage owners')}${proposers
       ? html`<button class="seg on" aria-pressed="true">${icon('proposers')}${words('Manage proposers')}</button>`
       : html`<a class="button seg" href=${link} @click=${toProposers}>${icon('proposers')}${words('Manage proposers')}</a>`}${mode('replicate', 'Build transaction')}</span>
-    <span class="choice-label">Signature collection${proposers ? info(PROPOSERS_TIP) : nothing}</span>
-    <span class="segs signing" role="group" aria-label="Signature collection" data-tip=${proposers ? PROPOSERS_TIP : nothing}>${SIGNINGS.map(m => proposers
-      ? html`<button class=${on(m === 'service')} aria-pressed=${m === 'service'} ?disabled=${m !== 'service'}>${how(m)}${words(SIGNING_TEXT[m].label)}</button>`
-      : html`<button class=${on(S.d.signing === m)} aria-pressed=${S.d.signing === m} data-tip=${SIGNING_TEXT[m].about} @click=${() => set(m)}>${how(m)}${words(SIGNING_TEXT[m].label)}</button>`)}</span>
+    <span class="choice-label">Signature collection</span>
+    ${proposers ? html`<span class="fixed-method method small">${how('service')}${SIGNING_TEXT.service.label}${info(PROPOSERS_TIP)}</span>`
+      : html`<span class="segs signing" role="group" aria-label="Signature collection">${SIGNINGS.map(m => html`
+        <button class=${on(S.d.signing === m)} aria-pressed=${S.d.signing === m} data-tip=${SIGNING_TEXT[m].about}
+          @click=${() => set(m)}>${how(m)}${words(SIGNING_TEXT[m].label)}</button>`)}</span>`}
   </div>`
 }
 
@@ -3029,40 +3030,48 @@ function networkCell(id: number, compact = false) {
   return html`<span class="chain-name" data-tip=${`${chainName(id)} · ID ${id}`}>${logo(id)}${short && short.length < name.length
     ? html`<span class="network-full">${name}</span><abbr title=${name}>${short.toUpperCase()}</abbr>` : name}</span>`
 }
-const columns = (status: string) => html`<thead><tr>
+const columns = (status?: string) => html`<thead><tr>
   <th scope="col" class="ico-cell"><span class="sr-only">Status</span></th><th scope="col">Network</th><th scope="col">Safe</th><th scope="col">Nonce</th>
-  <th scope="col">${status}</th><th scope="col"><span class="sr-only">Actions</span></th>
+  ${status ? html`<th scope="col">${status}</th>` : nothing}<th scope="col"><span class="sr-only">Actions</span></th>
 </tr></thead>`
 const nonceText = (nonce: number) => html`<span class="muted mono nonce" data-tip="The Safe nonce this transaction is signed for"><span class="nonce-prefix">nonce </span>${nonce}</span>`
 
-function preparationRow(p: Prep, i: number, labels: Record<string, string>) {
+// A successful simulation is counted in the summary. The table only needs an extra column for exceptions or notes.
+function preflightNote(p: Prep, i: number) {
+  const k = prepKind(p)
+  const status = p.error ? html`<span class="bad">${p.error}</span> <button class="ghost retry" aria-label="Try again" data-tip="Try again"
+      @click=${(e: Event) => { e.stopPropagation(); retryPrepare(i) }}>${icon('refresh')}</button>`
+    : k === 'loading' ? html`<span class="muted">Checking…</span>`
+    : k === 'synced' ? html`<span class="muted">Already in sync</span>`
+    : queuedAhead(p) ? queueView(p) : p.same ? html`<span class="muted">Already queued · signatures included</span>`
+    : nothing
+  const warning = k === 'ready' && p.sim && !p.sim.ok ? p.sim.error : ''
+  if (!warning && !p.notes.length) return status
+  return html`${status}${warning ? html`<div class="warn">${warning}</div>` : nothing}
+    ${p.notes.length ? html`<div class=${p.notes.some(x => x.startsWith('⚠')) ? 'warn' : 'muted'}>${p.notes.join(' · ')}</div>` : nothing}`
+}
+
+function preparationRow(p: Prep, labels: Record<string, string>, note?: ReturnType<typeof preflightNote>) {
   const k = prepKind(p), key = keyOf(p), open = !!p.tx && S.open.has(key)
   const toggle = () => { if (!p.tx) return; open ? S.open.delete(key) : S.open.add(key); update() }
-  const queued = queuedAhead(p)
+  const gas = p.sim?.ok ? p.sim.gas.toLocaleString('en-US') : ''
+  const ready = gas ? `Ready for signatures · Simulation passed · Estimated gas ${gas}` : 'Ready for signatures'
   return html`<tr class=${p.tx ? 'click' : ''} @click=${toggle}>
-    <td class="ico-cell">${k === 'ready' ? mark('prepared', 'Ready for signatures', '✓') : k === 'synced' ? mark('idle', 'Already in sync', '–')
+    <td class="ico-cell">${k === 'ready' ? mark('prepared', ready, '✓') : k === 'synced' ? mark('idle', 'Already in sync', '–')
       : k === 'attention' ? mark('warn', p.error ?? 'Needs attention', '!') : mark('load', 'Checking this Safe…')}</td>
     <td>${networkCell(p.chainId)}</td>
     <td class="safe-cell">${safeAddr(p.chainId, p.safe, labels, S.d.signing === 'service')}</td>
-    <td class="nonce-cell">${queued ? nonceSelect(p) : p.tx ? nonceText(p.tx.nonce) : nothing}</td>
-    <td class="grow-cell small">
-      ${p.error ? html`<span class="bad">${p.error}</span> <button class="ghost retry" aria-label="Try again" data-tip="Try again"
-        @click=${(e: Event) => { e.stopPropagation(); retryPrepare(i) }}>${icon('refresh')}</button>`
-      : k === 'loading' ? html`<span class="muted">Checking…</span>`
-      : k === 'synced' ? html`<span class="muted">Already in sync</span>`
-      : html`${queued ? queueView(p) : p.same ? html`<span class="muted">Already queued · signatures included</span>`
-          : p.sim?.ok ? html`<span class="muted" data-tip=${`Estimated gas · ${p.sim.gas.toLocaleString('en-US')}`}>Simulated</span>` : nothing}
-        ${p.sim && !p.sim.ok && !p.sim.definite ? html`<div class="warn">${p.sim.error}</div>` : nothing}`}
-      ${p.notes.length ? html`<div class=${p.notes.some(x => x.startsWith('⚠')) ? 'warn' : 'muted'}>${p.notes.join(' · ')}</div>` : nothing}
-    </td>
+    <td class="nonce-cell">${queuedAhead(p) ? nonceSelect(p) : p.tx ? nonceText(p.tx.nonce) : nothing}</td>
+    ${note === undefined ? nothing : html`<td class="grow-cell small">${note}</td>`}
     <td class="row-actions">${p.tx ? disclose(open, `Details for ${chainName(p.chainId)}`, toggle) : nothing}</td>
   </tr>
-  ${open ? html`<tr class="details"><td colspan="6">
+  ${open ? html`<tr class="details"><td colspan=${note === undefined ? 5 : 6}>
     ${k !== 'ready' && !lookupAllowed() && p.tx!.data.length >= 10 ? lookupChoice() : nothing}
     ${actionsView(p.tx!, labels, k !== 'ready')}
     <div class="kv">
       <span>Safe</span>${copyable(p.safe, 'Copy address')}
       <span>Nonce</span><span class="mono">${p.tx!.nonce}</span>
+      ${gas ? html`<span>Simulation</span><span>Passed · Estimated gas ${gas}</span>` : nothing}
       ${p.hash ? html`<span>safeTxHash</span>${copyable(p.hash, 'Copy safeTxHash')}` : nothing}
     </div>
   </td></tr>` : nothing}`
@@ -3071,6 +3080,8 @@ function preparationRow(p: Prep, i: number, labels: Record<string, string>) {
 function reviewStage() {
   const count = (k: string) => S.prepared.filter(p => prepKind(p) === k).length
   const ready = S.prepared.filter(p => prepKind(p) === 'ready'), synced = count('synced'), attention = count('attention'), loading = count('loading')
+  const simulated = ready.filter(p => p.sim?.ok).length
+  const notes = S.prepared.map(preflightNote), showNotes = notes.some(note => note !== nothing)
   const labels = Object.fromEntries(Object.entries(S.names).map(([n, a]) => [a.toLowerCase(), n]))
   const flagged = S.prepared.filter(queuedAhead), mode = S.d.signing, viaService = mode === 'service'
   const long = S.link.length > MAX_MESSAGE, checking = S.preparing || S.looking.size || loading
@@ -3089,6 +3100,7 @@ function reviewStage() {
     </div>
     ${S.prepared.length ? html`<div class="summary" role="status">
       ${ready.length ? html`<span class="good">${icon('check')}${ready.length} ready to sign</span>` : nothing}
+      ${simulated ? html`<span class="muted">${simulated === S.prepared.length ? (simulated === 1 ? 'Simulation passed' : 'All simulated') : `${simulated} simulated`}</span>` : nothing}
       ${synced ? html`<span class=${synced === S.prepared.length ? 'good' : 'muted'}>${icon(synced === S.prepared.length ? 'check' : 'minus')}${synced} already in sync</span>` : nothing}
       ${attention ? html`<span class="bad">${icon('alert')}${attention} need${attention === 1 ? 's' : ''} attention</span>` : nothing}
       ${loading ? busyLine(`${loading} checking…`) : nothing}
@@ -3096,7 +3108,8 @@ function reviewStage() {
     ${ready.length ? reviewView(ready.map(p => p.tx!), labels) : nothing}
     ${flagged.length > 1 ? queueBar(flagged) : nothing}
     ${S.prepared.length ? html`<div class="scroll"><table class="list transactions" aria-label="Checks by Safe">
-      ${columns('Preflight')}<tbody>${S.prepared.map((p, i) => preparationRow(p, i, labels))}</tbody>
+      ${columns(showNotes ? 'Preflight' : undefined)}
+      <tbody>${S.prepared.map((p, i) => preparationRow(p, labels, showNotes ? notes[i] : undefined))}</tbody>
     </table></div>` : nothing}
     ${S.link && S.copied === 'failed' ? html`<label><span class="small">Clipboard unavailable. Copy the selected link.</span>
       <input readonly class="mono small" aria-label="Signing link" .value=${live(S.link)} @focus=${(e: any) => e.target.select()}></label>` : nothing}
