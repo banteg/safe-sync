@@ -750,8 +750,11 @@ ui('Phone actions stay aligned from connect to copy and a recipient can forward 
     return [document.activeElement.ariaExpanded, panel.hidden, !!document.querySelector('.transaction-details .refresh'),
       panel.innerText.includes('${safeTxHash(tx)}'), !!panel.querySelector('.steps'), !!document.querySelector('.checklist .details')]
   `)).toEqual(['true', false, true, true, false, false])
+  // Let focus and resize finish scrolling before the click. Scrolling dismisses tooltips.
   await recipient.js(`const b = document.querySelector('[aria-label="Copy safeTxHash"]')
-    b.focus({preventScroll:true}); window.write = navigator.clipboard.writeText
+    b.focus()
+    await new Promise(requestAnimationFrame)
+    window.write = navigator.clipboard.writeText
     navigator.clipboard.writeText = async () => { throw new DOMException('blocked') }
     b.click()`)
   await recipient.until("document.activeElement.matches('.copy.failed')", 'clipboard failure')
