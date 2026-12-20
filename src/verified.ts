@@ -160,9 +160,16 @@ function routeOf(j: any, chainId: number, address: Address): Route {
 // it can't do (a private window, no IndexedDB) just leaves the cache in memory.
 const DB = { name: 'safesync-verified', store: 'abi', sizes: 'sizes', maxEntries: 300, maxBytes: 8 << 20 }
 type Size = { k: string; at: number; size: number }
+// Only the first upgrade blocked by a legacy tab receives 'blocked'. Later opens queue silently.
+// Treat a stalled open or read as a cache miss. The caller still decides whether it can use Sourcify.
+async function boundedRead<T>(read: Promise<T>): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const miss = new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), 150) })
+  try { return await Promise.race([read, miss]) } finally { clearTimeout(timer) }
+}
 let db: Promise<IDBDatabase | undefined> | undefined
 function open(): Promise<IDBDatabase | undefined> {
-  return (db ??= new Promise(resolve => {
+  return (db ??= boundedRead(new Promise<IDBDatabase | undefined>(resolve => {
     try {
       const rq = indexedDB.open(DB.name, 2)
       rq.onupgradeneeded = e => {
@@ -180,20 +187,20 @@ function open(): Promise<IDBDatabase | undefined> {
       rq.onsuccess = () => {
         const d = rq.result
         d.onversionchange = () => { d.close(); db = undefined }
-        // An older tab can block the upgrade. Use memory while it's open, then resume caching.
+        // A late success restores caching for subsequent lookups, even after the deadline.
         db = Promise.resolve(d)
         resolve(d)
       }
       rq.onerror = () => resolve(undefined)
       rq.onblocked = () => resolve(undefined)
     } catch { resolve(undefined) }
-  }))
+  })))
 }
 const ask = <T>(rq: IDBRequest<T>) => new Promise<T>((resolve, reject) => { rq.onsuccess = () => resolve(rq.result); rq.onerror = () => reject(rq.error) })
 async function diskGet(k: string, chainId: number, address: Address): Promise<Record | undefined> {
   const d = await open()
   if (!d) return
-  const v: any = await ask(d.transaction(DB.store).objectStore(DB.store).get(k)).catch(() => undefined)
+  const v: any = await boundedRead(ask(d.transaction(DB.store).objectStore(DB.store).get(k)))
   const r = v?.r
   if (!r || r.chainId !== chainId || typeof r.address !== 'string' || r.address.toLowerCase() !== address.toLowerCase() || !Array.isArray(r.fns)) return
   if (!(r.match === 'match' || r.match === 'exact_match') || typeof r.at !== 'number' || net.now() - r.at > OK_TTL || net.now() < r.at) return

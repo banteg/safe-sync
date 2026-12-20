@@ -539,6 +539,51 @@ test.skipIf(!enabled)('access-code links use cached ABIs before consent and evic
   await leave(p)
 }, 30_000)
 
+test.skipIf(!enabled)('a tab queued behind a blocked ABI cache upgrade still decodes every call', async () => {
+  const old = await chrome.page(), signer = await chrome.page(old.context)
+  await old.go(app)
+  // A previous release still holds v1. Only the first v2 request gets a blocked event.
+  await old.js(`await new Promise((resolve, reject) => {
+    const one = indexedDB.open('safesync-verified', 1)
+    one.onupgradeneeded = () => one.result.createObjectStore('abi')
+    one.onerror = () => reject(one.error)
+    one.onsuccess = () => {
+      window.legacy = one.result
+      const two = indexedDB.open('safesync-verified', 2)
+      two.onblocked = () => resolve()
+      two.onupgradeneeded = () => two.result.createObjectStore('sizes', { keyPath: 'k' })
+      two.onsuccess = () => two.result.close()
+    }
+  })`)
+  const abi = parseAbi(['function run(uint256 amount)'])
+  const calls = Array.from({ length: 8 }, (_, i) => ({
+    to: getAddress('0x' + (10 + i).toString(16).padStart(40, '0')), value: 0n,
+    data: encodeFunctionData({ abi, functionName: 'run', args: [BigInt(i)] }),
+  }))
+  const tx: Tx = { ...await noop(ONE), to: '0x40A2aCCbd92BCA938b02010E17A5b8929b49130D', operation: 1, data: packMultiSend(calls) }
+  const encoded = await encodeBatch(signingFixture(tx))
+  const asked = await fakeSourcify(signer, (chainId, address) => ({ body: { chainId, address, abi, runtimeMatch: 'exact_match' } }))
+  try {
+    // A timeout must never grant permission to make a request. Keep this tab waiting on consent
+    // while an ordinary signing tab goes through the very same blocked database queue.
+    const protectedTab = await chrome.page(old.context), access = await createAccess(encoded)
+    const privateRequests = await fakeSourcify(protectedTab, () => ({ status: 404 }))
+    await protectedTab.go(app + '#' + await sealLink(access, encoded))
+    await unlock(protectedTab, access.code)
+    await signer.go(app + '#' + encoded)
+    await signer.until("document.querySelectorAll('.calls .verified').length === 8", 'all eight calls with a blocked upgrade', 3000)
+    expect(asked).toHaveLength(8)
+    expect(await signer.js("return !!document.querySelector('.calls .busy, .calls .undecoded')")).toBe(false)
+    expect(privateRequests).toEqual([])
+    expect(await protectedTab.js(`return !!${protectedTab.button('Decode with Sourcify')}`)).toBe(true)
+    await leave(protectedTab)
+  } finally {
+    await old.js('window.legacy.close()')
+    await leave(old)
+    await leave(signer)
+  }
+}, 15_000)
+
 test.skipIf(!enabled)('a slow Sourcify: each call reads Decoding… with no warning until it answers, four contracts at a time, then each call verified or marked unknown', async () => {
   sb.service.requests.length = 0
   const MULTISEND = '0x40A2aCCbd92BCA938b02010E17A5b8929b49130D'
