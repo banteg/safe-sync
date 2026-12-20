@@ -3420,7 +3420,6 @@ function signersHead(identity?: TemplateResult, statusLine?: TemplateResult) {
       <div class="signed-head">
         <span class="signature-counts" aria-live="polite">${by.size
           ? html`<button class="ghost signer-toggle" aria-expanded=${expanded} aria-controls="signers"
-            data-tip="Each signature matches the exact transaction and a current owner of that Safe."
             @click=${() => { S.showSigners = !S.showSigners; update() }}>${count}${icon('down')}</button>`
           : count}</span>
         <button class=${adding ? 'ghost tool on' : 'ghost tool'} aria-expanded=${adding} aria-label=${addLabel}

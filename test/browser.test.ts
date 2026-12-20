@@ -1877,6 +1877,10 @@ test.skipIf(!enabled)('a forwarded link counts only signatures over these exact 
   const signed = `${app}#${encoded}.${encodeSigs(b, [different, correct])}`
   await p.go(signed)
   await p.until("document.querySelector('.signer-toggle')?.innerText.startsWith('1 of ')", 'one verified signature')
+  expect(await p.js(`const toggle = document.querySelector('.signer-toggle')
+    toggle.focus()
+    toggle.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }))
+    return !!document.querySelector('.tip.on, .signer-toggle[title]')`)).toBe(false)
   await p.js("document.querySelector('.signer-toggle').click()")
   await p.until("document.querySelector('.batch [role=alert]') && document.querySelector('.signer')", 'an invalid proof explained')
   expect(await p.text()).toContain('Excluded signatures')

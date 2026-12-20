@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-ivQfp+euSwR5GwbdQTl/hA7sW4T9mhZc6dBGUTqfVkM='; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src https: http://localhost:* http://127.0.0.1:*; base-uri 'none'; form-action 'none'; object-src 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-SUkaJhiRu6+4k3GHHr/d4Rfk09eQG6SyVVOeiK8HZMw='; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src https: http://localhost:* http://127.0.0.1:*; base-uri 'none'; form-action 'none'; object-src 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <meta name="color-scheme" content="light dark">
@@ -1761,7 +1761,6 @@ To make one, open Transaction Builder from New transaction in Safe{Wallet}, add 
       ${e}
       <div class="signed-head">
         <span class="signature-counts" aria-live="polite">${c.size?m`<button class="ghost signer-toggle" aria-expanded=${l} aria-controls="signers"
-            data-tip="Each signature matches the exact transaction and a current owner of that Safe."
             @click=${()=>{a.showSigners=!a.showSigners,v()}}>${d}${T("down")}</button>`:d}</span>
         <button class=${s?"ghost tool on":"ghost tool"} aria-expanded=${s} aria-label=${u}
           data-tip=${s?x:"Add signatures sent to you: paste a link or a signature. Opening a signed link in this browser adds them too."}
