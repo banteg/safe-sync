@@ -137,7 +137,7 @@ button.verified:hover:enabled, button.verified[aria-expanded=true] { color: var(
 .args dt { color: var(--muted); font-family: var(--mono); }
 .args dd { min-width: 0; margin: 0; }
 .args .tap { font-size: inherit; }
-.card.review-calls :is(.args, .call > .on) .tap,
+.card.review-calls :is(.args, .prediction, .call > .on) .tap,
 .card.review-calls .call-sources .tap:not(:only-child) { min-height: 24px; align-content: start; }
 .args .owner-start { display: inline-block; font-size: 12px; }
 .args .unknown-bytes, .transaction-data .unknown-bytes { max-height: calc(7.75em + 10px); line-height: 1.55; padding: 4px 7px; background: var(--card); border: 1px solid var(--line); border-radius: var(--control); }
@@ -369,12 +369,12 @@ a.count:hover { color: var(--accent); background: var(--active); }
   .change { padding: 8px; }
   .call, .call .tap { font-size: 12.5px; }
   .review-calls { --number-width: 22px; --call-gap: 8px; }
-  /* Align the argument and destination while leaving space for both halves of an address. */
-  .card.review-calls .call > .on, .card.review-calls .args:has(> dt:only-of-type + dd > .tap) {
-    display: grid; grid-template-columns: clamp(5ch, 100% - 23ch, 12ch) minmax(0, 1fr); gap: 0 6px;
+  /* Keep arguments, predictions and destinations in the same column. */
+  .card.review-calls :is(.call > .on, .prediction, .args:has(> dt:only-of-type + dd > .tap)) {
+    display: grid; grid-template-columns: clamp(9ch, 100% - 23ch, 12ch) minmax(0, 1fr); gap: 0 6px;
     padding: 0; margin: 0; border: 0; align-items: start; font-size: 12px;
   }
-  .card.review-calls .call > .on .tap, .card.review-calls .args:has(> dt:only-of-type) .tap { font-size: 12px; vertical-align: top; }
+  .card.review-calls :is(.call > .on, .prediction, .args:has(> dt:only-of-type)) .tap { font-size: 12px; vertical-align: top; }
   .inner-calls { margin-left: 4px; padding-left: 4px; }
   .batch .title-row { min-height: 48px; flex-wrap: wrap; }
   .batch .review-jump { min-height: 44px; }

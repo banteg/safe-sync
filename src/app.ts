@@ -2396,7 +2396,7 @@ function argumentsView(s: Step, c: ArgCtx) {
     <dt>${a.name}${c.full ? html` <span class="small">${a.param.type}</span>` : nothing}</dt>
     <dd>${argView(a.param, a.value, c)}${!i && startsOwnerList(s) ? html` <span class="muted owner-start">Start of owner list</span>` : nothing}</dd>`)}
   </dl>
-  ${s.predictedAddress ? html`<div><span class="muted">Predicted address</span> ${argView({ type: 'address' }, s.predictedAddress, c)}</div>` : nothing}`
+  ${s.predictedAddress ? html`<div class="prediction"><span class="muted">Predicted address</span> <span>${argView({ type: 'address' }, s.predictedAddress, c)}</span></div>` : nothing}`
 }
 
 const failurePolicy = (s: Step) => s.allowFailure === undefined ? nothing : html` <span class="muted">allowFailure</span> ${String(s.allowFailure)}`

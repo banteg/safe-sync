@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-nvLm7XV1xDHSvPnHvyTX0ssOW6hmoJLds4s0iXl5WWY='; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src https: http://localhost:* http://127.0.0.1:*; base-uri 'none'; form-action 'none'; object-src 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-C9S0pU0shhY1+0nhcwlctkYctPmFxYZtyNwXWNGZjyA='; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src https: http://localhost:* http://127.0.0.1:*; base-uri 'none'; form-action 'none'; object-src 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <meta name="color-scheme" content="light dark">
@@ -968,7 +968,7 @@ button.verified:hover:enabled, button.verified[aria-expanded=true] { color: var(
 .args dt { color: var(--muted); font-family: var(--mono); }
 .args dd { min-width: 0; margin: 0; }
 .args .tap { font-size: inherit; }
-.card.review-calls :is(.args, .call > .on) .tap,
+.card.review-calls :is(.args, .prediction, .call > .on) .tap,
 .card.review-calls .call-sources .tap:not(:only-child) { min-height: 24px; align-content: start; }
 .args .owner-start { display: inline-block; font-size: 12px; }
 .args .unknown-bytes, .transaction-data .unknown-bytes { max-height: calc(7.75em + 10px); line-height: 1.55; padding: 4px 7px; background: var(--card); border: 1px solid var(--line); border-radius: var(--control); }
@@ -1200,12 +1200,12 @@ a.count:hover { color: var(--accent); background: var(--active); }
   .change { padding: 8px; }
   .call, .call .tap { font-size: 12.5px; }
   .review-calls { --number-width: 22px; --call-gap: 8px; }
-  /* Align the argument and destination while leaving space for both halves of an address. */
-  .card.review-calls .call > .on, .card.review-calls .args:has(> dt:only-of-type + dd > .tap) {
-    display: grid; grid-template-columns: clamp(5ch, 100% - 23ch, 12ch) minmax(0, 1fr); gap: 0 6px;
+  /* Keep arguments, predictions and destinations in the same column. */
+  .card.review-calls :is(.call > .on, .prediction, .args:has(> dt:only-of-type + dd > .tap)) {
+    display: grid; grid-template-columns: clamp(9ch, 100% - 23ch, 12ch) minmax(0, 1fr); gap: 0 6px;
     padding: 0; margin: 0; border: 0; align-items: start; font-size: 12px;
   }
-  .card.review-calls .call > .on .tap, .card.review-calls .args:has(> dt:only-of-type) .tap { font-size: 12px; vertical-align: top; }
+  .card.review-calls :is(.call > .on, .prediction, .args:has(> dt:only-of-type)) .tap { font-size: 12px; vertical-align: top; }
   .inner-calls { margin-left: 4px; padding-left: 4px; }
   .batch .title-row { min-height: 48px; flex-wrap: wrap; }
   .batch .review-jump { min-height: 44px; }
@@ -1497,7 +1497,7 @@ ${n??""}`;if(ve.dataset.key!==r){if(ve.dataset.key=r,ve.textContent=t,n)ve.appen
     <dt>${n.name}${t.full?m` <span class="small">${n.param.type}</span>`:x}</dt>
     <dd>${Rr(n.param,n.value,t)}${!r&&v4(e)?m` <span class="muted owner-start">Start of owner list</span>`:x}</dd>`)}
   </dl>
-  ${e.predictedAddress?m`<div><span class="muted">Predicted address</span> ${Rr({type:"address"},e.predictedAddress,t)}</div>`:x}`}var x6=(e)=>e.allowFailure===void 0?x:m` <span class="muted">allowFailure</span> ${String(e.allowFailure)}`;function Rl(e,t,n=!1,r=wp(e).list,o=""){let s={safe:e.safe,labels:t,full:!0};return m`<ol class="steps">${r.map((i,c)=>m`<li>
+  ${e.predictedAddress?m`<div class="prediction"><span class="muted">Predicted address</span> <span>${Rr({type:"address"},e.predictedAddress,t)}</span></div>`:x}`}var x6=(e)=>e.allowFailure===void 0?x:m` <span class="muted">allowFailure</span> ${String(e.allowFailure)}`;function Rl(e,t,n=!1,r=wp(e).list,o=""){let s={safe:e.safe,labels:t,full:!0};return m`<ol class="steps">${r.map((i,c)=>m`<li>
     ${i.raw?m`${Ha(i)?Ut("Decoding…"):m`<b class=${i.look?.state==="deferred"?"muted":"bad"} data-tip=${i.look?.why??c6}>Not decoded</b>`} <span class="muted">selector</span> <span class="mono">${i.raw.slice(0,10)}</span>`:m`<span class="fn">${i.fn}</span>`}
     <span class="muted">on</span> <b>${i.target==="self"?"this Safe":Rr({type:"address"},i.target,s)}</b>
     ${i.op===1?m`<span class="bad"> DELEGATECALL</span>`:x}

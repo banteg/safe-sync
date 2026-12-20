@@ -1625,6 +1625,38 @@ test.skipIf(!enabled)('safeCreate2 shows a copyable prediction outside the signe
   await leave(p)
 }, 45_000)
 
+test.skipIf(!enabled)('a predicted address lines up with the factory on phones and keeps its color in a later call', async () => {
+  const abi = parseAbi(['function safeCreate2(bytes32 salt, bytes initializationCode)', 'function register(address asset)'])
+  const predicted = '0x33F6ea037415f7aD69E7c94fE55C4BF631A0f4eD'
+  const tx: Tx = { ...await noop(ONE), operation: 1, to: '0x40A2aCCbd92BCA938b02010E17A5b8929b49130D',
+    data: packMultiSend([
+      { to: '0x0000000000FFe8B47B3e2130213B802212439497', value: 0n,
+        data: encodeFunctionData({ abi, functionName: 'safeCreate2', args: [`0x${'00'.repeat(32)}`, '0xdeadbeef'] }) },
+      { to: A4.address, value: 0n, data: encodeFunctionData({ abi, functionName: 'register', args: [predicted] }) },
+    ]) }
+  const p = await chrome.page()
+  const asked = await fakeSourcify(p, (chainId, address) => ({ body: { chainId, address, runtimeMatch: 'exact_match', abi } }))
+  await p.cdp('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] })
+  await p.go(app + '#' + await encodeBatch(signingFixture(tx)))
+  await p.until("document.querySelectorAll('.calls .verified').length === 2", 'deployment and use')
+  for (const width of [320, 390, 520, 680]) {
+    await p.cdp('Emulation.setDeviceMetricsOverride', { width, height: 800, deviceScaleFactor: 1, mobile: false })
+    const result = await p.js(`
+      await document.fonts.ready
+      const [output, input] = document.querySelectorAll('.calls [aria-label="Copy ${predicted}"]')
+      const factory = document.querySelector('.calls .on .tap')
+      const label = document.querySelector('.calls .prediction .muted')
+      const rect = el => el.getBoundingClientRect()
+      return { aligned: Math.abs(rect(output).left - rect(factory).left) < 1 && rect(output).bottom <= rect(factory).top + 1,
+        labelFits: rect(label).height <= 2 * parseFloat(getComputedStyle(label).lineHeight) + 1,
+        sameColor: getComputedStyle(output).color === getComputedStyle(input).color }
+    `)
+    expect({ width, ...result }).toEqual({ width, aligned: true, labelFits: true, sameColor: true })
+  }
+  expectPrivate(asked, [tx.data, predicted])
+  await leave(p)
+}, 30_000)
+
 test.skipIf(!enabled)('nested review opens in order, folds to a warning count, and preserves opaque bytes and the original calldata', async () => {
   const abi = parseAbi(['function multicall(bytes[] data)', 'function setController(address controller)', 'function safeCreate2(bytes32 salt, bytes initializationCode)'])
   const wrap = (data: Hex[]) => encodeFunctionData({ abi, functionName: 'multicall', args: [data] })
