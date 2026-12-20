@@ -698,6 +698,42 @@ test.skipIf(!enabled)('one on-chain transaction keeps its nonce passive and line
   await leave(p)
 }, 30_000)
 
+test.skipIf(!enabled)('address colors follow the full address across targets, arguments and details in both themes', async () => {
+  const abi = parseAbi(['function register(address asset, address fallbackAsset)'])
+  const a = getAddress('0xaaaa00000000000000000000000000000000bbbb')
+  const b = getAddress('0xaaaa00000000000000010000000000000000bbbb')
+  const zero = '0x0000000000000000000000000000000000000000'
+  const calls = [a, b].map(to => ({ to, value: 0n, data: encodeFunctionData({ abi, args: [b, zero] }) }))
+  const tx: Tx = { ...await noop(ONE), operation: 1, to: '0x40A2aCCbd92BCA938b02010E17A5b8929b49130D', data: packMultiSend(calls) }
+  const p = await chrome.page()
+  await fakeSourcify(p, (chainId, address) => ({ body: { chainId, address, runtimeMatch: 'exact_match', abi } }))
+  await p.go(app + '#' + await encodeBatch(signingFixture(tx)))
+  await p.until("document.querySelectorAll('.calls .verified').length === 2", 'two decoded calls')
+  await p.click('Transaction details')
+  for (const theme of ['light', 'dark']) {
+    await p.cdp('Emulation.setEmulatedMedia', { features: [
+      { name: 'prefers-color-scheme', value: theme }, { name: 'prefers-reduced-motion', value: 'reduce' },
+    ] })
+    await p.until(`document.documentElement.dataset.theme === '${theme}'`, theme)
+    const { targets, args, neutral, text, delegate } = await p.js(`
+      const color = el => getComputedStyle(el).color
+      const colors = sel => [...document.querySelectorAll(sel)].map(color)
+      const detail = [...document.querySelectorAll('#transaction-fields .mono.wrap')].find(el => el.textContent === '${tx.to}')
+      return { targets: colors('.calls .on .tap'), args: colors('.args dd:first-of-type .tap'),
+        neutral: colors('.args dd:last-of-type .tap'), text: color(document.body),
+        delegate: [color(document.querySelector('.delegate .tap')), color(detail)] }
+    `)
+    expect(new Set([...targets, text]).size).toBe(3)
+    expect(args).toEqual([targets[1], targets[1]])
+    expect(neutral).toEqual([text, text])
+    expect(delegate[0]).toBe(delegate[1])
+    expect(delegate[0]).not.toBe(text)
+  }
+  await p.click('Copy ' + a)
+  expect(await p.copied()).toBe(a)
+  await leave(p)
+}, 30_000)
+
 test.skipIf(!enabled)('access-code links use cached ABIs before consent and evict the oldest entries after opt-in', async () => {
   const p = await chrome.page(), abi = parseAbi(['function run(uint256 amount)'])
   const data = encodeFunctionData({ abi, functionName: 'run', args: [10n] })
