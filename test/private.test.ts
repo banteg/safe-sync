@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test'
 import { type Hex } from 'viem'
 import { base64url, decodeBatch, encodeBatch, unbase64url, type Batch } from '../src/safe'
-import { encodeSigs, findSigned, fileText, readFile, signaturesFor } from '../src/sharing'
+import { encodeSigs, findSigned, fileText, fixedBatchEncoding, readFile, signaturesFor } from '../src/sharing'
 import { createAccess, openLink, openProof, PRIVATE, privateProofBudget, proofSlot, readAccess, sealLink, sealProof } from '../src/private'
 
 const safe = '0x6d447e544D01a59cb0774763bf15526574CffFeD'
@@ -9,6 +9,39 @@ const b: Batch = { title: 'Private', created: 1, labels: {}, src: null, signing:
   txs: [{ chainId: 1, safe, nonce: 2, to: safe, value: '0', operation: 0, data: '0x12345678' }] }
 const batch = await encodeBatch(b), sig = `0x${'11'.repeat(64)}1b` as Hex, sigs = encodeSigs(b, [{ i: 0, owner: safe, sig }])
 const change = (s: string, i: number) => s.slice(0, i) + (s[i] === 'A' ? 'B' : 'A') + s.slice(i + 1)
+
+test('pin the shorter private batch unless restoring row numbers would grow a signed link', async () => {
+  // A non-final empty DEFLATE block adds five bytes without changing what the batch says.
+  const longer = base64url(new Uint8Array([0, 0, 0, 255, 255, ...unbase64url(batch, 4096)]))
+  expect(await decodeBatch(longer)).toEqual(b)
+  const proofs = [1, 2, 3].map(() => ({ i: 0, owner: safe, sig } as const))
+  const limit = (await sealLink(await createAccess(batch), batch, encodeSigs(b, proofs))).length
+  const budget = (body: string) => privateProofBudget(limit, body)
+  const pinned = fixedBatchEncoding(1, batch, longer, budget)
+  expect(pinned).toBe(longer)
+  const signed = await sealLink(await createAccess(pinned), pinned, encodeSigs(b, proofs, budget(pinned)))
+  expect(signed.length).toBeLessThan(limit)
+  expect(fixedBatchEncoding(1, batch, longer, body => privateProofBudget(limit + 20, body))).toBe(batch)
+  expect(fixedBatchEncoding(1, batch, longer, body => privateProofBudget(limit - 1, body))).toBe(batch)
+})
+
+test('the fixed batch choice agrees with checking every uniform signing round across message budgets', () => {
+  for (const rows of [1, 2, 3, 7, 14, 42, 256]) {
+    for (const saved of [1, 2, 3, 5, 8, 17, 26, 52, 84, 99, 2048]) {
+      for (let room = -5; room <= 3072; room++) {
+        const budget = (body: string) => body === 'short' ? room : room - saved
+        let grows = false
+        for (let n = rows; n <= 48; n += rows) {
+          const indexed = 35 + 67 * n, compact = 35 + 65 * n
+          const size = (left: number) => (indexed > left && compact <= left ? compact : indexed) - left
+          if (size(room) > size(room - saved)) grows = true
+        }
+        if (fixedBatchEncoding(rows, 'short', 'long', budget) !== (grows ? 'long' : 'short'))
+          throw new Error(`Wrong encoding with ${rows} rows, ${saved} bytes saved and ${room} bytes free`)
+      }
+    }
+  }
+})
 
 test('private links and files carry only authenticated ciphertext, including every signature', async () => {
   const lock = await createAccess(batch), receiver = await readAccess(` ${lock.code}\n`)

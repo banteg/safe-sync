@@ -18,7 +18,7 @@ import {
 } from './safe'
 import * as svc from './service'
 import {
-  approvals, approveData, approvedSig, encodeSigs, fileText, rawSignatureText, findSigned, keepOwners, MAX_FILE, MAX_MESSAGE, MAX_SIGS, mergeSigs, readFile, signaturesFor, signedBatchUrl, type Held, type Merge, type SignedItem,
+  approvals, approveData, approvedSig, encodeSigs, fileText, fixedBatchEncoding, rawSignatureText, findSigned, keepOwners, MAX_FILE, MAX_MESSAGE, MAX_SIGS, mergeSigs, readFile, signaturesFor, signedBatchUrl, type Held, type Merge, type SignedItem,
 } from './sharing'
 import * as verified from './verified'
 import { createAccess, openLink, openProof, PRIVATE, privateProofBudget, proofSlot, readAccess, sealLink, sealProof, type Access } from './private'
@@ -950,11 +950,13 @@ async function linkNow() {
   const txs = S.prepared.filter(p => prepKind(p) === 'ready').map(p => p.tx!)
   const signing = S.d.signing === 'service' ? {} : { signing: S.d.signing } // in the link's header, which decides
   const batch = reviewBatch({ title: '', created: Date.now(), txs, labels: {}, src: null, ...signing })
-  const protect = S.d.protect === true
-  const { encoded, alternate } = await encodeReviewedBatch(batch, undefined, protect ? 0 : MAX_MESSAGE)
-  const access = batch.signing === 'link' && protect ? await createAccess(encoded) : undefined
+  const protect = batch.signing === 'link' && S.d.protect === true
+  const { encoded: shortest, alternate } = await encodeReviewedBatch(batch, undefined, MAX_MESSAGE)
+  const encoded = protect ? fixedBatchEncoding(txs.length, shortest, alternate,
+    body => privateProofBudget(MAX_MESSAGE - base().length - 1, body)) : shortest
+  const access = protect ? await createAccess(encoded) : undefined
   const fragment = access ? await sealLink(access, encoded) : encoded
-  return { link: `${base()}#${fragment}`, id: batchId(batch), access, alternate, fingerprint: batchKey(batch) }
+  return { link: `${base()}#${fragment}`, id: batchId(batch), access, alternate: protect ? '' : alternate, fingerprint: batchKey(batch) }
 }
 // Prepare one link for both sharing and opening. A change (including a nonce choice) supersedes an encode in flight.
 let linkRevision = 0

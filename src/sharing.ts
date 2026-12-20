@@ -17,7 +17,7 @@ export const MAX_MESSAGE = 4096
 // link, whatever order they came in and in any browser; a link cut short or padded doesn't read.
 // 0xa2 keeps the same count, full batch key and exact 65-byte signatures. When every row has the same
 // number of signatures, row order is enough. Use this only when it saves sending a file instead of a link.
-const MAGIC = 0xa1, UNIFORM = 0xa2, HEAD = 35, ENTRY = 67
+const MAGIC = 0xa1, UNIFORM = 0xa2, HEAD = 35, SIG_BYTES = 65, ENTRY = SIG_BYTES + 2
 export const MAX_SIG_PART = Math.ceil(((HEAD + ENTRY * MAX_SIGS) * 4) / 3)
 /** One owner's signature on one row: `owner` is who it recovers to over that row's safeTxHash. */
 export type Proof = { i: number; owner: Address; sig: Hex }
@@ -26,16 +26,16 @@ export function encodeSigs(b: Batch, proofs: Proof[], maxBytes = Infinity): stri
   const sorted = [...proofs].sort((x, y) => x.i - y.i || (x.owner.toLowerCase() < y.owner.toLowerCase() ? -1 : x.owner.toLowerCase() > y.owner.toLowerCase() ? 1 : 0))
   if (sorted.length > MAX_SIGS) throw new Error(`More than ${MAX_SIGS} signatures`)
   const perRow = sorted.length / b.txs.length
-  const uniform = HEAD + ENTRY * sorted.length > maxBytes && HEAD + 65 * sorted.length <= maxBytes
+  const uniform = HEAD + ENTRY * sorted.length > maxBytes && HEAD + SIG_BYTES * sorted.length <= maxBytes
     && perRow > 0 && Number.isInteger(perRow) && sorted.every((p, n) => p.i === Math.floor(n / perRow))
-  const width = uniform ? 65 : ENTRY
+  const width = uniform ? SIG_BYTES : ENTRY
   const out = new Uint8Array(HEAD + width * sorted.length)
   out[0] = uniform ? UNIFORM : MAGIC; out[1] = sorted.length >> 8; out[2] = sorted.length & 0xff
   out.set(hexToBytes(batchKey(b)), 3)
   sorted.forEach((p, n) => {
     const at = HEAD + width * n
     if (!uniform) { out[at] = p.i >> 8; out[at + 1] = p.i & 0xff }
-    out.set(hexToBytes(p.sig), at + width - 65)
+    out.set(hexToBytes(p.sig), at + width - SIG_BYTES)
   })
   return base64url(out)
 }
@@ -57,18 +57,29 @@ export function signedBatchUrl(prefix: string, batch: Batch, proofs: Proof[], en
   return url
 }
 
+/** An access code fixes the batch before the first signature. Only uniform sets can switch formats.
+ * Check the largest whole number of signing rounds that fits with row numbers. Smaller rounds have
+ * fewer row bytes to restore and are more likely to fit with row numbers in both encodings. */
+export function fixedBatchEncoding(rows: number, encoded: string, alternate: string, budget: (body: string) => number) {
+  if (!alternate) return encoded
+  const before = budget(alternate), after = budget(encoded)
+  const n = Math.floor((after - HEAD) / (rows * ENTRY)) * rows
+  const restoresRows = n > 0 && HEAD + n * ENTRY > before
+  return restoresRows && n * (ENTRY - SIG_BYTES) > after - before ? alternate : encoded
+}
+
 async function decodeSigs(s: string, rows: number): Promise<{ k: Hex; s: [number, Hex][] }> {
   if (s.length > MAX_SIG_PART) throw new Error('Not readable')
   const bytes = unbase64url(s, MAX_SIG_PART)
   const uniform = bytes[0] === UNIFORM
   if (bytes[0] !== MAGIC && !uniform) return decodeOldSigs(s)
-  const n = (bytes[1] << 8) | bytes[2], width = uniform ? 65 : ENTRY
+  const n = (bytes[1] << 8) | bytes[2], width = uniform ? SIG_BYTES : ENTRY
   if (bytes.length < HEAD || n > MAX_SIGS || bytes.length !== HEAD + width * n) throw new Error('Not readable')
   if (uniform && (!n || !rows || n % rows !== 0)) throw new Error('Not readable')
   const sigs = Array.from({ length: n }, (_, j): [number, Hex] => {
     const at = HEAD + width * j
     const row = uniform ? Math.floor(j / (n / rows)) : (bytes[at] << 8) | bytes[at + 1]
-    return [row, bytesToHex(bytes.subarray(at + width - 65, at + width))]
+    return [row, bytesToHex(bytes.subarray(at + width - SIG_BYTES, at + width))]
   })
   return { k: bytesToHex(bytes.subarray(3, HEAD)), s: sigs }
 }
