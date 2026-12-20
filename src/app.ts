@@ -49,7 +49,8 @@ type Row = {
 }
 type Wallet = { info: { name: string; icon: string; rdns: string }; provider: any }
 /** Where the wallet menu opens: under the header's button, under Connect in a signing link's progress card, or in a footer. */
-type MenuAt = 'header' | 'card' | 'footer'
+type WalletAt = 'header' | 'card' | 'footer'
+type MenuAt = WalletAt | 'share'
 type DelegationLookup = { data?: svc.Delegation[]; promise: Promise<void> }
 /** Whether the connected wallet can pay to execute: unknown (empty) when the estimate fails, so execution says why. */
 type Gas = { checking?: boolean; low?: boolean; gas?: bigint; need?: bigint; have?: bigint }
@@ -129,7 +130,7 @@ const S = {
   preparing: false, prepared: [] as Prep[], errors: [] as string[], names: {} as Record<string, Address>, link: '',
   linkId: '', linkError: '', dropping: false, linkAccess: undefined as Access | undefined, linkFingerprint: '',
   pending: null as Pending | null, privatePage: undefined as PrivatePage | undefined, allowLookup: false, rejectedProofs: false,
-  showCode: false, codeCopied: false,
+  showCode: false, codeCopied: false, showFingerprint: false,
   // The field that takes signatures sent by someone else is open.
   adding: false,
   // A link batch was signed here and its link hasn't been copied since: the signature is only in this browser.
@@ -141,7 +142,7 @@ const S = {
   // A link batch: whether the address bar holds every signature here ('behind': too long for it), whether it's updated yet
   // (not before the signatures it was opened with are merged), merges under way, and what the last one did.
   bar: 'ok' as 'ok' | 'behind', urlReady: false, urlLength: 0, merging: 0, mergeNote: '', mergeError: false, mergeAdded: 0,
-  wallets: [] as Wallet[], provider: null as any, account: null as Address | null, walletMenu: false as false | MenuAt,
+  wallets: [] as Wallet[], provider: null as any, account: null as Address | null, menu: false as false | MenuAt,
   delegations: {} as Record<string, DelegationLookup>, // keyed "account:chainId"
   signing: false, executing: false, waiting: false, current: null as Row | null, execQueue: [] as Row[], gas: {} as Record<string, Gas>, // gas keyed "account:safeTxHash"
   open: new Set<string>(), notice: '', shareCopied: '', manualCopy: '', copied: '' as '' | 'yes' | 'failed' | 'saved',
@@ -988,6 +989,7 @@ async function openBatch(fragment: string, from: 'link' | 'file' = 'link', crede
   S.mode = 'batch'; S.batch = null; S.rows = []; S.pending = null; S.privatePage = undefined; S.rejectedProofs = false
   S.errors = []; S.loadError = ''; S.encoded = ''; S.id = ''; S.current = null; S.urlReady = false
   S.viewing = null; S.pasted = ''; S.manualCopy = ''; S.allowLookup = S.showCode = S.codeCopied = false
+  S.showFingerprint = false; S.menu = false
   const own = from === 'link' && S.link === `${base()}#${fragment}`
   const encrypted = fragment.startsWith(PRIVATE)
   const prompt = (error?: string) => {
@@ -1243,6 +1245,7 @@ async function syncUrl() {
     page.saving = false
   }
   const url = signedUrl()
+  if (url !== location.href) S.shareCopied = ''
   S.urlLength = url.length
   if (url.length > MAX_MESSAGE && S.manualCopy === 'link') S.manualCopy = ''
   if (activeFile) filePages.set(activeFile, url.slice(url.indexOf('#') + 1))
@@ -1262,10 +1265,13 @@ async function copyShare(raw: boolean) {
   if (!raw && text.length > MAX_MESSAGE) return
   try {
     await navigator.clipboard.writeText(text)
-    if (batch !== S.batch || !shareReady() || (!raw && text !== signedUrl())) return
+    if (batch !== S.batch || !shareReady() || text !== (raw ? rawSignatureText(batch, proofs(S.rows)) : signedUrl())) return
     S.manualCopy = ''; sharedAs(raw ? 'signature' : 'link')
   } catch {
-    if (batch === S.batch && (raw || text === signedUrl())) { S.manualCopy = raw ? 'signature' : 'link'; update() }
+    if (batch === S.batch && (raw || text === signedUrl())) {
+      S.shareCopied = ''; S.manualCopy = raw ? 'signature' : 'link'; update()
+      focusAfterRender('textarea[aria-label="Text to copy"]')
+    }
   }
 }
 /** The button used answers for a moment: a check where its icon was. */
@@ -1656,12 +1662,12 @@ function use(provider: any, account: string) {
 }
 
 /** Connects the only wallet there is; with several (or none), opens the menu to pick from, under the button clicked. */
-async function connect(w?: Wallet, at: MenuAt = 'header') {
+async function connect(w?: Wallet, at: WalletAt = 'header') {
   if (S.connecting) return
   const wallet = w ?? (S.wallets.length === 1 ? S.wallets[0] : undefined)
   const provider = wallet?.provider ?? (S.wallets.length ? undefined : (window as any).ethereum)
-  if (!provider) return toggleWallet(at)
-  S.walletMenu = false; S.walletError = ''; S.connecting = true; update()
+  if (!provider) return toggleMenu(at)
+  S.menu = false; S.walletError = ''; S.connecting = true; update()
   try {
     const [account] = await provider.request({ method: 'eth_requestAccounts' })
     if (!account) throw new Error('No account was shared by this wallet.')
@@ -1674,30 +1680,33 @@ async function connect(w?: Wallet, at: MenuAt = 'header') {
 function disconnect() {
   const provider = S.provider
   stop(); unlisten(); unlisten = () => {}
-  S.account = S.provider = null; S.delegations = {}; S.walletMenu = false
+  S.account = S.provider = null; S.delegations = {}; S.menu = false
   store.set('safesync:wallet', '')
   // Wallets that support it forget this site as well, so the next Connect asks again.
   provider?.request?.({ method: 'wallet_revokePermissions', params: [{ eth_accounts: {} }] }).catch(() => {})
   update()
 }
 
-function toggleWallet(at: MenuAt) {
-  S.walletMenu = S.walletMenu === at ? false : at
+function toggleMenu(at: MenuAt) {
+  S.menu = S.menu === at ? false : at
   update()
-  if (S.walletMenu) focusAfterRender('.menu [role=menuitem]')
+  if (S.menu) focusAfterRender('.menu [role=menuitem]')
 }
-function dismissWallet(e: Event) {
-  if (S.walletMenu && !(e.target as Element).closest?.(`[data-wallet="${S.walletMenu}"]`)) { S.walletMenu = false; update() }
+function closeMenu() {
+  const at = S.menu
+  S.menu = false; update()
+  focusAfterRender(`[data-menu="${at}"] > button`)
 }
-document.addEventListener('click', dismissWallet)
-document.addEventListener('focusin', dismissWallet)
+function dismissMenu(e: Event) {
+  if (S.menu && !(e.target as Element).closest?.(`[data-menu="${S.menu}"]`)) { S.menu = false; update() }
+}
+document.addEventListener('click', dismissMenu)
+document.addEventListener('focusin', dismissMenu)
 document.addEventListener('keydown', e => {
-  if (!S.walletMenu) return
+  if (!S.menu) return
   if (e.key === 'Escape') {
-    const at = S.walletMenu
     e.preventDefault()
-    S.walletMenu = false; update()
-    focusAfterRender(`[data-wallet="${at}"] > button`)
+    closeMenu()
   } else if (['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) {
     const items = [...document.querySelectorAll<HTMLElement>('.menu [role=menuitem]')]
     if (!items.length) return
@@ -3125,19 +3134,27 @@ function signaturePanel(needsSignature: boolean, flow?: Flow, exec?: ExecFlow) {
   const share = flow?.share
   const rows = S.rows, held = rows.reduce((n, r) => n + Object.keys(r.sigs).length, 0)
   const blocked = !shareReady(), long = S.urlReady && S.urlLength > MAX_MESSAGE
-  const sigLabel = held === 1 ? 'Copy signature' : 'Copy signatures'
-  // What the link carries is what sets it apart from the button beside it, which copies the signatures alone.
-  const linkTip = held ? `Copy link with ${held === 1 ? 'signature' : 'signatures'}` : 'Copy link'
-  // Passing the link on is the next step once a connected signer has nothing left to sign. Until then it's one tool among
-  // the others: connecting, or signing, stands out instead.
+  const label = long ? (held ? 'Save signed file' : 'Save as file') : (held ? 'Copy signed link' : 'Copy link')
+  const confirmation = long ? (held ? 'Signed file saved' : 'File saved') : (held ? 'Signed link copied' : 'Link copied')
+  const complete = S.shareCopied === (long ? 'file' : 'link')
+  const hint = long ? LONG_TIP : S.bar === 'behind' ? "Copy here to include everything. The address bar can't hold this batch." : nothing
+  const more = S.menu === 'share'
+  // Keep the entire link easy to find, even when the next step is to sign or execute.
   const next = exec ? false : share ? share === 'now' : !!S.account && !needsSignature && held > 0
-  // Each tool is its icon, and its name is its tooltip. Used, its icon is a check for a moment.
-  const tool = (cls: string, label: string, hint: string, symbol: Parameters<typeof icon>[0], did: typeof S.shareCopied, click: () => void) =>
-    html`<button class=${cls} aria-label=${label} data-tip=${S.shareCopied === did && did ? (did === 'file' ? 'Saved' : 'Copied') : hint} ?disabled=${blocked} @click=${click}>${icon(S.shareCopied === did && did ? 'check' : symbol)}${cls.includes('glint') ? html`<span>${label}</span>` : nothing}</button>`
   const tools = html`<div class="signature-copy">
-    ${long ? tool(next ? 'tool glint' : 'tool', 'Save as file', LONG_TIP, 'download', 'file', saveSigned)
-      : tool(next ? 'tool glint' : 'tool', 'Copy link', S.bar === 'behind' ? `${linkTip}. The address bar can't hold this batch: copy it here.` : linkTip, 'link', 'link', () => void copyShare(false))}
-    ${held && !S.privatePage ? tool('tool ghost', sigLabel, `${sigLabel} only`, 'signature', 'signature', () => void copyShare(true)) : nothing}
+    <button class=${complete ? 'share-action good' : next ? 'share-action glint' : 'share-action'} aria-label=${label}
+      data-tip=${complete ? nothing : hint} ?disabled=${blocked} @click=${long ? saveSigned : () => void copyShare(false)}>
+      ${icon(complete ? 'check' : long ? 'download' : 'link')}<span data-alt=${complete ? label : confirmation}>${complete ? confirmation : label}</span>
+    </button>
+    ${held && !S.privatePage ? html`<span class="share-more" data-menu="share">
+      <button class="ghost tool" aria-label="More sharing options" data-tip=${more ? nothing : 'More sharing options'}
+        aria-haspopup="menu" aria-expanded=${more} @click=${() => toggleMenu('share')}>${icon('more')}</button>
+      ${more ? html`<span class="menu" role="menu" aria-label="More sharing options">
+        <button class="ghost" role="menuitem" ?disabled=${blocked} @click=${() => { closeMenu(); void copyShare(true) }}>
+          ${icon('signature')}${held === 1 ? 'Copy signature only' : 'Copy signatures only'}
+        </button>
+      </span>` : nothing}
+    </span>` : nothing}
   </div>`
   return html`<div class="signature-panel">
     ${S.privatePage?.error ? html`<div class="errors" role="alert">Could not encrypt the updated link. Keep this tab open. <button @click=${syncUrl}>Try again</button></div>` : nothing}
@@ -3151,7 +3168,7 @@ function signaturePanel(needsSignature: boolean, flow?: Flow, exec?: ExecFlow) {
         <div class="flow-act">${flow.signing}</div>
       </div>
       <div class=${`flow-step share-step ${flow.share}`}>
-        <div class="flow-head">${stepMark(3, flow.share)}<span class="step-label">${long ? 'Share the file' : 'Share the link'}</span>${info(long ? LONG_TIP : SHARE_TIP)}</div>
+        <div class="flow-head">${stepMark(3, flow.share)}<span class="step-label">Share</span>${info(long ? LONG_TIP : SHARE_TIP)}</div>
         <div class="flow-act">${tools}</div>
       </div>
     </div>${flow.under}`
@@ -3167,7 +3184,7 @@ function signaturePanel(needsSignature: boolean, flow?: Flow, exec?: ExecFlow) {
       <div class="flow-tools">${tools}</div>
     </div>`
     : tools}
-    <span class="sr-only" role="status">${S.shareCopied === 'link' ? 'Link copied' : S.shareCopied === 'signature' ? 'Signature data copied' : S.shareCopied === 'file' ? 'File saved' : ''}</span>
+    <span class=${S.shareCopied === 'signature' ? 'small good' : 'sr-only'} role="status">${complete ? confirmation : S.shareCopied === 'signature' ? 'Signature data copied' : ''}</span>
     ${rows.some(r => r.unsaved && Object.keys(r.sigs).length) ? html`<span class="small warn">Storage unavailable. ${long ? 'Save the file' : 'Copy the link'} before closing.</span>` : nothing}
   </div>`
 }
@@ -3356,7 +3373,7 @@ function batchView() {
   if (!S.batch) return html`<section class="card">${busyLine('Checking batch…')}</section>`
   const b = S.batch, mode = signingOf(b), app = mode === 'service'
   const url = mode === 'link' ? '' : `${base()}#${S.encoded}`
-  const fingerprintTip = 'Copy the full fingerprint of the transactions and approval method'
+  const fingerprintTip = 'Copy full fingerprint'
   const own = !fullySigned() || S.rows.filter(x => status(x).kind === 'ready').length >= 2
   return html`
   <section class="card batch">
@@ -3365,8 +3382,14 @@ function batchView() {
       <button class="ghost text-btn" @click=${edit} ?disabled=${S.signing || S.executing || S.waiting}>${icon('edit')}Edit</button>
     </div>
     <div class="batch-meta">
-      <button class="fingerprint" aria-label=${`Copy fingerprint ${S.id}`} data-tip=${fingerprintTip} @click=${copyClick(batchKey(b), fingerprintTip)}>${icon('fingerprint')}${S.id}</button>
       <span class="method small">${how(mode)}${app ? SIGNING_TEXT[mode].label : SIGNING_TEXT[mode].status}${info(app ? SIGNING_TEXT[mode].about : SIGNING_TEXT[mode].signer)}</span>
+      <button class="ghost verify-toggle" aria-expanded=${S.showFingerprint} aria-controls="batch-verification"
+        @click=${() => { S.showFingerprint = !S.showFingerprint; update() }}>${icon('fingerprint')}Verify batch${icon('down')}</button>
+      <div id="batch-verification" ?hidden=${!S.showFingerprint}>
+        <span class="small muted">Batch fingerprint</span>
+        <button class="ghost fingerprint" aria-label=${`Copy full fingerprint for ${S.id}`} data-tip=${fingerprintTip}
+          @click=${copyClick(batchKey(b), fingerprintTip)}>${S.id}${icon('copy')}</button>
+      </div>
       ${S.privatePage ? accessTools(S.privatePage.access) : nothing}
       ${!url ? nothing : url.length > MAX_MESSAGE
         ? html`<button class="ghost text-btn batch-copy" data-tip=${LONG_TIP} @click=${() => saveFile(url, S.id)}>${icon('download')}Save as file</button>`
@@ -3694,11 +3717,11 @@ function walletMenu() {
 }
 
 /** The same trigger in the header and at the point of signing. */
-function walletButton(at: MenuAt = 'header') {
-  const open = S.walletMenu === at, choose = S.wallets.length > 1
-  return html`<span class=${at === 'card' ? 'wallet in-card' : 'wallet'} data-wallet=${at}>
+function walletButton(at: WalletAt = 'header') {
+  const open = S.menu === at, choose = S.wallets.length > 1
+  return html`<span class=${at === 'card' ? 'wallet in-card' : 'wallet'} data-menu=${at}>
     ${S.account
-      ? html`<button class="account" aria-haspopup="menu" aria-expanded=${open} @click=${() => toggleWallet(at)}>
+      ? html`<button class="account" aria-haspopup="menu" aria-expanded=${open} @click=${() => toggleMenu(at)}>
           ${avatar(S.account)}<span class="mono">${short(S.account)}</span>${icon('down')}</button>`
       : html`<button class=${at === 'header' ? 'connect' : 'glint connect'} aria-haspopup=${choose ? 'menu' : nothing} aria-expanded=${choose || open ? open : nothing} ?disabled=${S.connecting}
           @click=${() => connect(undefined, at)}>${S.connecting ? html`<i class="spin"></i>Connecting…` : html`${icon('wallet')}Connect wallet`}</button>`}

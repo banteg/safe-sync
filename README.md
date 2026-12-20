@@ -101,12 +101,12 @@ Each new add or remove request prompts the owner again. Managing proposers uses 
 ### Without the Safe service
 
 For a multisig group, choose **Private via URL**. If you're an owner and ready to approve the calls,
-choose **Sign now**, sign and use **Copy link** to post the signed link in the group chat. Other
+choose **Sign now**, sign and use **Copy signed link** to post the signed link in the group chat. Other
 owners can check your signature against each transaction you signed. If you want everyone to review
 first, **Copy signing link** shares an unsigned proposal.
 
 Either link opens in one click. No separate code, account or fingerprint exchange is required.
-Each owner reviews the calls, connects a wallet, signs and uses **Copy link** to send the updated
+Each owner reviews the calls, connects a wallet, signs and uses **Copy signed link** to send the updated
 link back to the group.
 
 The link carries the batch and collected signatures after `#`. Browsers omit this
@@ -118,12 +118,13 @@ its nonce is current. Deleting a message cannot revoke a copy.
 
 - **Collect signatures.** Open each signer's link in the same browser or use **Add signatures** (+).
   Safe Sync merges signatures in any order and counts each current owner once per transaction.
-  **Copy signature** shares just the signature data for a one-click batch.
+  For a one-click batch, **More sharing options** (•••) lets you copy just the signature data.
 - **Large batches.** Safe Sync counts the full signing link against
   [Telegram's 4,096-character message limit](https://core.telegram.org/bots/api#sendmessage).
   When every transaction has the same number of signatures, Safe Sync can omit repeated row numbers
   to fit the message. These compact links require a current build. If the link still exceeds the limit,
-  **Save as file** replaces **Copy link**. Drop the file on Safe Sync to open it or merge its signatures.
+  choose **Save signed file** (**Save as file** before signing). Drop the file on Safe Sync to open
+  it or merge its signatures.
 - **Optional encryption.** Select **Require code** in **Review** if a leaked link alone must be
   unreadable. This only helps if the code stays separate from the link. Safe Sync encrypts the
   batch and signatures with
@@ -145,8 +146,8 @@ Executed transactions are public.
 
 Open Safe Sync at a trusted address. Check the chain, Safe, nonce, targets, amounts and calls against
 what the group agreed to. A whole unsigned link can be replaced with another valid proposal. The link
-alone cannot identify its sender. For an independent check, click the fingerprint on the signing page
-to copy its full value and compare it with the proposer through a trusted channel. The displayed
+alone cannot identify its sender. For an independent check, open **Verify batch** on the signing page.
+Click the fingerprint to copy its full value and compare it with the proposer through a trusted channel. The displayed
 fingerprint is the first 128 bits of the full 256-bit value. It covers the ordered transactions and
 collection method. Older links show a longer fingerprint here than in older releases.
 

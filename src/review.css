@@ -8,7 +8,6 @@
 .review-calls .tap { overflow-wrap: anywhere; white-space: normal; max-width: 100%; text-align: left; color: var(--fg); }
 .review-calls, .change, .calls, .calls .call, .calls-head .targets { min-width: 0; overflow-wrap: anywhere; }
 .review-calls > .wrap .tap { margin-right: 8px; }
-.batch-meta .fingerprint { font-size: 12px; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .summary, .review-method, .method, .batch-meta, .summary > span, .share-review { display: flex; align-items: center; flex-wrap: wrap; }
 .summary { gap: 5px 16px; font-weight: 510; margin-top: -4px; }
 .summary > span { gap: 6px; }
@@ -20,8 +19,16 @@
 .batch > .title-row .text-btn { margin-right: -8px; }
 .batch-meta { margin-top: -5px; gap: 5px 12px; }
 .batch-copy { margin-left: auto; }
-.fingerprint { padding: 4px 8px; color: var(--accent); min-height: 28px; font: 580 13px var(--mono); background: var(--active); border-color: var(--selected); box-shadow: none; border-radius: var(--control); }
-.fingerprint .icon { width: 16px; height: 16px; }
+.verify-toggle, .fingerprint { font-size: 12.5px; padding: 3px 6px; min-height: 28px; }
+.verify-toggle { gap: 5px; margin-left: -6px; }
+.verify-toggle .icon:last-child { width: 14px; transition: transform .16s; }
+.verify-toggle[aria-expanded=true] .icon:last-child { transform: rotate(180deg); }
+#batch-verification:not([hidden]) {
+  order: 1; flex-basis: 100%; display: flex; align-items: center; flex-wrap: wrap; gap: 2px 10px;
+  padding: 6px 10px; background: var(--soft); border: 1px solid var(--line); border-radius: var(--control);
+}
+.fingerprint { max-width: 100%; color: var(--fg); margin-left: -6px; text-align: left; overflow-wrap: anywhere; text-wrap: balance; }
+.fingerprint .icon { color: var(--muted); }
 .batch-meta .ok { color: var(--good); background: var(--active); }
 .batch-meta .failed { color: var(--bad); }
 .review-calls { display: grid; gap: 8px; border-top: 1px solid var(--line); padding-top: var(--gap); }
@@ -164,18 +171,26 @@ a.count:hover { color: var(--accent); background: var(--active); }
 .hashes .mono { word-break: break-all; font-size: 12.5px; }
 .signature-panel { display: grid; gap: 9px; }
 .signed-head, .signature-copy, .flow-act { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.signature-copy { gap: 5px; }
-.signature-copy .tool { min-height: var(--button); width: var(--button); }
-.signature-copy .tool.glint { width: auto; padding-inline: 12px; }
+.signature-copy { gap: 3px; flex-wrap: nowrap; justify-content: flex-end; }
+.share-action { white-space: nowrap; }
+/* Reserve the width of the confirmation so copying never moves the adjacent menu. */
+.share-action span::after { content: attr(data-alt); display: block; height: 0; visibility: hidden; }
+.share-action.good { color: var(--good); border-color: var(--selected); background: var(--active); }
+.share-more { position: relative; flex: none; }
+.share-more .tool { min-height: var(--button); width: var(--button); }
+.share-more .tool .icon { stroke-width: 3; }
+.share-more .tool[aria-expanded=true] { color: var(--fg); background: var(--chip); }
+.share-more .menu { width: max-content; max-width: calc(100vw - 48px); }
+.share-more .menu button { color: var(--fg); }
 .tool.on { color: var(--fg); background: var(--chip); }
 .tool.on .icon { transform: rotate(45deg); }
 .tool .icon { transition: transform .15s; }
-.flow { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+.flow { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)) minmax(max-content, 1fr); gap: 16px; }
 .flow-step { display: grid; align-content: start; gap: 8px; }
 .flow-head { display: flex; align-items: center; gap: 7px; }
 .flow-head .info { margin-left: -7px; }
 .flow-act { min-height: var(--button); }
-.step-label { font-weight: 590; }
+.step-label { font-weight: 590; white-space: nowrap; }
 .flow-step.todo .step-label { color: var(--muted); font-weight: 500; }
 .flow-line { flex: 1; height: 1px; background: var(--edge); margin-left: 5px; }
 .flow-line.done { background: var(--selected); }
@@ -273,21 +288,24 @@ a.count:hover { color: var(--accent); background: var(--active); }
   .share-review button { grid-column: 1 / -1; }
   .share-review .code-fallback { grid-column: 1 / -1; }
   .fingerprint { font-size: 12px; }
+  .share-action { padding-inline: 8px; font-size: 12.5px; }
   .batch-meta { gap: 6px 12px; }
 }
 @media (max-width: 380px) {
   .flow-head { gap: 5px; font-size: 13px; }
   .flow-act .account { padding: 6px; gap: 5px; }
   .flow-act .account .avatar, .flow-act .connect .icon { display: none; }
-  .flow-step.share-step { grid-template-columns: auto auto; }
-  .signature-copy .tool.glint span { display: none; }
-  .signature-copy .tool.glint { padding-inline: 8px; }
+  .share-action { gap: 4px; padding-inline: 6px; font-size: 12px; }
   .transactions tr:not(.details) { gap: 1px 5px; grid-template-columns: 18px minmax(0, 1fr) auto var(--actions); }
   .transactions tr .addr .mono { font-size: 12px; }
   .transactions tr td:nth-child(4) { font-size: 12.5px; }
 }
 
+@media (max-width: 350px) {
+  .share-step:has(.share-more) .info { display: none; }
+}
 @media (pointer: coarse) {
+  .verify-toggle, .fingerprint { min-height: 34px; }
   .transactions button.exec, .pick-nonce { min-height: 34px; }
   .pick-nonce { display: inline-flex; align-items: center; }
 }

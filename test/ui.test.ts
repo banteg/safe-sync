@@ -407,8 +407,26 @@ ui('The compact file controls import a payload, reopen a batch and add signature
   // The lower threshold on the final Safe puts Execute next to only that count.
   await p.until(p.button('Execute'), 'the single ready row', 5000)
   await checkTable(p, true)
-  await p.click('Copy link')
+  await p.cdp('Emulation.setTouchEmulationEnabled', { enabled: true })
+  for (const width of [320, 351, 390, 680, 681, 1280]) {
+    await resize(p, width)
+    expect(await p.js(`
+      const button = document.querySelector('.share-action'), label = document.querySelector('.share-step .step-label')
+      const b = button.getBoundingClientRect(), l = label.getBoundingClientRect()
+      return button.innerText === 'Copy signed link' && b.width > 0 && l.height < 24 &&
+        (innerWidth > 680 ? l.bottom < b.top : l.right < b.left) && document.documentElement.scrollWidth === innerWidth
+    `)).toBe(true)
+  }
+  await resize(p, 320)
+  await p.click('More sharing options')
+  expect(await p.js("return document.activeElement.matches('.share-more [role=menuitem]')")).toBe(true)
+  await keys(p, 'Escape', 27)
+  expect(await p.js("return document.activeElement.matches('.share-more > button') && !document.querySelector('.share-more .menu')")).toBe(true)
+  const left = await p.js("return document.querySelector('.share-action').getBoundingClientRect().left")
+  await p.click('Copy signed link')
   const signed = await p.copied()
+  expect(await p.js("return document.querySelector('.share-action').innerText")).toBe('Signed link copied')
+  expect(await p.js("return document.querySelector('.share-action').getBoundingClientRect().left")).toBe(left)
   const recipient = await load()
   await resize(recipient, 320)
   await pickFile(recipient, 'Import batch', fileText(original))

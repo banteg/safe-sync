@@ -17,6 +17,7 @@ const paths = {
   chain: 'm12 3 8 4-8 4-8-4z M4 12l8 4 8-4 M4 17l8 4 8-4',
   download: 'M12 4v11 M7 11l5 5 5-5 M5 20h14',
   plus: 'M12 5v14 M5 12h14',
+  more: 'M5 11.5v1m7-1v1m7-1v1',
   down: 'm6 9 6 6 6-6',
   next: 'm9 6 6 6-6 6',
   back: 'M20 12H4m6-6-6 6 6 6',
