@@ -2094,7 +2094,8 @@ test.skipIf(!enabled)('RPC consent keeps a protected preview unsigned, pins the 
     await p.until(p.button('1 of 2 signed'), 'the original signature')
     const initial = await here(p)
     await p.click('Simulate')
-    expect(await p.js("return document.querySelector('dialog #rpc-note.warn')?.textContent")).toMatch(/can log calldata.*No Safe signatures are sent/)
+    expect(await p.js("return document.querySelector('dialog #rpc-note.warn')?.textContent"))
+      .toBe('Privacy warning: A simulation will send calldata to the listed RPC. Providers can log calldata. Signatures are never sent.')
     expect(await p.js("return document.querySelector('dialog bdi').textContent")).toBe(new URL(sb.rpc[tx.chainId]).host)
     await p.click('Cancel')
     expect(payloads()).toEqual([])
@@ -2107,10 +2108,19 @@ test.skipIf(!enabled)('RPC consent keeps a protected preview unsigned, pins the 
     await p.until("document.querySelector('dialog[open]')", 'the updated confirmation')
     expect(await p.js("return document.querySelector('dialog bdi').textContent")).toBe(custom.url.host)
     expect(await p.js("return document.querySelector('dialog').outerHTML")).not.toMatch(/private-path|example-credential/)
-    await checkNoOverflow(p)
+    await checkNoOverflow(p, [1260, 720, 320, 390, 441])
+    // Just above the phone breakpoint, a wider switch would wrap the Safe address.
+    await p.until("document.querySelector('#calls-heading').textContent === 'Calls'", 'phone layout')
+    const layout = () => p.js(`const card = document.querySelector('.review-calls').getBoundingClientRect()
+      return ['.calls-title .segs', '.call-sources .tap'].map(s => {
+        const { left, top, width, height } = document.querySelector(s).getBoundingClientRect()
+        return [left - card.left, top - card.top, width, height]
+      })`)
+    const before = await layout()
     expect(payloads()).toEqual([])
     await p.confirmRpc('Simulate')
-    await p.until("document.querySelector('.simulate')?.textContent.includes('Simulated')", 'the unsigned preview')
+    await p.until("document.querySelector('.simulate.good')?.textContent.trim() === 'Simulation Successful'", 'the unsigned preview')
+    expect(await layout()).toEqual(before)
     expect(payloads().map(r => [r.url, r.method])).toEqual([[endpoint, 'eth_call'], [endpoint, 'eth_call']])
     expect(seen.some(r => r.body.includes(proof.sig.slice(2)) || r.body.includes(access.code))).toBe(false)
     expect(seen.some(r => r.method?.startsWith('eth_sign') || r.method === 'eth_estimateGas')).toBe(false)
@@ -2140,7 +2150,7 @@ test.skipIf(!enabled)('an unavailable RPC can be retried and a new endpoint need
   } finally { await restore() }
   await p.click('Simulate again')
   await p.confirmRpc('Simulate')
-  await p.until("document.querySelector('.simulate')?.textContent.includes('Simulated')", 'a successful retry')
+  await p.until("document.querySelector('.simulate.good')?.textContent.trim() === 'Simulation Successful'", 'a successful retry')
   await p.click('Settings')
   await p.type('#chain-search', String(TWO))
   await p.js("document.querySelector('.chain-toggle').click()")
@@ -2155,6 +2165,21 @@ test.skipIf(!enabled)('an unavailable RPC can be retried and a new endpoint need
   await leave(p)
 }, 30_000)
 
+test.skipIf(!enabled)('a reverted preview shows its verdict, keeps the reason by Sign and allows another preview', async () => {
+  const tx = await thresholdTx(TWO, 0n), p = await chrome.page()
+  await p.go(app + '#' + await encodeBatch(signingFixture(tx)))
+  await p.click('Simulate')
+  await p.confirmRpc('Simulate')
+  await p.until("document.querySelector('.simulate.bad')?.textContent.trim() === 'Simulation Reverted'", 'a definite revert')
+  expect(await p.js("return document.querySelector('.sticky .errors').innerText")).toContain('GS202')
+  expect(await p.js("return document.querySelector('.review-calls').innerText")).not.toContain('Would revert')
+  await p.click('Simulation Reverted')
+  await p.until("document.querySelector('dialog.rpc-consent[open]')", 'retry asks first')
+  await p.click('Cancel')
+  expect(await p.js("return document.querySelector('.simulate.bad').textContent.trim()")).toBe('Simulation Reverted')
+  await leave(p)
+}, 20_000)
+
 test.skipIf(!enabled)('multichain simulation distinguishes reverts from queued nonces and requires an explicit signing override', async () => {
   const { threshold } = await readSafe(ONE, sb.team)
   const txs = [await thresholdTx(ONE, 2n), await thresholdTx(TWO, 0n), await thresholdTx(THREE, 3n)]
@@ -2163,6 +2188,7 @@ test.skipIf(!enabled)('multichain simulation distinguishes reverts from queued n
   await p.go(app + '#' + await encodeBatch({ ...signingFixture(txs[0]), txs }))
   await counts(p, [`0/${threshold}`, '0/2', '0/3'])
   await p.click('Simulate')
+  expect(await p.js("return document.querySelector('#rpc-note').textContent")).toContain('the listed RPCs.')
   expect(await p.js("return [...document.querySelectorAll('dialog bdi')].map(el => el.textContent)"))
     .toEqual(txs.map(t => new URL(sb.rpc[t.chainId]).host))
   await checkNoOverflow(p)

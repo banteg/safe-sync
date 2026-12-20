@@ -2628,10 +2628,12 @@ function simulationAction() {
   const busy = simulating()
   const passed = rows.filter(simulated).length
   const retry = rows.some(r => r.preview)
-  return html`<button class="ghost text-btn simulate" aria-haspopup="dialog"
-    aria-label=${retry && !busy ? 'Simulate again' : nothing}
+  const result = passed === rows.length ? { text: 'Simulation Successful', mark: icon('check'), tone: 'good' }
+    : rows.every(wouldRevert) ? { text: 'Simulation Reverted', mark: icon('close'), tone: 'bad' } : null
+  const label = result ? `${result.text}. Simulate again` : retry && !busy ? 'Simulate again' : nothing
+  return html`<button class=${`text-btn simulate ${result?.tone ?? ''}`} aria-haspopup="dialog" aria-label=${label} aria-live="polite"
     ?disabled=${busy || S.signing || S.executing || S.waiting} @click=${simulateCalls}>
-    ${busy ? busyLine('Simulating') : passed === rows.length ? html`${icon('check')} Simulated`
+    ${busy ? busyLine('Simulating') : result ? html`${result.mark}${result.text}`
       : retry && rows.length > 1 ? html`${icon('refresh')} ${passed}/${rows.length} passed`
       : html`${icon(retry ? 'refresh' : 'play')} Simulate`}
   </button>`
@@ -2641,7 +2643,7 @@ function simulationNote(r: Row) {
   const s = r.preview?.result
   if (!s || !previewable(r)) return nothing
   if (s === 'queued') return html`<div class="small muted">Pending earlier transactions</div>`
-  if (s.ok) return nothing
+  if (s.ok || (s.definite && S.rows.length === 1)) return nothing // The single result is above the switch. Its reason stays beside Sign.
   return html`<div class=${s.definite ? 'small bad wrap' : 'small warn'} role="status">
     ${s.definite ? revertSummary([r]) : 'Simulation unavailable'}
   </div>`
@@ -4054,8 +4056,10 @@ function rpcDialog(prompt: Consent) {
   const verb = { review: 'Simulate', simulate: 'Simulate', sign: 'Sign', approve: 'Approve', propose: 'Propose', execute: 'Execute' }[action]
   const dest = endpoints.length === 1 ? 'This RPC' : 'Each RPC'
   const warning = prompt.warnings?.filter(wouldRevert) ?? []
-  const description = action === 'execute' ? `${dest} can log calldata and Safe signatures before you confirm in your wallet.`
-    : `${dest} can log calldata during ${preview ? 'simulation and ' : ''}verification. No Safe signatures are sent.`
+  const description = preview
+    ? html`<strong>Privacy warning:</strong> A simulation will send calldata to the listed ${endpoints.length === 1 ? 'RPC' : 'RPCs'}. Providers can log calldata. Signatures are never sent.`
+    : action === 'execute' ? `${dest} can log calldata and Safe signatures before you confirm in your wallet.`
+    : `${dest} can log calldata during verification. No Safe signatures are sent.`
   const title = review ? `Review ${plural(targets.length, 'Safe')}` : `${verb} ${targets.length === 1 ? 'transaction' : plural(targets.length, 'transaction')}`
   const blocked = !endpoints.length || endpoints.some(e => !e.host) || (review && S.looking.size > 0)
   const confirm = () => {

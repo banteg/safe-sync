@@ -45,11 +45,23 @@
 }
 .review-calls:has(.simulate) > :not(.calls-title, .call-sources) { grid-column: 1 / -1; margin-top: 8px; }
 .calls-title:has(.simulate) { display: contents; }
-.calls-title .simulate { grid-area: 1 / 3; gap: 5px; padding-inline: 4px; }
+.calls-title .simulate {
+  grid-area: 1 / 3; gap: 5px; padding: 2px 4px; min-height: 24px; margin-bottom: 4px;
+}
+@media (pointer: coarse) {
+  .calls-title .simulate { min-height: 30px; }
+}
+/* A verdict can extend over the free space to the left without resizing the switch or moving an address. */
+.calls-title .simulate:is(.good, .bad) {
+  grid-column: 2 / -1; justify-self: end; padding-inline: 0; border-color: transparent;
+}
+.calls-title .simulate.good { color: var(--good); }
+.calls-title .simulate.bad { color: var(--bad); }
+.calls-title .simulate.bad:hover:enabled { background: var(--negative); }
 .simulate .icon { width: 14px; height: 14px; }
 .calls-title:has(.simulate) .segs { grid-area: 2 / 3; align-self: start; }
 .calls-title:has(.simulate) .seg { flex: 1 0 auto; }
-.calls-title:has(.simulate) .text-btn:not(.simulate) { justify-self: start; }
+.calls-title:has(.simulate) .text-btn:not(.simulate) { grid-area: 1 / 2; justify-self: start; }
 .review-calls:has(.simulate) .call-sources { grid-area: 2 / 1 / 3 / 3; flex-wrap: nowrap; }
 .call-sources > span { flex-shrink: 0; }
 @media (pointer: coarse), (max-width: 600px) {
