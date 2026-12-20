@@ -1474,6 +1474,53 @@ const checkNoOverflow = async (p: Page, widths = [320, 390, 720, 1260]) => {
   }
 }
 
+test.skipIf(!enabled)('a phone can forward a pending proof and retry the owner check without changing the signed link', async () => {
+  const tx = await noop(THREE), b = signingFixture(tx), proof = await ownerProof(tx, A0)
+  const url = `${app}#${await encodeBatch(b)}.${encodeSigs(b, [proof])}`
+  const p = await chrome.page()
+  await p.cdp('Emulation.setDeviceMetricsOverride', { width: 320, height: 780, deviceScaleFactor: 1, mobile: true })
+  const restore = await failRpc(p, sb.rpc[THREE])
+  await p.go(url)
+  await p.until("document.querySelector('.single-link .refresh:enabled') && document.querySelector('.single-link .warn')", 'a visible retry')
+  expect((await p.text()).match(/owner check pending/gi)).toHaveLength(1)
+  expect(await p.js("return document.querySelector('.signature-counts').innerText")).toBe('1 pending')
+  expect(await p.js("return [...document.querySelectorAll('.flow-buttons button')].map(b => b.innerText)")).toEqual(['Connect wallet', 'Copy signed link'])
+  expect(await copyLinkOf(p)).toBe(url)
+  await restore()
+  await p.click('Refresh')
+  await p.until(p.button('1 of 3 signed'), 'a verified signature')
+  expect(await p.text()).not.toContain('pending')
+  expect(await here(p)).toBe(url)
+  await leave(p)
+}, 30_000)
+
+test.skipIf(!enabled)('protected mobile batches keep the access code separate and show execution at the threshold', async () => {
+  const tx = await noop(THREE), b = signingFixture(tx), encoded = await encodeBatch(b)
+  const access = await createAccess(encoded), proofs = await Promise.all([A0, A1, A4].map(a => ownerProof(tx, a)))
+  const sigs = encodeSigs(b, proofs)
+  const p = await chrome.page()
+  await p.cdp('Emulation.setDeviceMetricsOverride', { width: 320, height: 780, deviceScaleFactor: 1, mobile: true })
+  await p.go(`${app}#${await sealLink(access, encoded, sigs)}`)
+  await unlock(p, access.code)
+  await p.until(p.button('3 of 3 signed'), 'the complete signature count')
+  expect(await p.js("return [...document.querySelectorAll('.flow-stages .step-label')].map(s => s.innerText)")).toEqual(['Connect', 'Execute'])
+  expect(await p.text()).toContain('Ready to execute')
+  expect(await p.text()).not.toContain('Copy access code')
+  await p.click('Batch details')
+  expect(await p.text()).not.toMatch(/Copy signatures? only/)
+  await p.click('Copy access code')
+  expect(await p.copied()).toBe(access.code)
+  await p.click('Batch details')
+  const forward = await copyLinkOf(p)
+  expect(forward).not.toContain(access.code)
+  expect((await openLink(access, forward.split('#')[1])).sigs).toBe(sigs)
+  await connect(p, EXECUTOR)
+  await p.until(p.button('Execute'), 'explicit execution')
+  expect(await p.js("return document.querySelectorAll('.flow-buttons button, button.exec').length")).toBe(2)
+  expect(await here(p)).toBe(forward)
+  await leave(p)
+}, 30_000)
+
 test.skipIf(!enabled)('a full Telegram message fits all 42 approvals, one more character switches to a file', async () => {
   const tx = await noop(THREE)
   const b = { ...signingFixture(tx), txs: Array.from({ length: 14 }, (_, i) => ({ ...tx, nonce: tx.nonce + i })) }

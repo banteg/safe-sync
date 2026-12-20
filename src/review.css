@@ -220,6 +220,7 @@ a.count:hover { color: var(--accent); background: var(--active); }
 .signed-head .tool { margin-left: auto; }
 .signature-counts { font: 13px var(--mono); }
 .signers { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.signers[hidden] { display: none; }
 .signer { display: inline-flex; align-items: baseline; gap: 4px; }
 .signer .tap { font-size: 12.5px; border-radius: var(--control); padding: 3px 8px; background: var(--chip); }
 .signer.me .tap { color: var(--accent); background: var(--active); }
@@ -318,14 +319,40 @@ a.count:hover { color: var(--accent); background: var(--active); }
   .flow-act > .busy:has(+ button) { order: 1; }
   .signature-copy:only-child { grid-column: 1 / -1; }
   .flow-buttons .flow-act > button, .flow-buttons .wallet > .connect, .signature-copy .share-action {
-    width: 100%; min-height: 44px; font-size: 12.5px; padding: 5px; white-space: normal; letter-spacing: -.03em;
+    width: 100%; min-height: 44px; font-size: 12.5px; line-height: 1.25; padding: 5px; white-space: normal; letter-spacing: -.03em;
   }
   .flow-buttons:has(.flow-act) > .signature-copy .icon, .flow-buttons .flow-act > button .icon,
   .flow-buttons .wallet > .connect .icon, .share-action span::after { display: none; }
   .flow-act .wallet .menu { left: 0; right: auto; }
   .signature-panel .glint::before { display: none; }
-  .signers { order: 1; flex-basis: 100%; }
   .checklist { padding-block: 8px; gap: 6px; }
+  .signed-head { justify-content: space-between; min-height: 44px; gap: 0 6px; }
+  .signed-head .signature-counts { font: 550 12.5px/1.4 var(--mono); }
+  .signed-head .tool, .signer-toggle { min-height: 44px; padding-inline: 0; width: auto; gap: 5px; font-size: 12.5px; }
+  .signed-head .tool { font-weight: 470; }
+  .signer-toggle { color: var(--fg); }
+  .signer-toggle .icon { color: var(--muted); transition: transform .15s; }
+  .signer-toggle[aria-expanded=true] .icon, .single-link .disclose[aria-expanded=true] .icon { transform: rotate(180deg); }
+  .signer .tap { min-height: 36px; }
+
+  /* One Safe needs one line of identity and one tally. Let unusually long names
+     or nonces wrap together with their controls, without squeezing the address. */
+  .checklist.single-link { padding-block: 2px; gap: 0; }
+  .single-link .signed-by { border-top: 1px solid var(--line); }
+  .single-link .signed-by:has(.signers:not([hidden]), .signature-input, .warn, .sync-status:not(:empty)) { padding-bottom: 8px; }
+  .single-link .transactions tr:not(.details) { display: flex; flex-wrap: wrap; gap: 0 10px; min-height: 44px; padding: 0; }
+  .single-link .transactions .ico-cell { display: none; }
+  .single-link .transactions td:nth-child(2) { min-width: 0; }
+  .single-link .chain-name abbr { display: none; }
+  .single-link .safe-cell .addr { max-width: 100%; gap: 0; }
+  .single-link .safe-cell .mono { display: inline-flex; align-items: center; min-height: 40px; }
+  .single-link .safe-cell .copy { min-width: 34px; min-height: 40px; }
+  .single-link .transactions .row-actions { margin-left: auto; }
+  .single-link .disclose { min-height: 44px; width: auto; gap: 4px; }
+  .single-link .transactions .grow-cell { order: 1; flex: 1 0 100%; max-width: 100%; text-align: left; font-size: 12.5px; }
+  .single-link .grow-cell:has(> *) { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; padding-bottom: 6px; }
+  .single-link .grow-cell:not(:has(> *)) { display: none; }
+  .single-link .transactions .refresh:enabled { width: auto; min-height: 38px; margin-left: auto; font-size: 12px; opacity: 1; }
   .share-review { margin-left: auto; flex-wrap: wrap; justify-content: flex-end; }
   .review-card .summary { font-size: 13px; gap: 7px 14px; }
 }
@@ -351,6 +378,8 @@ a.count:hover { color: var(--accent); background: var(--active); }
   .transactions tr:not(.details) { gap: 1px 5px; grid-template-columns: 18px minmax(0, 1fr) auto var(--actions); }
   .transactions tr .addr .mono { font-size: 12px; }
   .transactions tr td:nth-child(4) { font-size: 12.5px; }
+  .single-link .transactions tr:not(.details) { column-gap: 6px; }
+  .single-link .chain-name { font-size: 12px; }
 }
 
 @media (max-width: 360px) {
@@ -359,6 +388,10 @@ a.count:hover { color: var(--accent); background: var(--active); }
   .flow-stages li { gap: 5px; }
   .flow-buttons { gap: 6px; }
   .flow-buttons .flow-act > button, .flow-buttons .wallet > .connect, .signature-copy .share-action { font-size: 12px; }
+  .single-link .chain-name .network-full { display: none; }
+  .single-link .chain-name abbr { display: inline; text-decoration: none; }
+  .single-link .disclose { gap: 2px; }
+  .signed-head .signature-counts, .signed-head .tool, .signer-toggle { font-size: 12px; }
 }
 @media (pointer: coarse) {
   .verify-toggle, .fingerprint { min-height: 34px; }

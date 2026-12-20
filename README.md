@@ -120,6 +120,8 @@ its nonce is current. Deleting a message cannot revoke a copy.
 
 - **Collect signatures.** Open each signer's link in the same browser or use **Add signatures** (+).
   Safe Sync merges signatures in any order and counts each current owner once per transaction.
+  On phones, tap the signature count to see who signed. For a batch with several transactions,
+  each row shows its own threshold.
   For a one-click batch, you can copy just the signature data from **Batch details** on phones
   or **More sharing options** (•••) on larger screens.
 - **Large batches.** Safe Sync counts the full signing link against
