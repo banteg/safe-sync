@@ -459,7 +459,7 @@ test.skipIf(!enabled)('owner calls use the common verified ABI review and group 
   // Only the summary whose call stays unknown is marked, and it says so in place of a function.
   expect(marks.map(s => s.undecoded)).toEqual([false, false, true, false, false])
   expect(marks.map(s => s.verified)).toEqual([1, 1, 0, 1, 1])
-  expect(groups[0]).toContain('swapOwner(prevOwner')
+  expect(groups[0]).toContain('swapOwner✓ prevOwner')
   expect(groups[0]).toContain('nonce 0')
   expect(groups[1]).toContain('nonce 1')
   expect(groups[0]).toContain(A0.address)
@@ -480,6 +480,50 @@ test.skipIf(!enabled)('owner calls use the common verified ABI review and group 
   await p.js("document.querySelector('button[aria-label^=\"Details for\"]').click()")
   const detail = await p.js("return document.querySelector('tr.details').innerText")
   for (const value of ['swapOwner', 'prevOwner', A0.address, A1.address, EXECUTOR.address, implementation.slice(0, 6), 'View verified source']) expect(detail).toContain(value)
+  await leave(p)
+}, 45_000)
+
+test.skipIf(!enabled)('review labels a checked MultiSendCallOnly and only explains the sentinel on Safe owner operations', async () => {
+  const lib = '0x40A2aCCbd92BCA938b02010E17A5b8929b49130D', head = '0x0000000000000000000000000000000000000001'
+  const abi = parseAbi(['function swapOwner(address prevOwner, address oldOwner, address newOwner)',
+    'function removeOwner(address prevOwner, address owner, uint256 _threshold)', 'function transfer(address prevOwner, uint256 amount)'])
+  const swap = encodeFunctionData({ abi, functionName: 'swapOwner', args: [head, A0.address, A4.address] })
+  const remove = encodeFunctionData({ abi, functionName: 'removeOwner', args: [head, A0.address, 1n] })
+  const transfer = encodeFunctionData({ abi, functionName: 'transfer', args: [head, 100n] })
+  const calls = [swap, remove, transfer, swap].map((data, i) => ({ to: i === 3 ? EXECUTOR.address : sb.team, data, value: 0n }))
+  const tx: Tx = { ...await noop(ONE), operation: 1, to: lib, data: packMultiSend(calls) }
+  const p = await chrome.page()
+  await fakeSourcify(p, (chainId, address) => ({ body: { chainId: String(chainId), address, runtimeMatch: 'exact_match', abi } }))
+  await p.cdp('Page.addScriptToEvaluateOnNewDocument', { source: `
+    const send = window.fetch
+    window.wrongRuntime = true
+    window.fetch = async (url, init) => {
+      if (window.wrongRuntime && init?.body) {
+        const { id, method, params } = JSON.parse(init.body)
+        if (method === 'eth_getCode' && params[0].toLowerCase() === '${lib.toLowerCase()}')
+          return Response.json({ jsonrpc: '2.0', id, result: '0x60' })
+      }
+      return send(url, init)
+    }` })
+  await p.go(`${app}#${await encodeBatch(signingFixture(tx))}`)
+  const delegate = "document.querySelector('.delegate')?.innerText"
+  await p.until("document.querySelectorAll('.calls .verified').length === 4 && document.querySelector('.checklist .bad')", 'a mismatched runtime')
+  expect(await p.js(`return ${delegate}`)).not.toContain('MultiSendCallOnly')
+  await p.js('window.wrongRuntime = false')
+  await refreshRow(p, ONE)
+  await p.until(`${delegate}?.includes('MultiSendCallOnly')`, 'the freshly checked runtime label')
+  expect(await p.js(`return ${delegate}`)).toContain(lib)
+  expect(await p.js(`return [...document.querySelectorAll('.calls li')].map(el => [
+    el.querySelector('.args dd .tap').textContent, el.querySelector('.owner-start')?.textContent || ''])`))
+    .toEqual([[head, 'Start of owner list'], [head, 'Start of owner list'], [head, ''], [head, '']])
+  await p.js("document.querySelector('.disclose').click()")
+  expect(await p.js("return document.querySelectorAll('.details .owner-start').length")).toBe(2)
+  await checkNoOverflow(p)
+  await p.js('window.wrongRuntime = true')
+  await refreshRow(p, ONE)
+  await p.until(`!!document.querySelector('.checklist .bad') && !!document.querySelector('.delegate') && !!document.querySelector('.details')`, 'the failed recheck')
+  expect(await p.js(`return ${delegate}`)).not.toContain('MultiSendCallOnly')
+  expect(await p.js("return document.querySelector('.details .kv').innerText")).not.toContain('MultiSendCallOnly')
   await leave(p)
 }, 45_000)
 
@@ -627,13 +671,13 @@ test.skipIf(!enabled)('a slow Sourcify: each call reads Decoding… with no warn
   const done = await summaries(p)
   expect(done.map(s => [s.undecoded, s.retry, s.verified])).toEqual([[false, 0, 1], [true, 0, 0], [false, 0, 6]])
   // One call: its contract above it. Six calls on six contracts: numbered, each with its contract beneath it.
-  const call = (to: Address, limit: number | bigint) => `configureReserve(reserve ${to}, limit ${limit})`
+  const call = (to: Address, limit: number | bigint) => `configureReserve✓ reserve ${to} limit ${limit}`
   expect(done[0].text).toContain(`1 call on ${VAULT}`)
-  expect(done[0].text).toContain(`${call(VAULT, 11n)}✓`)
+  expect(done[0].text).toContain(call(VAULT, 11n))
   expect(done[1].text).toContain(`1 call on ${UNKNOWN}`)
   expect(done[1].text).toContain('Unknown delegatecall selector 0x12345678, 4 bytes')
   expect(done[2].text).toContain('6 calls')
-  for (const [i, to] of MANY.entries()) expect(done[2].text).toContain(`${i + 1} ${call(to, i)}✓ on ${to}`)
+  for (const [i, to] of MANY.entries()) expect(done[2].text).toContain(`${i + 1} ${call(to, i)} on ${to}`)
   await expectNoReviewWideLookupUi(p)
   // Each contract once, however often the review drew itself while waiting.
   expect(asked.map(askedFor).sort()).toEqual(all)
@@ -689,11 +733,11 @@ test.skipIf(!enabled)("before any wallet: calls decoded by their contracts' veri
   expect(asked.map(askedFor).sort()).toEqual([`1 ${VAULT} abi,compilation.name`, `10 ${IMPL} abi,compilation.name`, `10 ${PROXY} abi,compilation.name`, `10 ${PROXY} proxyResolution`, `42161 ${UNVERIFIED} abi,compilation.name`, `8453 ${OFFLINE} abi,compilation.name`].sort())
   expectPrivate(asked, [SAFE.slice(2), configure(372819n).slice(10, 40), safeTxHash(txs[0]).slice(2), link.split('#')[1].slice(0, 40)])
   // The exact values by name: the same contract's two calls, an array of tuples, a proxy's call by its one implementation.
-  expect(text).toContain('configureReserve(reserve')
+  expect(text).toContain('configureReserve✓ reserve')
   expect(text.replace(/,/g, '')).toContain('limit 372819')
   expect(text.replace(/,/g, '')).toContain('limit 372821')
-  expect(text).toMatch(/setRoutes\(routes \[\(target 0x\w{40}, weight 3\), \(target this Safe, weight 9223372036854775808\)\], tag 0x/)
-  expect(text).toContain(`rebalance(amounts [1, ${big}], to this Safe)`)
+  expect(text).toMatch(/setRoutes✓ routes \[\(target 0x\w{40}, weight 3\), \(target this Safe, weight 9223372036854775808\)\] tag 0x/)
+  expect(text).toContain(`rebalance✓ amounts [1, ${big}] to this Safe`)
   expect(text).toContain(`1 call on ${PROXY}`)
   // A contract Sourcify doesn't have stays unknown, marked on its own summary with its selector, target and bytes. One it
   // couldn't be asked about offers one Retry lookup, on that summary; nothing is said review-wide.
@@ -703,7 +747,7 @@ test.skipIf(!enabled)("before any wallet: calls decoded by their contracts' veri
   expect(marks[2].text).toContain(UNVERIFIED_AT)
   expect(marks[2].text).toContain(`1 call on ${UNVERIFIED}`)
   expect(marks[3].text).toContain(OFFLINE)
-  expect(marks[3].text).not.toContain('configureReserve(')
+  expect(marks[3].text).not.toContain('configureReserve')
   await expectNoReviewWideLookupUi(p)
   expect(await p.js(`return !!${p.button('Try again')}`)).toBe(false)
 
@@ -727,7 +771,7 @@ test.skipIf(!enabled)("before any wallet: calls decoded by their contracts' veri
   marks = await summaries(p)
   expect(marks.map(s => [s.undecoded, s.retry, s.verified])).toEqual([[false, 0, 3], [false, 0, 1], [true, 0, 0], [false, 0, 1]])
   expect(marks[3].text).toContain(`1 call on ${OFFLINE}`)
-  expect(marks[3].text).toContain(`configureReserve(reserve ${VAULT}, limit 5)✓`)
+  expect(marks[3].text).toContain(`configureReserve✓ reserve ${VAULT} limit 5`)
   // Asked again once for the contract that failed, nothing else.
   expect(asked.filter(a => askedFor(a) === `8453 ${OFFLINE} abi,compilation.name`)).toHaveLength(2)
   expect(asked).toHaveLength(7)
@@ -1354,7 +1398,7 @@ test.skipIf(!enabled)('a signing link puts the workflow and signature status bef
   expect(await here(p)).toBe(url)
   await p.js("scrollTo({ top: 0, behavior: 'instant' })")
   // Keep the workflow in reach even when the decoded transaction is many screens tall.
-  for (const width of [320, 390, 680, 681, 1280]) {
+  for (const width of [320, 375, 390, 600, 601, 680, 681, 1280]) {
     await p.cdp('Emulation.setDeviceMetricsOverride', { width, height: 800, deviceScaleFactor: 1, mobile: false })
     const ordered = await p.js(`
       await document.fonts.ready
@@ -1364,6 +1408,17 @@ test.skipIf(!enabled)('a signing link puts the workflow and signature status bef
         panels[1].getBoundingClientRect().bottom <= innerHeight && document.documentElement.scrollWidth === innerWidth
     `)
     expect({ width, ordered }).toEqual({ width, ordered: true })
+    const aligned = await p.js(`
+      const args = [...document.querySelectorAll('.calls .args')]
+      return args.length === 12 && args.every(dl => {
+        const [k1,v1,k2,v2] = [...dl.children].map(el => el.getBoundingClientRect())
+        const range = document.createRange()
+        range.selectNodeContents(dl.querySelector('dd .tap'))
+        return k1.left === k2.left && v1.left === v2.left && k2.top >= v1.bottom - 1 &&
+          [...range.getClientRects()].every(r => r.width > 60) &&
+          (innerWidth <= 600 ? k1.bottom <= v1.top + 1 : k1.right < v1.left)
+      })`)
+    expect({ width, aligned }).toEqual({ width, aligned: true })
   }
   expect(await p.js(`
     const raw = document.querySelector('.review-calls .seg:last-child')
@@ -1372,7 +1427,7 @@ test.skipIf(!enabled)('a signing link puts the workflow and signature status bef
   `)).toBe(true)
   // The contract every call is made on is said once, above them; each line is its number and its call.
   expect(await p.js(`return document.querySelector('.calls-head .grow').innerText.replace(/\\s+/g, ' ')`)).toBe(`12 calls on ${VAULT}`)
-  expect(await p.js(`return ${rows}`)).toEqual(calls.map((_, i) => `${i + 1} configureReserve(reserve ${VAULT}, limit ${i})✓`))
+  expect(await p.js(`return ${rows}`)).toEqual(calls.map((_, i) => `${i + 1} configureReserve✓ reserve ${VAULT} limit ${i}`))
   const more = `document.querySelector('.more-calls')`
   expect(await p.js(`return [${more}.innerText.trim(), ${more}.getAttribute('aria-expanded'), !!${more}.querySelector('svg')]`)).toEqual(['Show fewer', 'true', true])
   await p.until(`document.querySelectorAll('.calls > li').length === 12 && document.querySelectorAll('.calls .verified').length === 12`, 'every call')

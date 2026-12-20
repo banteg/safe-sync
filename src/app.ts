@@ -11,7 +11,7 @@ import {
   batchId, batchKey, chainName, chainOf, checkedSafe, client, config, decodeBatch, decodeLink, delegateHash, delegateTypedData, describe, domainHash, encodeBatch, execData,
   executedAt, executionOutcome, type Executed, findSafe, isStale, linesFromTx, linesFromTxBuilder, messageHash, msg, normalizeSig, onchainHash, parseActions, parseProposersPath, pickNonce, prepareTarget,
   type ProposerChanges, proposersPath, readSafe, replacementNonce, resolveNames, revertData, revertReason, safeTxHash, settingsFrom, short, sigOwner, SIGNINGS, signingOf, totpNow, txBuilderFrom,
-  checkOperation, payloadKey, reviewBatch, UnsafeTransaction, validProposerLabel, walletTypedData, ZERO,
+  checkOperation, payloadKey, reviewBatch, SENTINEL, UnsafeTransaction, validProposerLabel, walletTypedData, ZERO,
   type Action, type Batch, type Found, type NonceChoice, type Prepared, type Queued, type Signing, type Step, type Target, type Tx,
 } from './safe'
 import * as svc from './service'
@@ -2224,6 +2224,22 @@ function argView(p: AbiParameter, v: unknown, c: ArgCtx): unknown {
   if (p.type.startsWith('bytes') && s.length > 66 && !c.full) return html`<span class="muted">${(s.length - 2) / 2} bytes</span>${copyButton(s, 'Copy bytes')}<span class="unknown-bytes mono wrap">${s}</span>`
   return html`<span class="mono wrap">${s}</span>`
 }
+
+/** Only the previous owner in a verified Safe self-call uses this address as a list marker. */
+function startsOwnerList(s: Step) {
+  if (!s.from || s.target !== 'self' || s.op !== 0 || s.args[0]?.name !== 'prevOwner' || s.args[0].value !== SENTINEL) return false
+  const types = s.args.map(a => a.param.type).join(',')
+  return (s.fn === 'swapOwner' && types === 'address,address,address')
+    || (s.fn === 'removeOwner' && types === 'address,address,uint256')
+}
+
+function argumentsView(s: Step, c: ArgCtx) {
+  return html`<dl class="args">${s.args.map((a, i) => html`
+    <dt>${a.name}${c.full ? html` <span class="small">${a.param.type}</span>` : nothing}</dt>
+    <dd>${argView(a.param, a.value, c)}${!i && startsOwnerList(s) ? html` <span class="muted owner-start">Start of owner list</span>` : nothing}</dd>`)}
+  </dl>`
+}
+
 /** Every decoded field, for the technical view: exact values, where an ABI came from, and the bytes of anything not decoded. */
 function steps(tx: Tx, labels: Record<string, string>, retryInDetails = false) {
   const { list } = reviewOf(tx)
@@ -2233,7 +2249,7 @@ function steps(tx: Tx, labels: Record<string, string>, retryInDetails = false) {
     <span class="muted">on</span> <b>${s.target === 'self' ? 'this Safe' : argView({ type: 'address' }, s.target, c)}</b>
     ${s.op === 1 ? html`<span class="bad"> DELEGATECALL</span>` : nothing}
     ${s.value ? html` <span class="muted">with</span> ${s.value.toString()} wei` : nothing}
-    ${s.args.length ? html`<div class="args">${s.args.map(a => html`<div><span class="muted">${a.name}</span> <span class="muted small">${a.param.type}</span> ${argView(a.param, a.value, c)}</div>`)}</div>` : nothing}
+    ${s.args.length ? argumentsView(s, c) : nothing}
     ${s.from ? originView(s.from, `${tx.chainId}:${tx.safe}:${tx.nonce}:${n}`) : nothing}
     ${s.raw ? html`<div class="small">${s.look && !decoding(s) ? html`<div class=${s.look.state === 'error' ? 'warn' : 'muted'}>${s.look.why}
         ${retryInDetails && s.look.state === 'error' ? html`<button class="ghost" @click=${() => retryLookup(s, tx)}>Retry lookup</button>` : nothing}</div>` : nothing}<span class="muted">${(s.raw.length - 2) / 2} bytes</span>${copyButton(s.raw, 'Copy bytes')}<div class="mono wrap">${s.raw}</div></div>`
@@ -2244,7 +2260,7 @@ function steps(tx: Tx, labels: Record<string, string>, retryInDetails = false) {
 /** What one Safe's transaction does, as exact steps: the detail behind each row. */
 const actionsView = (tx: Tx, labels: Record<string, string>, retryInDetails: boolean) => html`<div class="actions-detail">
   ${steps(tx, labels, retryInDetails)}
-  ${tx.operation === 1 ? html`<div class="muted small">The Safe delegates to ${argView({ type: 'address' }, tx.to, { safe: tx.safe, labels, full: true })}</div>` : nothing}
+  ${tx.operation === 1 ? html`<div class="muted small">DELEGATECALL to MultiSendCallOnly ${argView({ type: 'address' }, tx.to, { safe: tx.safe, labels, full: true })}</div>` : nothing}
 </div>`
 
 function callKey(s: Step, safe: Address) {
@@ -2258,15 +2274,19 @@ function callKey(s: Step, safe: Address) {
 function callSummary(s: Step, labels: Record<string, string>, safe: Address) {
   const value = s.value ? html` <span class="muted">with</span> ${s.value.toString()} wei` : nothing
   const c: ArgCtx = { safe, labels }
+  const [arg] = s.args
+  const expanded = s.args.length > 1 || arg && (arg.param.type.includes('[') || arg.param.type === 'tuple'
+    || typeof arg.value === 'string' && arg.value.length > 66)
   const call = s.raw
     ? html`${decoding(s) ? busyLine(s.op === 1 ? 'Decoding delegatecall…' : 'Decoding…')
       : s.look?.state === 'deferred' ? html`<b class=${s.op === 1 ? 'bad' : 'muted'} data-tip=${s.look.why}>${s.op === 1 ? 'Delegatecall · not decoded' : 'Not decoded'}</b>`
       : html`<b class=${s.look?.state === 'error' ? 'warn' : 'bad undecoded'} data-tip=${s.look?.why ?? SELECTOR_TIP}>${s.op === 1 ? 'Unknown delegatecall' : 'Unknown call'}</b>`}
       <span class="muted">selector</span> ${s.raw.slice(0, 10)}<span class="muted">, ${(s.raw.length - 2) / 2} bytes</span>${copyButton(s.raw, 'Copy bytes')}
       ${s.raw.length > 10 && !decoding(s) ? html`<div class="unknown-bytes mono wrap">${s.raw}</div>` : nothing}`
-    : html`${s.op === 1 ? html`<b class="bad">Delegatecall</b> ` : nothing}<span class="fn">${s.fn}</span>${s.args.length || s.from ? html`(${s.args.map((x, i) => html`${i ? ', ' : ''}<span class="muted">${x.name}</span> ${argView(x.param, x.value, c)}`)})` : nothing}`
+    : html`${s.op === 1 ? html`<b class="bad">Delegatecall</b> ` : nothing}<span class="fn">${s.fn}</span>${expanded ? nothing
+        : arg ? html`(<span class="muted">${arg.name}</span> ${argView(arg.param, arg.value, c)})` : s.from ? '()' : nothing}`
   return {
-    step: s, call: html`${call}${value}${s.from ? verifiedMark(s.from) : nothing}`,
+    step: s, call: html`${call}${value}${s.from ? verifiedMark(s.from) : nothing}${expanded ? argumentsView(s, c) : nothing}`,
     // The same call as the bytes it is, for whoever checks it against another source.
     bytes: html`${s.op === 1 ? html`<b class="bad">Delegatecall</b> ` : nothing}<span class="wrap">${s.data}</span>${copyButton(s.data, 'Copy calldata')}${value}`,
     target: s.target === 'self' ? html`this Safe` : tapAddr(s.target, labels, true),
@@ -2294,9 +2314,11 @@ function reviewView(txs: Tx[], labels: Record<string, string>) {
   // DOM walk on unrelated wallet, signature and progress updates, even for an expanded list.
   const reviewed = txs.map(reviewOf)
   const labelSource = S.mode === 'batch' ? labels : S.names // composer labels are derived from the resolved names
-  return guard([labelSource, S.mode, S.raw, ...S.toggledCalls, ...reviewed], () => reviewContent(txs, labels, reviewed))
+  // Ready composer rows have passed firstDeployed. On a signing page only checkedSafe can populate owners.
+  const checked = S.mode === 'batch' ? S.rows.filter(r => r.tx.operation === 1 && r.owners).map(r => r.tx) : txs.filter(tx => tx.operation === 1)
+  return guard([labelSource, S.mode, S.raw, ...S.toggledCalls, ...reviewed, ...checked], () => reviewContent(txs, labels, reviewed, new Set(checked)))
 }
-function reviewContent(txs: Tx[], labels: Record<string, string>, reviewed: ReturnType<typeof reviewOf>[]) {
+function reviewContent(txs: Tx[], labels: Record<string, string>, reviewed: ReturnType<typeof reviewOf>[], checked: Set<Tx>) {
   const groups = new Map<string, { txs: Tx[]; list: Step[]; lines: ReturnType<typeof callSummary>[] }>()
   for (const [i, tx] of txs.entries()) {
     const { list, key } = reviewed[i]
@@ -2330,7 +2352,10 @@ function reviewContent(txs: Tx[], labels: Record<string, string>, reviewed: Retu
           <span class="chips">${rows.map(tx => repeated ? html`<span>${chainChip(tx.chainId)} nonce ${tx.nonce}</span>` : chainChip(tx.chainId))}</span>
         `)}</div>` : nothing}
       </div>
-      ${g.txs[0].operation === 1 ? html`<div class="small muted wrap">DELEGATECALL to ${tapAddr(g.txs[0].to, labels, true)} · ${g.txs[0].value} wei</div>` : nothing}
+      ${g.txs[0].operation === 1 ? html`<div class="delegate small muted">
+        <span>DELEGATECALL${g.txs.every(tx => checked.has(tx)) ? ' to MultiSendCallOnly' : ''} <span class="nowrap">· ${g.txs[0].value} wei</span></span>
+        ${tapAddr(g.txs[0].to, labels, true)}
+      </div>` : nothing}
       <ol class=${n > 1 ? 'calls' : 'calls single'}>${g.lines.map((l, i) => html`<li>
         ${n > 1 ? html`<span class="n" aria-hidden="true">${i + 1}</span>` : nothing}
         <div class="call">
@@ -2348,7 +2373,10 @@ function reviewContent(txs: Tx[], labels: Record<string, string>, reviewed: Retu
       ${[...groups.values()].some(g => g.list.some(s => s.look?.state === 'deferred')) ? lookupChoice() : nothing}
       <span class="segs mini" role="group" aria-label="Show calls as">${view(false, 'Decoded')}${view(true, 'Raw')}</span>
     </div>
-    <div class="small muted wrap">From ${safes.size === 1 ? 'Safe' : 'Safes'} ${[...safes].map(a => tapAddr(a, {}, true))}</div>
+    <div class="call-sources small muted">
+      <span>From ${safes.size === 1 ? 'Safe' : 'Safes'}</span>
+      <div>${[...safes].map(a => tapAddr(a, {}, true))}</div>
+    </div>
     ${groupViews}
   </section>`
 }
@@ -3496,7 +3524,7 @@ function batchView() {
             ${st.kind === 'unknown' && r.chainNonce !== undefined && r.chainNonce > r.tx.nonce ? html` <span class="warn">${st.detail}</span>` : nothing}</span>
           <span>To</span>${copyable(r.tx.to, 'Copy address')}
           <span>Value</span><span class="mono">${r.tx.value} wei</span>
-          <span>Operation</span><span>${r.tx.operation === 1 ? 'DELEGATECALL (1)' : 'CALL (0)'}</span>
+          <span>Operation</span><span>${r.tx.operation === 1 ? 'DELEGATECALL (1)' : 'CALL (0)'}${r.tx.operation === 1 && r.owners ? ' · MultiSendCallOnly' : ''}</span>
           <span>Data</span><span><span class="mono wrap">${r.tx.data}</span>${copyButton(r.tx.data, 'Copy data')}${app ? html` <a class="nowrap" href=${`https://safe.eth.sh/calldata-decoder?calldata=${encodeURIComponent(r.tx.data)}`} target="_blank" rel="noopener noreferrer" title="Decode in ETH.sh">View on ETH.sh ↗</a>` : nothing}</span>
           <span>Gas and refund</span><span class="fields">${[['safeTxGas', '0'], ['baseGas', '0'], ['gasPrice', '0'], ['gasToken', ZERO], ['refundReceiver', ZERO]].map(([k, v]) =>
             html`<span><span class="muted">${k}</span> <span class="mono" data-tip=${v.length > 12 ? v : nothing}>${short(v)}</span></span>`)}</span>

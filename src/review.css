@@ -5,9 +5,11 @@
 .code-fallback { min-width: 0; max-width: 100%; flex: 1 1 260px; gap: 6px; }
 .code-fallback input { min-width: 0; flex: 1; }
 .unknown-bytes { display: block; font-size: 12px; max-height: 12em; overflow: auto; margin-top: 4px; }
-.review-calls .tap { overflow-wrap: anywhere; white-space: normal; max-width: 100%; text-align: left; color: var(--fg); }
+.review-calls .tap { overflow-wrap: anywhere; white-space: normal; text-wrap: balance; word-break: break-all; max-width: 100%; text-align: left; color: var(--fg); }
 .review-calls, .change, .calls, .calls .call, .calls-head .targets { min-width: 0; overflow-wrap: anywhere; }
-.review-calls > .wrap .tap { margin-right: 8px; }
+.call-sources, .call-sources > div, .delegate { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 10px; }
+.call-sources > div { flex: 1 1 322px; min-width: 0; row-gap: 4px; }
+.delegate > span { text-wrap: balance; }
 .summary, .review-method, .method, .batch-meta, .summary > span, .share-review { display: flex; align-items: center; flex-wrap: wrap; }
 .summary { gap: 5px 16px; font-weight: 510; margin-top: -4px; }
 .summary > span { gap: 6px; }
@@ -74,8 +76,21 @@
 .steps li, .kv { overflow-wrap: anywhere; }
 .steps .addr { max-width: 100%; }
 .steps .addr:has(.wrap) { display: inline; }
-.args { display: grid; gap: 1px; margin-block: 5px; padding-left: 12px; border-left: 2px solid var(--edge); }
+.args {
+  display: grid; grid-template-columns: fit-content(33%) minmax(0, 1fr); gap: 2px 14px; align-items: baseline;
+  margin: 3px 0 5px; padding-left: 10px; border-left: 1px solid var(--edge); overflow-wrap: anywhere;
+}
+.args dt { color: var(--muted); font-family: var(--mono); }
+.args dd { min-width: 0; margin: 0; }
+.args .tap { font-size: inherit; }
+.args .owner-start { display: inline-block; font-size: 12px; }
+.args .unknown-bytes { max-height: 7.75em; padding: 4px 7px; background: var(--card); border: 1px solid var(--line); border-radius: var(--control); }
 .args .small { font-size: 12px; }
+@media (max-width: 600px) {
+  .args { grid-template-columns: minmax(0, 1fr); gap: 0; padding-left: 8px; }
+  .args dd + dt { margin-top: 4px; }
+  .args dt, .review-calls .args .tap, .delegate { font-size: 12px; }
+}
 .origin, .steps .small { font-size: 12.5px; }
 .origin { margin-block: 5px 2px; color: var(--muted); }
 .origin b { color: var(--fg); }
@@ -294,6 +309,7 @@ a.count:hover { color: var(--accent); background: var(--active); }
   .batch-meta { gap: 6px 12px; }
 }
 @media (max-width: 380px) {
+  .review-calls .tap { font-size: 12px; }
   .flow-head { gap: 5px; font-size: 13px; }
   .flow-act .account { padding: 6px; gap: 5px; }
   .flow-act .account .avatar, .flow-act .connect .icon { display: none; }

@@ -26,7 +26,7 @@ export type Batch = { title: string; created: number; txs: Tx[]; labels: Record<
 export const signingOf = (b: Pick<Batch, 'signing'>): Signing => b.signing ?? 'service'
 
 export const ZERO = '0x0000000000000000000000000000000000000000' as Address
-const SENTINEL = '0x0000000000000000000000000000000000000001' as Address
+export const SENTINEL = '0x0000000000000000000000000000000000000001' as Address
 export const VERSIONS = ['1.3.0', '1.4.1', '1.5.0']
 
 export const SAFE_ABI = parseAbi([
