@@ -2082,9 +2082,11 @@ const disclose = (open: boolean, label: string, toggle: () => void) => html`<but
 /** An address: short, the full one in its tooltip, with a copy button and its label (an ENS name) if it has one. */
 const addr = (a: string, labels: Record<string, string> = S.batch?.labels ?? {}, cls = 'mono') =>
   html`<span class="addr"><span class=${cls} data-tip=${a} tabindex="0">${short(a)}</span>${copyButton(a)}</span>${labels[a.toLowerCase()] ? html` <span class="label">(${labels[a.toLowerCase()]})</span>` : nothing}`
+// Give small screens one natural break between the two halves without changing the copied address.
+const fullAddress = (a: string) => html`${a.slice(0, 22)}<wbr>${a.slice(22)}`
 /** Always show the full address for a transaction target or argument. */
 const tapAddr = (a: string, labels: Record<string, string>, full = false) =>
-  html`<button class="tap" aria-label=${`Copy ${full ? a : short(a)}`} aria-description=${a} data-tip=${a} @click=${copyClick(a, a)}>${full ? a : short(a)}</button>${labels[a.toLowerCase()] ? html` <span class="label">(${labels[a.toLowerCase()]})</span>` : nothing}`
+  html`<button class="tap" aria-label=${`Copy ${full ? a : short(a)}`} aria-description=${a} data-tip=${a} @click=${copyClick(a, a)}>${full ? fullAddress(a) : short(a)}</button>${labels[a.toLowerCase()] ? html` <span class="label">(${labels[a.toLowerCase()]})</span>` : nothing}`
 /** Custom chains keep the same space for an icon as the built-in networks. */
 const logo = (id: number) => LOGO[id] ? html`<img class="logo" src=${LOGO[id]} alt="">` : html`<span class="logo fallback-logo" aria-hidden="true">${icon('chain')}</span>`
 const chainChip = (id: number) => html`<span class="chip" data-tip=${chainName(id)}>${logo(id)}${chainOf(id)?.short ?? id}</span>`
@@ -2218,7 +2220,7 @@ function argView(p: AbiParameter, v: unknown, c: ArgCtx): unknown {
   const s = String(v)
   if (p.type === 'address') {
     if (eq(s, c.safe)) return html`<b data-tip=${s}>this Safe</b>`
-    return c.full ? html`<span class="addr"><span class="mono wrap">${s}</span>${copyButton(s)}</span>${c.labels[s.toLowerCase()] ? html` <span class="label">(${c.labels[s.toLowerCase()]})</span>` : nothing}` : tapAddr(s, c.labels, true)
+    return c.full ? html`<span class="addr"><span class="mono wrap">${fullAddress(s)}</span>${copyButton(s)}</span>${c.labels[s.toLowerCase()] ? html` <span class="label">(${c.labels[s.toLowerCase()]})</span>` : nothing}` : tapAddr(s, c.labels, true)
   }
   if (p.type === 'string') return html`<bdi class="mono wrap">${JSON.stringify(s).replace(/[\p{Cf}\p{Zl}\p{Zp}]/gu, c => `\\u{${c.codePointAt(0)!.toString(16)}}`)}</bdi>`
   if (p.type.startsWith('bytes') && s.length > 66 && !c.full) return html`<span class="muted">${(s.length - 2) / 2} bytes</span>${copyButton(s, 'Copy bytes')}<span class="unknown-bytes mono wrap">${s}</span>`

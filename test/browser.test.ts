@@ -1413,10 +1413,13 @@ test.skipIf(!enabled)('a signing link puts the workflow and signature status bef
       return args.length === 12 && args.every(dl => {
         const [k1,v1,k2,v2] = [...dl.children].map(el => el.getBoundingClientRect())
         const range = document.createRange()
-        range.selectNodeContents(dl.querySelector('dd .tap'))
+        const address = dl.querySelector('dd .tap')
+        range.selectNodeContents(address)
+        // A wbr has its own zero-width rectangle in Blink. Measure the actual glyphs.
+        const text = [...range.getClientRects()].filter(r => r.width > 0)
         return k1.left === k2.left && v1.left === v2.left && k2.top >= v1.bottom - 1 &&
-          [...range.getClientRects()].every(r => r.width > 60) &&
-          (innerWidth <= 600 ? k1.bottom <= v1.top + 1 : k1.right < v1.left)
+          address.textContent === '${VAULT}' && text.length > 0 && text.every(r => r.width > 60) &&
+          (innerWidth <= 600 ? k1.bottom <= address.getBoundingClientRect().top + 1 : k1.right < v1.left)
       })`)
     expect({ width, aligned }).toEqual({ width, aligned: true })
   }
