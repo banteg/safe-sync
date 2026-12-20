@@ -663,6 +663,29 @@ ui('Copy link confirms only a completed write, stays in place and never creates 
     return [path.animationName, path.strokeDasharray, !!document.querySelector('.manual-copy')]`)).toEqual(['none', 'none', false])
 }, 15_000)
 
+ui('Simulate and the call view switch share the title and Safe rows on phones and desktops', async () => {
+  const tx: Tx = { chainId: SIMPLE_CHAIN_IDS[0], safe: sb.team, nonce: 0, to: sb.team, value: '0', data: '0x', operation: 0 }
+  const p = await chrome.page()
+  await p.go(app + '#' + await encodeBatch({ title: '', created: Date.now(), txs: [tx], labels: {}, src: null, signing: 'link' }))
+  await p.until(p.button('Simulate'), 'the signing page controls')
+  for (const width of [320, 390, 440, 441, 500, 600, 681, 1080]) {
+    await p.cdp('Emulation.setTouchEmulationEnabled', { enabled: width <= 600 })
+    await resize(p, width)
+    const aligned = await p.js(`
+      await document.fonts.ready
+      const box = s => document.querySelector(s).getBoundingClientRect()
+      const action = box('.simulate'), toggle = box('.calls-title .segs'), title = box('#calls-heading')
+      const label = box('.call-sources span'), addr = box('.call-sources .tap'), calls = box('.review-calls .change')
+      return action.left === toggle.left && action.right === toggle.right && toggle.right === calls.right &&
+        action.bottom <= toggle.top && toggle.top - action.bottom <= 4 &&
+        title.top >= action.top && title.bottom <= action.bottom && label.top >= toggle.top - 1 &&
+        label.bottom <= toggle.bottom + 1 && label.height < 22 &&
+        (addr.right <= toggle.left || addr.top >= toggle.bottom) && Math.max(toggle.bottom, addr.bottom) <= calls.top
+    `)
+    expect({ width, aligned }).toEqual({ width, aligned: true })
+  }
+})
+
 ui('Phone actions stay aligned from connect to copy and a recipient can forward without a wallet', async () => {
   const tx: Tx = { chainId: SIMPLE_CHAIN_IDS[0], safe: sb.team, nonce: 0, to: sb.team, value: '0', data: '0x', operation: 0 }
   const link = app + '#' + await encodeBatch({ title: '', created: Date.now(), txs: [tx], labels: {}, src: null, signing: 'link' })

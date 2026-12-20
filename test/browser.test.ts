@@ -2094,6 +2094,7 @@ test.skipIf(!enabled)('RPC consent keeps a protected preview unsigned, pins the 
     await p.until(p.button('1 of 2 signed'), 'the original signature')
     const initial = await here(p)
     await p.click('Simulate')
+    expect(await p.js("return document.querySelector('dialog #rpc-note.warn')?.textContent")).toMatch(/can log calldata.*No Safe signatures are sent/)
     expect(await p.js("return document.querySelector('dialog bdi').textContent")).toBe(new URL(sb.rpc[tx.chainId]).host)
     await p.click('Cancel')
     expect(payloads()).toEqual([])
@@ -2119,7 +2120,7 @@ test.skipIf(!enabled)('RPC consent keeps a protected preview unsigned, pins the 
     await p.until(p.button('2 of 2 signed'), 'both original and new proof')
     expect(payloads().filter(r => r.method === 'eth_call').map(r => r.url)).toEqual([endpoint, endpoint, endpoint])
     await p.click('Execute')
-    expect(await p.js("return document.querySelector('dialog').innerText")).toContain('signatures')
+    expect(await p.js("return document.querySelector('dialog #rpc-note.warn')?.textContent")).toContain('Safe signatures before you confirm')
     await p.click('Cancel')
     expect(seen.some(r => r.method === 'eth_estimateGas' || r.body.includes(proof.sig.slice(2)))).toBe(false)
   } finally { custom.stop(true); await leave(p) }

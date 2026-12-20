@@ -4052,10 +4052,10 @@ function rpcDialog(prompt: Consent) {
     return { id, url: '', host: '' }
   })
   const verb = { review: 'Simulate', simulate: 'Simulate', sign: 'Sign', approve: 'Approve', propose: 'Propose', execute: 'Execute' }[action]
-  const dest = endpoints.length === 1 ? 'this RPC' : 'these RPCs'
+  const dest = endpoints.length === 1 ? 'This RPC' : 'Each RPC'
   const warning = prompt.warnings?.filter(wouldRevert) ?? []
-  const description = action === 'execute' ? `Simulation sends transaction data and signatures to ${dest} before wallet confirmation.`
-    : `${preview ? 'Simulation and verification send' : 'Verification sends'} transaction data to ${dest} without Safe signatures.`
+  const description = action === 'execute' ? `${dest} can log calldata and Safe signatures before you confirm in your wallet.`
+    : `${dest} can log calldata during ${preview ? 'simulation and ' : ''}verification. No Safe signatures are sent.`
   const title = review ? `Review ${plural(targets.length, 'Safe')}` : `${verb} ${targets.length === 1 ? 'transaction' : plural(targets.length, 'transaction')}`
   const blocked = !endpoints.length || endpoints.some(e => !e.host) || (review && S.looking.size > 0)
   const confirm = () => {
@@ -4073,7 +4073,7 @@ function rpcDialog(prompt: Consent) {
   }
   return html`<dialog class="rpc-consent" aria-labelledby="rpc-title" aria-describedby="rpc-note" @cancel=${cancelConsent}>
     <h2 id="rpc-title">${title}?</h2>
-    <p id="rpc-note" class="muted">${description}</p>
+    <p id="rpc-note" class="warn">${description}</p>
     ${warning.length ? html`<div class="errors" role="alert">${revertSummary(warning)}</div>` : nothing}
     <div class="rpc-list">${endpoints.map(({ id, host }) => html`<div class="rpc-destination">
       ${logo(id)}<span>${networkName(id)}</span><bdi class="mono">${host || 'Not set'}</bdi>

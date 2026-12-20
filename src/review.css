@@ -34,17 +34,31 @@
 .batch .review-jump .icon, .verify-toggle[aria-expanded=true] { color: var(--accent); }
 .batch .review-jump:hover:enabled { color: var(--hover); background: transparent; }
 .card.review-calls { scroll-margin-top: 12px; }
-.card.review-calls .calls-title { gap: 4px 8px; }
-.calls-title .simulate { margin-right: auto; gap: 5px; }
-.simulate .icon { width: 14px; height: 14px; }
-@media (max-width: 680px) {
-  .card.review-calls .calls-title .text-btn:not(.simulate) { order: 1; }
-  .calls-title .simulate { padding-inline: 4px; }
+/* Use the same two rows for the title and source on the left, and the controls on the right. */
+.review-calls:has(.simulate) {
+  grid-template-columns: max-content minmax(0, 1fr) auto; align-items: center;
+  padding-top: calc(var(--pad) - 4px); row-gap: 0;
 }
-@media (max-width: 360px) {
-  .card.review-calls .calls-title { column-gap: 4px; }
-  .calls-title .simulate { padding-inline: 0; }
-  .calls-title .segs.mini .seg { padding-inline: 6px; }
+.review-calls:has(.simulate) > :not(.calls-title, .call-sources) { grid-column: 1 / -1; margin-top: 8px; }
+.calls-title:has(.simulate) { display: contents; }
+.calls-title .simulate { grid-area: 1 / 3; gap: 5px; padding-inline: 4px; }
+.simulate .icon { width: 14px; height: 14px; }
+.calls-title:has(.simulate) .segs { grid-area: 2 / 3; align-self: start; }
+.calls-title:has(.simulate) .seg { flex: 1 0 auto; }
+.calls-title:has(.simulate) .text-btn:not(.simulate) { justify-self: start; }
+.review-calls:has(.simulate) .call-sources { grid-area: 2 / 1 / 3 / 3; flex-wrap: nowrap; }
+.call-sources > span { flex-shrink: 0; }
+@media (pointer: coarse), (max-width: 600px) {
+  .review-calls:has(.simulate) { padding-top: calc(var(--pad) - 8px); }
+}
+@media (min-width: 441px) and (max-width: 600px) {
+  .review-calls:has(.simulate) .call-sources .tap { font-size: 12px; line-height: 1.4; }
+}
+@media (max-width: 440px) {
+  .review-calls:has(.simulate) .call-sources { display: contents; }
+  .review-calls:has(.simulate) .call-sources > span { grid-area: 2 / 1 / 3 / 3; }
+  .review-calls:has(.simulate) .call-sources > div { grid-area: 3 / 1 / 4 / -1; }
+  .calls-title:has(.simulate) .text-btn:not(.simulate) { grid-area: 4 / 1 / 5 / -1; }
 }
 
 /* Only the destinations scroll in a large batch. Keep both choices in reach. */
