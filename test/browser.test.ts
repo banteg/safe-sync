@@ -695,7 +695,10 @@ test.skipIf(!enabled)('review uses literal Safe addresses for recipients, nested
     expect(await p.copied()).toBe(tx.safe)
   }
   await checkNoOverflow(p)
+  await p.js("document.querySelector('.inner-calls .on .tap').dispatchEvent(new PointerEvent('pointerover', {bubbles: true}))")
+  expect(await p.js("return getComputedStyle(document.querySelector('.call-sources .tap')).outlineStyle")).toBe('dashed')
   await p.click('Raw')
+  expect(await p.js("return !!document.querySelector('[data-matched]')")).toBe(false)
   expect(await p.js(targets)).toEqual([tx.safe, A4.address, A1.address])
   expect(await p.js("return document.querySelector('.review-calls').innerText")).toContain(nested)
   await leave(p)
@@ -780,6 +783,20 @@ test.skipIf(!enabled)('one on-chain transaction keeps its nonce passive and line
         })
     `)
     expect({ width, aligned }).toEqual({ width, aligned: true })
+    if (width === 390) {
+      await p.cdp('Emulation.setTouchEmulationEnabled', { enabled: true })
+      const at = await p.js(`const el = document.querySelector('.args .tap')
+        el.scrollIntoView({block: 'center', behavior: 'instant'})
+        const r = el.getBoundingClientRect()
+        return {x: r.left + r.width / 2, y: r.top + r.height / 2}`)
+      await p.cdp('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [at] })
+      await p.cdp('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+      expect(await p.copied()).toBe(A0.address)
+      expect(await p.js(`return [...document.querySelectorAll('.args .tap')].map(el =>
+        [el.classList.contains('ok'), getComputedStyle(el).outlineStyle === 'dashed'])`)).toEqual([[true, false], [false, true]])
+      await p.until("!document.querySelector('.tap.ok, [data-matched]')", 'touch copy and its matching outlines to clear', 4000)
+      await p.cdp('Emulation.setTouchEmulationEnabled', { enabled: false })
+    }
   }
   await p.click('Transaction details')
   expect(await p.js("return document.querySelector('#transaction-fields').innerText")).toContain('Approved by')
@@ -794,7 +811,7 @@ test.skipIf(!enabled)('one on-chain transaction keeps its nonce passive and line
   await leave(p)
 }, 30_000)
 
-test.skipIf(!enabled)('address colors follow the full address across targets, arguments and details in both themes', async () => {
+test.skipIf(!enabled)('address colors and dashed hover follow exact matches without reflow in both themes', async () => {
   const abi = parseAbi(['function register(address asset, address fallbackAsset)'])
   const a = getAddress('0xaaaa00000000000000000000000000000000bbbb')
   const b = getAddress('0xaaaa00000000000000010000000000000000bbbb')
@@ -802,10 +819,18 @@ test.skipIf(!enabled)('address colors follow the full address across targets, ar
   const calls = [a, b].map(to => ({ to, value: 0n, data: encodeFunctionData({ abi, args: [b, zero] }) }))
   const tx: Tx = { ...await noop(ONE), operation: 1, to: '0x40A2aCCbd92BCA938b02010E17A5b8929b49130D', data: packMultiSend(calls) }
   const p = await chrome.page()
+  await p.cdp('Emulation.setDeviceMetricsOverride', { width: 1120, height: 1500, deviceScaleFactor: 1, mobile: false })
   await fakeSourcify(p, (chainId, address) => ({ body: { chainId, address, runtimeMatch: 'exact_match', abi } }))
   await p.go(app + '#' + await encodeBatch(signingFixture(tx)))
   await p.until("document.querySelectorAll('.calls .verified').length === 2", 'two decoded calls')
   await p.click('Transaction details')
+  const point = (sel: string) => p.js(`await document.fonts.ready
+    const r = document.querySelector('${sel}').getBoundingClientRect()
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 }`)
+  const layout = () => p.js(`return [...document.querySelectorAll('.calls .tap, .calls li')].map(el => el.getBoundingClientRect().toJSON())`)
+  const outlined = () => p.js(`return [...document.querySelectorAll('.review-calls .tap, .kv .mono.wrap')]
+    .filter(el => getComputedStyle(el).outlineStyle === 'dashed').map(el => el.textContent)`)
+  const leaveAddress = () => p.cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 0, y: 0 })
   for (const theme of ['light', 'dark']) {
     await p.cdp('Emulation.setEmulatedMedia', { features: [
       { name: 'prefers-color-scheme', value: theme }, { name: 'prefers-reduced-motion', value: 'reduce' },
@@ -824,7 +849,26 @@ test.skipIf(!enabled)('address colors follow the full address across targets, ar
     expect(neutral).toEqual([text, text])
     expect(delegate[0]).toBe(delegate[1])
     expect(delegate[0]).not.toBe(text)
+    // Both targets have the same prefix and suffix. Only the second matches the two arguments.
+    const at = await point('.args dd .tap'), before = await layout()
+    await p.cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', ...at })
+    expect(await outlined()).toEqual([b, b, b])
+    expect(await p.js("return [getComputedStyle(document.querySelector('.args dd .tap:hover')).color, !!document.querySelector('.tip.on')]"))
+      .toEqual([targets[1], false])
+    expect(await layout()).toEqual(before)
+    await p.cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', ...await point('.delegate .tap') })
+    expect(await outlined()).toEqual([tx.to, tx.to])
+    await leaveAddress()
+    expect(await outlined()).toEqual([])
   }
+  // Tab from the Safe copy icon to the destination. The focused icon keeps its own solid ring.
+  await p.js("document.querySelector('#transaction-fields .copy').focus()")
+  await p.cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 })
+  await p.cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 })
+  expect(await p.js("return document.activeElement.matches('#transaction-fields .copy:focus-visible')")).toBe(true)
+  expect(await outlined()).toEqual([tx.to, tx.to])
+  await p.js("document.activeElement.blur()")
+  expect(await outlined()).toEqual([])
   await p.click('Copy ' + a)
   expect(await p.copied()).toBe(a)
   await leave(p)

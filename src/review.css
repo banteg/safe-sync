@@ -112,7 +112,15 @@ button.verified:hover:enabled, button.verified[aria-expanded=true] { color: var(
   .fold { min-height: 36px; }
 }
 .tap { display: inline; font: 13px/1.55 var(--mono); letter-spacing: -.02em; min-height: auto; padding: 0; border-radius: var(--control); border: 0; background: transparent; box-shadow: none; cursor: copy; }
-.tap:hover:enabled { color: var(--accent); background: var(--active); }
+.tap:hover:enabled { color: var(--address-color, var(--fg)); background: transparent; }
+.tap:active:enabled { transform: none; }
+.signer .tap:hover:enabled { background: var(--chip); }
+/* Leave a sliver before the closing punctuation of an inline argument. */
+:is(.call-line, .arr, .tuple) > .tap { margin-inline-end: 2px; }
+/* Draw outside the text box. Keep the solid keyboard focus ring and copy feedback on the origin. */
+.tap[data-matched]:not(:focus-visible, .ok, .failed), [data-matched] > .mono:not(:focus-visible) {
+  outline: 1px dashed currentColor; outline-offset: 1px;
+}
 .tap.ok, .tap.ok:hover:enabled { color: var(--good); background: var(--active); box-shadow: 0 0 0 2px var(--selected); }
 .tap.failed, .tap.failed:hover:enabled { color: var(--bad); }
 @media (hover: hover) {

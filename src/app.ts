@@ -194,6 +194,7 @@ const update = () => {
   queueMicrotask(() => {
     queued = false
     render(view(), document.body)
+    if (addressMatches.length) syncAddressMatches()
     const next = S.settingsOpen ? 'settings' : S.mode === 'compose' ? String(S.stage) : S.mode
     const heading = document.querySelector<HTMLElement>('main h1')
     const title = next === 'batch' && !S.loadError ? 'Signing batch' : heading?.textContent?.trim()
@@ -233,6 +234,40 @@ const copyStatus = Object.assign(document.createElement('span'), { className: 's
 document.documentElement.append(tip, copyStatus)
 let tipFor: Element | null = null, tipHide = 0
 let lastCopy: HTMLElement | null = null, valueTimer = 0
+
+// A match is the full address behind the value or its copy control, never a color, label or abbreviation.
+const addressAt = (node: EventTarget | null) => node instanceof Element ? node.closest<HTMLElement>('[data-addr]') : null
+let hoveredAddress: HTMLElement | null = null, focusedAddress: HTMLElement | null = null, tappedAddress: HTMLElement | null = null
+let addressMatches: HTMLElement[] = []
+function syncAddressMatches() {
+  // A lookup or a disclosure can add occurrences, replace the active element or reuse a row.
+  if (!hoveredAddress?.isConnected) hoveredAddress = null
+  if (!focusedAddress?.isConnected) focusedAddress = null
+  if (!tappedAddress?.isConnected) tappedAddress = null
+  const key = (hoveredAddress ?? focusedAddress ?? tappedAddress)?.dataset.addr
+  for (const el of addressMatches) if (!key || el.dataset.addr !== key) el.removeAttribute('data-matched')
+  addressMatches = key ? [...document.querySelectorAll<HTMLElement>(`[data-addr="${key}"]`)] : []
+  for (const el of addressMatches) el.toggleAttribute('data-matched', true)
+}
+function pointAtAddress(node: EventTarget | null) {
+  const el = addressAt(node)
+  if (hoveredAddress === el) return
+  hoveredAddress = el
+  syncAddressMatches()
+}
+document.addEventListener('pointerover', e => { if (e.pointerType !== 'touch') pointAtAddress(e.target) })
+document.addEventListener('pointerout', e => { if (hoveredAddress) pointAtAddress(e.relatedTarget) })
+document.addEventListener('focusin', e => {
+  if (!(e.target instanceof Element && e.target.matches(':focus-visible'))) return
+  hoveredAddress = null
+  focusedAddress = addressAt(e.target)
+  syncAddressMatches()
+})
+document.addEventListener('focusout', () => {
+  if (focusedAddress) { focusedAddress = null; syncAddressMatches() }
+})
+addEventListener('blur', () => { hoveredAddress = focusedAddress = null; syncAddressMatches() })
+
 function showTip(el: Element | null) {
   // The inline check replaces the hint on success. Keep the original hint intact for the next visit.
   tipFor = el?.isConnected && !(el === lastCopy && el.classList.contains('ok')) ? el : null
@@ -2139,6 +2174,7 @@ function clearValueCopy() {
   lastCopy?.classList.remove('ok', 'failed')
   if (lastCopy && tipFor === lastCopy) showTip(null)
   lastCopy = null
+  if (tappedAddress) { tappedAddress = null; syncAddressMatches() }
   copyStatus.textContent = ''
 }
 const copyClick = (text: string) => async (e: Event) => {
@@ -2150,6 +2186,10 @@ const copyClick = (text: string) => async (e: Event) => {
   if (again) void b.offsetWidth // restart the check on a second click
   lastCopy = b
   b.classList.add(ok ? 'ok' : 'failed')
+  if (ok && ((e instanceof PointerEvent && e.pointerType === 'touch') || matchMedia('(hover: none)').matches)) {
+    tappedAddress = addressAt(b)
+    syncAddressMatches()
+  }
   if (!ok || tipFor === b) showTip(ok ? null : b)
   copyStatus.textContent = ok ? 'Copied!' : "Couldn't copy"
   valueTimer = window.setTimeout(clearValueCopy, 1600)
@@ -2167,13 +2207,15 @@ function reviewColors() {
   if (!colors) palettes.set(review, colors = new AddressColors())
   return colors
 }
-function addressStyle(value: string) {
-  const key = addressKey(value)
+function addressStyle(key?: Address) {
   return key ? `--address-hue:${reviewColors().hue(key)}` : nothing
 }
 
 /** A long value in full, with a copy button after it. */
-const copyable = (v: string, label: string) => html`<span><span class="mono wrap" style=${addressStyle(v)}>${v}</span>${copyButton(v, label)}</span>`
+function copyable(v: string, label: string) {
+  const key = addressKey(v)
+  return html`<span data-addr=${key ?? nothing}><span class="mono wrap" style=${addressStyle(key)}>${v}</span>${copyButton(v, label)}</span>`
+}
 /** A row's open/close toggle: a chevron that turns down when open. The click doesn't also reach the row's own toggle. */
 const disclose = (open: boolean, label: string, toggle: () => void) => html`<button class="ghost disclose" aria-expanded=${open}
   aria-label=${label} @click=${(e: Event) => { e.stopPropagation(); toggle() }}>
@@ -2181,13 +2223,13 @@ const disclose = (open: boolean, label: string, toggle: () => void) => html`<but
 </button>`
 /** An address: short, the full one in its tooltip, with a copy button and its label (an ENS name) if it has one. */
 const addr = (a: string, labels: Record<string, string> = S.batch?.labels ?? {}, cls = 'mono') =>
-  html`<span class="addr"><span class=${cls} data-tip=${a} tabindex="0">${short(a)}</span>${copyButton(a)}</span>${labels[a.toLowerCase()] ? html` <span class="label">(${labels[a.toLowerCase()]})</span>` : nothing}`
+  html`<span class="addr" data-addr=${addressKey(a) ?? nothing}><span class=${cls} data-tip=${a} tabindex="0">${short(a)}</span>${copyButton(a)}</span>${labels[a.toLowerCase()] ? html` <span class="label">(${labels[a.toLowerCase()]})</span>` : nothing}`
 // Give small screens one natural break between the two halves without changing the copied address.
 const fullAddress = (a: string) => html`${a.slice(0, 22)}<wbr>${a.slice(22)}`
 /** Only signer chips abbreviate the address. The whole chip copies the full value. */
 const tapAddr = (a: string, labels: Record<string, string>, format: 'full' | 'signer' = 'full') => {
-  const tip = format === 'signer' ? a : undefined
-  return html`<button class="tap" style=${tip ? nothing : addressStyle(a)} aria-label=${`Copy ${tip ? short(a) : a}`} aria-description=${tip ?? nothing} data-tip=${tip ?? nothing}
+  const key = addressKey(a), tip = format === 'signer' ? a : undefined
+  return html`<button class="tap" data-addr=${key ?? nothing} style=${tip ? nothing : addressStyle(key)} aria-label=${`Copy ${tip ? short(a) : a}`} aria-description=${tip ?? nothing} data-tip=${tip ?? nothing}
     @click=${copyClick(a)}>${tip ? html`${avatar(a)}${short(a)}` : fullAddress(a)}</button>${labels[a.toLowerCase()] ? html` <span class="label">(${labels[a.toLowerCase()]})</span>` : nothing}`
 }
 /** Custom chains keep the same space for an icon as the built-in networks. */
@@ -2202,7 +2244,7 @@ const safeLink = (tx: { chainId: number; safe: string }, hash?: string, app = tr
 /** A Safe's address in a list: opens its Safe{Wallet} transaction queue (or the explorer), with a copy button. */
 function safeAddr(chainId: number, safe: string, labels: Record<string, string>, app = true) {
   const link = safeLink({ chainId, safe }, undefined, app)
-  return html`<span class="addr">
+  return html`<span class="addr" data-addr=${addressKey(safe) ?? nothing}>
     ${link ? html`<a class="mono" href=${link} target="_blank" rel="noopener" data-tip=${safe} @click=${(e: Event) => e.stopPropagation()}>${short(safe)}</a>` : html`<span class="mono" data-tip=${safe}>${short(safe)}</span>`}
     ${copyButton(safe)}
     ${labels[safe.toLowerCase()] ? html`<span class="label">(${labels[safe.toLowerCase()]})</span>` : nothing}
@@ -2295,7 +2337,7 @@ const matchText = (m: verified.Match) => m === 'exact_match' ? 'Exact match' : '
 // The target is already shown with the call. When a proxy adds a second address, show both side by side with their names.
 function contractRef(c: verified.Contract, proxy: boolean) {
   const label = c.name && proxy ? `${c.name} ${short(c.address)}` : c.name || short(c.address)
-  return html`<button class="tap contract-ref" aria-label=${`Copy ${label} address`} aria-description=${c.address}
+  return html`<button class="tap contract-ref" data-addr=${addressKey(c.address) ?? nothing} aria-label=${`Copy ${label} address`} aria-description=${c.address}
     data-tip=${c.address} @click=${copyClick(c.address)}>${label}</button>`
 }
 const clock = (t: number) => `${new Date(t).toISOString().slice(11, 16)} UTC`
@@ -2387,7 +2429,9 @@ function argView(p: AbiParameter, v: unknown, c: ArgCtx): unknown {
   }
   const s = String(v)
   if (p.type === 'address') {
-    return c.full ? html`<span class="addr"><span class="mono wrap" style=${addressStyle(s)}>${fullAddress(s)}</span>${copyButton(s)}</span>${c.labels[s.toLowerCase()] ? html` <span class="label">(${c.labels[s.toLowerCase()]})</span>` : nothing}` : tapAddr(s, c.labels)
+    if (!c.full) return tapAddr(s, c.labels)
+    const key = addressKey(s)
+    return html`<span class="addr" data-addr=${key ?? nothing}><span class="mono wrap" style=${addressStyle(key)}>${fullAddress(s)}</span>${copyButton(s)}</span>${c.labels[s.toLowerCase()] ? html` <span class="label">(${c.labels[s.toLowerCase()]})</span>` : nothing}`
   }
   if (p.type === 'string') return html`<bdi class="mono wrap">${JSON.stringify(s).replace(/[\p{Cf}\p{Zl}\p{Zp}]/gu, c => `\\u{${c.codePointAt(0)!.toString(16)}}`)}</bdi>`
   if (p.type === 'bytes' && s.length > 66 && !c.full) return byteDisclosure(s, 'argument', c.showBytes)
