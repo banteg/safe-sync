@@ -80,7 +80,7 @@ const measureChoices = `
     if (!same(cell.x, grids[0][i].x)) issues.push('misaligned columns')
     for (const k of ['w','h','iconY','first','last']) if (!same(cell[k], grids[0][0][k])) issues.push(k + ' differs in column ' + i)
   }))
-  if (document.documentElement.scrollWidth > innerWidth) issues.push('page overflows')
+  if (document.documentElement.scrollWidth > document.documentElement.clientWidth) issues.push('page overflows')
   return issues
 `
 
@@ -299,11 +299,11 @@ async function checkTable(p: Page, signing: boolean) {
       for (const row of rows) {
         const address = bounds(row, '.safe-cell .addr .mono'), copy = bounds(row, '.safe-cell .copy')
         if (Math.abs(middle(address) - middle(copy)) > 1) issues.push('copy wrapped')
-        if (mobile && Math.abs(middle(bounds(row, '.chain-name')) - middle(bounds(row, '.nonce, .pick-nonce'))) > 1) issues.push('nonce wrapped')
+        if (Math.abs(middle(bounds(row, '.chain-name')) - middle(bounds(row, '.nonce, .pick-nonce'))) > 1) issues.push('nonce wrapped')
         const status = bounds(row, '.grow-cell')
         if (copy.right > status.left && copy.bottom > status.top && copy.top < status.bottom) issues.push('status overlaps copy')
       }
-      if (document.documentElement.scrollWidth > innerWidth) issues.push('page overflows')
+      if (document.documentElement.scrollWidth > document.documentElement.clientWidth) issues.push('page overflows')
       return issues
     `)
     expect({ width, issues }).toEqual({ width, issues: [] })
@@ -363,7 +363,7 @@ ui('The queue stays aligned and selecting a replacement updates the exact link R
   expect(await p.js("return document.activeElement.matches('.pick-nonce.warn select') && !!document.querySelector('.queue .out')")).toBe(true)
   await p.js("const s = document.activeElement; s.selectedIndex = 0; s.dispatchEvent(new Event('change'))")
   expect(await nonce()).toBe(1)
-  expect(await p.js("return document.documentElement.scrollWidth")).toBe(320)
+  expect(await p.js("return document.documentElement.scrollWidth - document.documentElement.clientWidth")).toBe(0)
 }, 30_000)
 
 ui('Extra Safes have one removal action and fully readable addresses at phone widths', async () => {
@@ -438,7 +438,7 @@ async function phoneFlow(p: Page, labels: string[], current: string) {
       if (text.left <= r.right || Math.abs((r.left + text.right) / 2 - mid(box(b))) > 1) issues.push('icon and label off center')
       if (Math.abs(r.top + r.height / 2 - text.top - text.height / 2) > 1.5) issues.push('icon and label at different heights')
     }
-    if (document.documentElement.scrollWidth > innerWidth || buttons.some(b => b.scrollWidth > b.clientWidth + 1)) issues.push('overflow')
+    if (document.documentElement.scrollWidth > document.documentElement.clientWidth || buttons.some(b => b.scrollWidth > b.clientWidth + 1)) issues.push('overflow')
     return { issues, top: panel.top }
   `)
 }
@@ -496,6 +496,61 @@ ui('Phone actions stay aligned from connect to copy and a recipient can forward 
   expect(await recipient.js('return location.href')).toBe(signed)
 }, 30_000)
 
+ui('Desktop signing keeps one wallet, aligned actions, and one expandable tally from connect through sharing', async () => {
+  const tx: Tx = { chainId: SIMPLE_CHAIN_IDS[0], safe: sb.team, nonce: 0, to: sb.team, value: '0', data: '0x', operation: 0 }
+  const link = app + '#' + await encodeBatch({ title: '', created: Date.now(), txs: [tx], labels: {}, src: null, signing: 'link' })
+  const p = await chrome.page()
+  await p.go(link)
+  await p.until("document.querySelector('.signature-counts')?.innerText === '0 of 2 signed'", 'the current threshold')
+  const check = async (labels: string[]) => {
+    for (const width of [681, 720, 721, 820, 960, 1280]) {
+      await resize(p, width)
+      const issues = await p.js(`
+        await document.fonts.ready
+        const issues = [], rect = e => e.getBoundingClientRect()
+        const aligned = els => {
+          const mids = els.map(rect).map(r => r.top + r.height / 2)
+          return Math.max(...mids) - Math.min(...mids) <= 1.5
+        }
+        const all = selector => [...document.querySelectorAll(selector)]
+        if (all('.wallet').length !== 1 || !document.querySelector('.workflow .wallet')) issues.push('wallet')
+        if (all('.checklist table, .checklist .count, .batch .method').length || all('.signature-counts').length !== 1) issues.push('duplicate summary')
+        const buttons = all('.flow-buttons button')
+        if (buttons.map(b => b.innerText).join() !== ${JSON.stringify(labels.join())}) issues.push('wrong actions')
+        if (!aligned([...buttons, ...all('.flow-stages .step-n')])) issues.push('step alignment')
+        if (buttons.length === 2 && Math.abs(rect(buttons[0]).width - rect(buttons[1]).width) > 1) issues.push('button widths')
+        if (!aligned(all('.identity .chain-name, .identity .copy, .identity .nonce, .signed-head .tool, .signature-counts'))) issues.push('Safe row')
+        if (rect(document.querySelector('.review-calls')).top > 280) issues.push('extra rows before calls')
+        if (all('html, .workflow, .flow-buttons, .signer-line, .identity, .signed-head').some(el => el.scrollWidth > el.clientWidth + 1)) issues.push('overflow')
+        return issues
+      `)
+      expect({ labels, width, issues }).toEqual({ labels, width, issues: [] })
+    }
+  }
+  await check(['Connect', 'Copy link'])
+  await p.click('Connect wallet')
+  await p.until(p.button('Sign transaction'), 'ready to sign')
+  await check(['Sign', 'Copy link'])
+  await click(p, '.workflow .account')
+  expect(await p.js("return document.activeElement.matches('.copy-account')")).toBe(true)
+  await keys(p, 'Escape', 27)
+  expect(await p.js("return document.activeElement.matches('.workflow .account')")).toBe(true)
+  await p.click('Sign transaction')
+  await p.until(p.button('Copy signed link'), 'the link with a new signature')
+  await check(['Copy signed link'])
+  expect(await p.js("return document.querySelector('#signers').hidden")).toBe(true)
+  await p.click('1 of 2 signed')
+  expect(await p.js("return document.querySelector('.signer.me .tap').dataset.tip")).toBe(ACCOUNTS[1].address)
+  await p.click('Copy signed link')
+  const signed = await p.copied()
+  expect(signed).toBe(await p.js('return location.href'))
+  expect(signed).not.toBe(link)
+  await resize(p, 390)
+  await p.until("document.querySelector('header .account')", 'the wallet in the phone header')
+  expect(await p.js("return !document.querySelector('#signers').hidden && document.querySelectorAll('.wallet').length === 1")).toBe(true)
+  expect(await p.js('return location.href')).toBe(signed)
+}, 30_000)
+
 ui('The compact file controls import a payload, reopen a batch and add signatures without replacing it', async () => {
   const p = await load()
   await resize(p, 320)
@@ -522,22 +577,24 @@ ui('The compact file controls import a payload, reopen a batch and add signature
   await p.cdp('Emulation.setTouchEmulationEnabled', { enabled: true })
   for (const width of [320, 351, 390, 680, 681, 1280]) {
     await resize(p, width)
-    await p.until(`document.querySelector('${width <= 680 ? '.flow-stages' : '.flow'}')`, 'workflow at ' + width)
+    await p.until(`document.querySelector('${width <= 680 ? 'header' : '.flow-stages'} .account')`, 'wallet at ' + width)
     expect(await p.js(`
-      const button = document.querySelector('.share-action'), label = document.querySelector('.share-step .step-label, .flow-stages li:last-child .step-label')
+      const button = document.querySelector('.share-action'), label = document.querySelector('.flow-stages li:last-child .step-label')
       const b = button.getBoundingClientRect(), l = label.getBoundingClientRect()
       return button.innerText === 'Copy signed link' && b.width > 0 && l.height < 24 &&
-        l.bottom < b.top && document.documentElement.scrollWidth === innerWidth
+        (innerWidth <= 680 ? l.bottom < b.top : l.right < b.left && Math.abs(l.top + l.height / 2 - b.top - b.height / 2) <= 1) &&
+        document.documentElement.scrollWidth === document.documentElement.clientWidth
     `)).toBe(true)
   }
-  await p.click('More sharing options')
-  expect(await p.js("return document.activeElement.matches('.share-more [role=menuitem]')")).toBe(true)
+  await p.click('Batch details')
+  expect(await p.text()).toContain('Copy signatures only')
+  await p.js("document.querySelector('.fingerprint').focus()")
   await keys(p, 'Escape', 27)
-  expect(await p.js("return document.activeElement.matches('.share-more > button') && !document.querySelector('.share-more .menu')")).toBe(true)
+  expect(await p.js("return document.activeElement.matches('.verify-toggle[aria-expanded=false]') && document.querySelector('#batch-verification').hidden")).toBe(true)
   await resize(p, 320)
-  await p.until("document.querySelector('.compact .review-jump')", 'the mobile call summary')
+  await p.until("document.querySelector('header .account')", 'the mobile wallet')
   const beforeReview = await p.js('return location.href')
-  await click(p, '.compact .review-jump')
+  await click(p, '.batch .review-jump')
   expect(await p.js('return document.activeElement.id')).toBe('calls-heading')
   expect(await p.js('return location.href')).toBe(beforeReview)
   await p.click('Batch details')
@@ -562,5 +619,5 @@ ui('The compact file controls import a payload, reopen a batch and add signature
   await recipient.click('1 signer')
   expect(await recipient.js("return document.querySelectorAll('.signer').length")).toBe(1)
   expect(await recipient.js("return document.querySelector('.fingerprint').textContent")).toBe(fingerprint)
-  expect(await recipient.js("return document.documentElement.scrollWidth")).toBe(320)
+  expect(await recipient.js("return document.documentElement.scrollWidth - document.documentElement.clientWidth")).toBe(0)
 }, 30_000)

@@ -59,7 +59,7 @@ These screenshots use local ABI fixtures for the sandbox contracts.
 Choose **Copy signing link** to share the batch with other signers. To open the same batch yourself,
 choose **Propose now**, **Sign now** or **Approve now**, depending on the signature method.
 
-Each signer opens the link, chooses **Review calls** to inspect the transactions, connects a wallet
+Each signer opens the link, selects the batch title (↓) to inspect the calls, connects a wallet
 and chooses **Sign 13**. The signing page shows a fixed batch. If you opened it from your own draft,
 use browser Back to return to Review.
 With **Safe API**, submitted proposals and signatures appear in Safe{Wallet}. Anyone with access to
@@ -120,16 +120,15 @@ its nonce is current. Deleting a message cannot revoke a copy.
 
 - **Collect signatures.** Open each signer's link in the same browser or use **Add signatures** (+).
   Safe Sync merges signatures in any order and counts each current owner once per transaction.
-  On phones, tap the signature count to see who signed. **Copy link** beside **Connect** or **Sign**
+  Select the signature count to see who signed. **Copy link** beside **Connect** or **Sign**
   includes all collected signatures. For a batch with several transactions, each row shows its own threshold.
-  For a one-click batch, you can copy just the signature data from the **ⓘ** button on phones
-  or **More sharing options** (•••) on larger screens.
+  For a one-click batch, **Batch details** (ⓘ) also lets you copy just the signature data.
 - **Large batches.** Safe Sync counts the full signing link against
   [Telegram's 4,096-character message limit](https://core.telegram.org/bots/api#sendmessage).
   When every transaction has the same number of signatures, Safe Sync can omit repeated row numbers
   to fit the message. These compact links require a current build. If the link still exceeds the limit,
-  choose **Save signed file** or **Save as file** before signing. Phones shorten both to **Save file**
-  beside a wallet action. Drop the file on Safe Sync to open it or merge its signatures.
+  use **Save file** beside **Connect** or **Sign**, or **Save signed file** after signing.
+  Drop the file on Safe Sync to open it or merge its signatures.
 - **Optional encryption.** Select **Require code** in **Review** if a leaked link alone must be
   unreadable. This only helps if the code stays separate from the link. Safe Sync encrypts the
   batch and signatures with
@@ -150,10 +149,9 @@ Executed transactions are public.
 ### How to check a signing link
 
 Open Safe Sync at a trusted address. Check the chain, Safe, nonce, targets, amounts and calls against
-what the group agreed to. On a phone, tap the batch title with the down arrow to jump to the calls.
+what the group agreed to. Select the batch title with the down arrow to jump to the calls.
 A whole unsigned link can be replaced with another valid proposal. The link
-alone cannot identify its sender. For an independent check, open **Verify batch** on the signing page
-(the **ⓘ** button beside the title for a link batch on a phone).
+alone cannot identify its sender. For an independent check, open **Batch details** (ⓘ) beside the title.
 Click the fingerprint to copy its full value and compare it with the proposer through a trusted channel. The displayed
 fingerprint is the first 128 bits of the full 256-bit value. It covers the ordered transactions and
 collection method. Older links show a longer fingerprint here than in older releases.

@@ -56,9 +56,10 @@ async function unlock(p: Page, code: string) {
 /** Picks the sandbox wallet's account and connects it (after a reload, the app may reconnect the wallet by itself). */
 async function connect(p: Page, a: Account) {
   await p.js(`const s = document.querySelector('html > div select'); s.value = ${JSON.stringify(a.address)}; s.dispatchEvent(new Event('change'))`)
-  await p.until(`document.querySelector('header .account') || ${p.button('Connect wallet')}`, 'Connect wallet')
-  if (!(await p.js(`return !!document.querySelector('header .account')`))) await p.click('Connect wallet')
-  await p.until(`document.querySelector('header .account')?.textContent.toLowerCase().includes(${JSON.stringify(a.address.slice(0, 6).toLowerCase())})`, `the wallet as ${a.address}`)
+  await p.until(`document.querySelector('.wallet .account') || ${p.button('Connect wallet')}`, 'Connect wallet')
+  if (!(await p.js(`return !!document.querySelector('.wallet .account')`))) await p.click('Connect wallet')
+  await p.until(`document.querySelector('.wallet .account')?.textContent.toLowerCase().includes(${JSON.stringify(a.address.slice(0, 6).toLowerCase())})`, `the wallet as ${a.address}`)
+  expect(await p.js("return document.querySelectorAll('.wallet').length")).toBe(1)
 }
 /** Makes this page's `method` requests (every one, without) to `rpc` fail, as a flaky RPC's would, until undone. */
 async function failRpc(p: Page, rpc: string, method?: string) {
@@ -95,7 +96,7 @@ const here = (p: Page): Promise<string> => p.js('return location.href')
 /** A browser that won't store link signatures (a full or locked-down storage); everything else it stores as usual. */
 const NO_SIG_STORE = `const set = Storage.prototype.setItem
 Storage.prototype.setItem = function (k, v) { if (/^safesync:(link-proof|private):/.test(String(k))) throw new DOMException('full', 'QuotaExceededError'); return set.call(this, k, v) }`
-const refreshRow = (p: Page, chainId: number) => p.js(`document.querySelector('button[aria-label="Read Chain ${chainId} again"]').click()`)
+const refreshRow = (p: Page, chainId: number) => p.js(`document.querySelector('button[aria-label="Read Chain ${chainId} again"], button[aria-label="Refresh Chain ${chainId}"]').click()`)
 
 /** Read the count separately from any Execute button beside it, or the row's status if there's no count. */
 const counts = (p: Page, want: string[]) => p.until(`JSON.stringify([...document.querySelectorAll('table.list tbody tr:not(.details) td.grow-cell')]
@@ -136,15 +137,18 @@ test.skipIf(!enabled)('signatures by link: composed without the service, signed 
     if (noStore) await p.cdp('Page.addScriptToEvaluateOnNewDocument', { source: NO_SIG_STORE })
     await p.go(link)
     await unlock(p, code)
-    await p.until(`document.querySelector('.method') && document.querySelector('button[aria-label="Add signatures"]')`, 'how signatures are shared')
-    // How they travel is a label with its explanation a hover away. Nothing to paste into until asked.
-    expect(await p.js(`return [document.querySelector('.method').textContent.trim(), document.querySelector('.method .info').dataset.tip]`)).toEqual(['Signatures by link', expect.stringContaining('only if you choose')])
+    expect(await p.js(`return !!document.querySelector('.batch [aria-label="Protected by an access code"]')`)).toBe(true)
+    expect(await p.text()).not.toContain('Copy access code')
+    await p.click('Batch details')
+    expect(await p.text()).toContain('only if you choose')
+    expect(await p.text()).toContain('Copy access code')
+    await p.click('Batch details')
     expect(await p.js(`return !!${p.button('Edit')}`)).toBe(false)
     expect(await p.js(`return !!document.querySelector('.signature-input') || !!document.querySelector('button[aria-label="Save as file"]')`)).toBe(false)
     expect(await p.text()).not.toContain('Save signed batch')
-    // The heading groups matching counts, keeping both thresholds visible even before anyone signs.
+    // The heading counts people once. Each row has its own threshold.
     await counts(p, ['0/2', '0/2', '0/3'])
-    expect(await signerCounts(p)).toBe('0/2 · 0/3')
+    expect(await signerCounts(p)).toBe('0 signers')
     expect(await p.js("return !!document.querySelector('.card.sticky .signed-by')")).toBe(false)
     // Each Safe's row says the nonce its transaction is signed for, without opening it.
     expect(await p.js(`return [...document.querySelectorAll('table.list tbody tr:not(.details) .nonce')].map(e => e.textContent.trim())`)).toEqual(batch.txs.map(tx => `nonce ${tx.nonce}`))
@@ -154,7 +158,9 @@ test.skipIf(!enabled)('signatures by link: composed without the service, signed 
     await p.until(`/Signed all 3/.test(document.body.innerText)`, 'three signatures')
     // Beside the result: what's known here, and that the page's address holds it, in place of the link opened.
     const text = await p.text()
-    expect(await signerCounts(p)).toBe('1/2 · 1/3')
+    expect(await signerCounts(p)).toBe('1 signer')
+    expect(await p.js("return document.getElementById('signers').hidden")).toBe(true)
+    await p.click('1 signer')
     expect(await p.js(`return [...document.querySelectorAll('.signers .signer .tap')].map(e => e.dataset.tip.toLowerCase())`)).toEqual([a.address.toLowerCase()])
     if (noStore) expect(text).toContain('Storage unavailable')
     await p.until(`location.href !== ${JSON.stringify(link)}`, 'the signatures in the address bar')
@@ -208,7 +214,8 @@ test.skipIf(!enabled)('signatures by link: composed without the service, signed 
   await opener.go(a1.signed)
   await unlock(opener, code)
   await counts(opener, ['2/2', '2/2', '2/3'])
-  expect(await signerCounts(opener)).toBe('2/2 · 2/3')
+  expect(await signerCounts(opener)).toBe('2 signers')
+  await opener.click('2 signers')
   expect(await opener.js("return document.querySelectorAll('.signers .signer').length")).toBe(2)
   const coordinator = await merge(a0.signed, a1.signed)
   await counts(coordinator, ['2/2', '2/2', '2/3'])
@@ -220,12 +227,12 @@ test.skipIf(!enabled)('signatures by link: composed without the service, signed 
   await coordinator.js(`document.querySelector('${PASTE}').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}))`)
   await coordinator.until(`/access code does not match/.test(document.body.innerText)`, 'the other batch refused')
   // Still without a wallet, the coordinator copies one link with both; a browser that has never seen the batch opens it.
-  await coordinator.click('Copy signed link')
-  const merged = await coordinator.copied()
+  const merged = await copyLinkOf(coordinator)
   const executor = await chrome.page()
   await executor.go(merged)
   await unlock(executor, code)
-  await executor.until("document.querySelectorAll('.signers .signer').length === 2", 'the merged link\'s signatures')
+  await executor.click('2 signers')
+  expect(await executor.js("return document.querySelectorAll('.signers .signer').length")).toBe(2)
   await counts(executor, ['2/2', '2/2', '2/3'])
 
   // Only the two Safes at their threshold execute, by an account that owns neither.
@@ -309,39 +316,38 @@ test.skipIf(!enabled)('an ordinary link with the same transactions as a link bat
   const signedHere = await chrome.page()
   const asLink = `${app}#${await encodeBatch({ title: 'T', created: Date.now(), txs: [tx], labels: {}, src: null, signing: 'link' })}`
   await signedHere.go(asLink)
-  // A link batch is three steps for its signer (connect, sign, share the link), said before a wallet is connected, each
-  // with its action beneath it: the card invites a wallet, and Sign waits for one.
-  await signedHere.until(`document.querySelector('.card .wallet.in-card button')?.textContent.trim() === 'Connect wallet'`, 'the card inviting a wallet')
-  expect(await signedHere.js(`return [...document.querySelectorAll('.card .flow > .flow-step .step-n')].map(e => e.textContent + ' ' + e.classList[1])`)).toEqual(['1 now', '2 todo', '3 todo'])
-  expect(await signedHere.js(`return [...document.querySelectorAll('.card .flow-step')].map(e => e.querySelector('.step-label').textContent + ': ' + [...e.querySelectorAll('.flow-act button')].map(b => (b.textContent.trim() || b.getAttribute('aria-label')) + (b.disabled ? ' (off)' : '')).join(', '))`))
-    .toEqual(['Connect: Connect wallet', 'Sign: Sign (off)', 'Share: Copy link'])
+  // Show all steps, the current action, and the full-link shortcut.
+  await signedHere.until(signedHere.button('Connect wallet'), 'the card inviting a wallet')
+  expect(await signedHere.js(`return [...document.querySelectorAll('.card .flow-stages .step-n')].map(e => e.textContent + ' ' + e.classList[1])`)).toEqual(['1 now', '2 todo', '3 todo'])
+  expect(await signedHere.js(`return [...document.querySelectorAll('.flow-buttons button')].map(b => b.innerText)`)).toEqual(['Connect', 'Copy link'])
   // The one action needed now has the light running around it: Connect wallet, then Sign, then Copy link. None is filled.
   const lit = `[...document.querySelectorAll('.card.sticky .glint')].map(b => b.textContent.trim() || b.getAttribute('aria-label'))`
-  expect(await signedHere.js(`return ${lit}.concat(document.querySelectorAll('.card.sticky .primary').length)`)).toEqual(['Connect wallet', 0])
+  expect(await signedHere.js(`return ${lit}.concat(document.querySelectorAll('.card.sticky .primary').length)`)).toEqual(['Connect', 0])
   expect(await signedHere.js(`return document.querySelector('button[aria-label="Copy link"]').classList.contains('glint') || !!document.querySelector('.signers')`)).toBe(false)
   expect(await signedHere.js(`return document.querySelector('.share-action').innerText`)).toBe('Copy link')
   await connect(signedHere, A0)
-  await signedHere.until(signedHere.button('Sign 1'), 'Sign')
-  expect(await signerCounts(signedHere)).toBe('0/3')
-  expect(await signedHere.js(`return ${lit}`)).toEqual(['Sign 1'])
-  await signedHere.click('Sign 1')
-  await signedHere.until(`/Signed all 1/.test(document.body.innerText)`, 'a link signature')
+  await signedHere.until(signedHere.button('Sign transaction'), 'Sign')
+  expect(await signerCounts(signedHere)).toBe('0 of 3 signed')
+  expect(await signedHere.js(`return ${lit}`)).toEqual(['Sign'])
+  await signedHere.click('Sign transaction')
+  await signedHere.until(`document.querySelector('.flow-stages li:nth-child(2).done .step-label')?.innerText === 'Signed'`, 'a link signature')
   // Signed, the signature is nowhere but here: sharing the link is the step that stands out, and it is still owed when
   // the link is opened again. Copying the link is what settles it.
-  const owed = `document.querySelector('.share-step.now') && document.querySelector('button[aria-label="Copy signed link"]').classList.contains('glint')`
+  const owed = `document.querySelector('.flow-stages li:last-child.now') && document.querySelector('button[aria-label="Copy signed link"]').classList.contains('glint')`
   await signedHere.until(owed, 'the link still to share')
   expect(await signedHere.js(`return [...document.querySelectorAll('.card .step-n')].map(e => e.textContent + ' ' + e.classList[1])`)).toEqual(['✓ done', '✓ done', '3 now'])
   // Only the full link is offered directly. Raw data takes a deliberate second step.
   expect(await signedHere.js(`return ${lit}`)).toEqual(['Copy signed link'])
   expect(await signedHere.text()).not.toContain('Copy signature only')
-  // Who has signed so far is listed beside the count: here the connected account alone, marked as such.
-  expect(await signerCounts(signedHere)).toBe('1/3')
+  // The count expands to show the connected account alone, marked as such.
+  expect(await signerCounts(signedHere)).toBe('1 of 3 signed')
+  await signedHere.click('1 of 3 signed')
   expect(await signedHere.js(`return [...document.querySelectorAll('.signers .signer')].map(e => e.className + ' ' + e.querySelector('.tap').dataset.tip)`)).toEqual([`signer me ${A0.address}`])
   await signedHere.go(asLink)
   await connect(signedHere, A0)
   await signedHere.until(owed, 'the link still to share on coming back')
   await signedHere.click('Copy signed link')
-  await signedHere.until(`document.querySelector('.share-step.done') && !document.querySelector('button[aria-label="Copy signed link"]').classList.contains('glint')`, 'the link shared')
+  await signedHere.until(`document.querySelector('.flow-stages li:last-child.done') && !document.querySelector('button[aria-label="Copy signed link"]').classList.contains('glint')`, 'the link shared')
   expect(await signedHere.js(`return document.querySelector('.share-action').innerText`)).toBe('Signed link copied')
   const signed = await signedHere.copied()
   expect(sb.service.requests).toEqual([])
@@ -1031,7 +1037,7 @@ test.skipIf(!enabled)('equal participants: each address bar holds every signatur
     await connect(p, a)
     const before = await here(p)
     await p.click(`Sign ${n}`)
-    await p.until(`/Signed all ${n}/.test(document.body.innerText) && location.href !== ${JSON.stringify(before)}`, 'signed, in the address bar')
+    await p.until(`document.querySelector('.flow-stages li:nth-child(2).done') && /${n > 1 ? 'Signed all ' + n : 'Signed'}/.test(document.body.innerText) && location.href !== ${JSON.stringify(before)}`, 'signed, in the address bar')
   }
 
   // Alice signs in one tab. Another tab of her browser, on the original link, has them too; there A4 (Carol, at her desk)
@@ -1048,7 +1054,7 @@ test.skipIf(!enabled)('equal participants: each address bar holds every signatur
   const withCarol = await copyLinkOf(tab)
   await alice.until(`location.href === ${JSON.stringify(withCarol)}`, "the other tab's signature in the first")
   await counts(alice, ['1/2', '2/3'])
-  expect(await signerCounts(alice)).toBe('1/2 · 2/3')
+  expect(await signerCounts(alice)).toBe('2 signers')
 
   // A slow chain must not delay carrying its proof or signing the healthy chain.
   const slow = await chrome.page()
@@ -1056,7 +1062,8 @@ test.skipIf(!enabled)('equal participants: each address bar holds every signatur
   try {
     await slow.go(aliceLink)
     await counts(slow, ['1/2', 'owner check pending'])
-    expect(await signerCounts(slow)).toBe('1/2 · –/–')
+    expect(await signerCounts(slow)).toBe('1 signer')
+    expect(await slow.text()).toContain('Owner check pending · 1 signature')
     await connect(slow, A1)
     await slow.click('Sign 1')
     await slow.until('location.href !== ' + JSON.stringify(aliceLink), 'the new signature in the address bar', 5000)
@@ -1064,7 +1071,7 @@ test.skipIf(!enabled)('equal participants: each address bar holds every signatur
     const combined = await copyLinkOf(slow)
     await delayed.release()
     await counts(slow, ['2/2', '1/3'])
-    expect(await signerCounts(slow)).toBe('2/2 · 1/3')
+    expect(await signerCounts(slow)).toBe('2 signers')
     await slow.until(slow.button('Execute'), 'the ready row\'s Execute')
     expect(await here(slow)).toBe(combined)
   } finally { await slow.cdp('Fetch.disable') }
@@ -1096,21 +1103,21 @@ test.skipIf(!enabled)('equal participants: each address bar holds every signatur
   const reading = await holdRpc(clean, sb.rpc[THREE])
   await clean.go(all)
   await clean.until(`/Reading 1 of 2 Safes/.test(document.body.innerText)`, 'one Safe still being read')
-  expect(await clean.js(`return !!document.querySelector('.flow') || [...document.querySelectorAll('button')].some(b => b.textContent.trim().startsWith('Sign'))`)).toBe(false)
+  expect(await clean.js(`return !!document.querySelector('.flow-stages') || [...document.querySelectorAll('button')].some(b => b.textContent.trim().startsWith('Sign'))`)).toBe(false)
   await reading.release()
   // Every Safe at its threshold: each keeps its count, and the card's steps are Connect and Execute, the link a tool beside them.
   await counts(clean, ['2/2', '3/3'])
-  expect(await signerCounts(clean)).toBe('2/2 · 3/3')
+  expect(await signerCounts(clean)).toBe('3 signers')
   expect(await here(clean)).toBe(all)
-  const steps = `[...document.querySelectorAll('.card.sticky .flow-step')].map(s => s.querySelector('.step-n').textContent + ' ' + s.className.split(' ').pop() + ' ' + s.querySelector('.step-label').textContent)`
-  const acts = `[...document.querySelectorAll('.card.sticky .flow-act button, .card.sticky .flow-tools button')].map(b => (b.textContent.trim() || b.getAttribute('aria-label')) + (b.disabled ? ' (off)' : '') + (b.classList.contains('glint') ? ' (lit)' : ''))`
+  const steps = `[...document.querySelectorAll('.card.sticky .flow-stages li')].map(s => s.querySelector('.step-n').textContent + ' ' + s.className.split(' ').pop() + ' ' + (s.querySelector('.step-label') ?? s.querySelector('.account')).textContent.trim())`
+  const acts = `[...document.querySelectorAll('.card.sticky .flow-buttons button')].map(b => (b.textContent.trim() || b.getAttribute('aria-label')) + (b.disabled ? ' (off)' : '') + (b.classList.contains('glint') ? ' (lit)' : ''))`
   expect(await clean.js(`return ${steps}`)).toEqual(['1 now Connect', '2 todo Execute'])
-  expect(await clean.js(`return ${acts}`)).toEqual(['Connect wallet (lit)', 'Execute (off)', 'Copy signed link', 'More sharing options'])
+  expect(await clean.js(`return ${acts}`)).toEqual(['Connect (lit)', 'Copy signed link'])
   // Connected, by any account: Execute stands for both Safes, each on its own network; each row keeps its own too.
   await connect(clean, EXECUTOR)
   await clean.until(`${clean.button('Execute 2')}`, 'Execute 2')
-  expect(await clean.js(`return ${steps}`)).toEqual(['✓ done Connect', '2 now Execute'])
-  expect(await clean.js(`return ${acts}.slice(1)`)).toEqual(['Execute 2 (lit)', 'Copy signed link', 'More sharing options'])
+  expect(await clean.js(`return ${steps}`)).toEqual([`✓ done ${short(EXECUTOR.address)}`, '2 now Execute'])
+  expect(await clean.js(`return ${acts}`)).toEqual(['Execute 2 (lit)', 'Copy signed link'])
   await counts(clean, ['2/2', '3/3'])
   expect(await clean.js(`return document.querySelectorAll('table.list button.exec').length`)).toBe(2)
   expect(await clean.text()).not.toContain('Queue all executions')
@@ -1160,7 +1167,7 @@ test.skipIf(!enabled)('opening overlapping links updates the address bar and Cop
   // Try Copy at the first notification of the other tab's new proof. A stale link must never reach the clipboard.
   await p.js(`window.addEventListener('storage', e => {
     if (e.key !== ${JSON.stringify(`safesync:link-proof:${hash}:${A4.address.toLowerCase()}`)}) return
-    document.querySelector('button[aria-label="Copy signed link"]').click()
+    document.querySelector('.share-action').click()
     window.copyAtNotification = window.__copied ?? null
   })`)
   await peer.go(second)
@@ -1183,7 +1190,7 @@ test.skipIf(!enabled)('paste waits for owner reads without blocking a peer link 
     await p.go(link)
     // The field opens from its button, with the cursor in it, and closes with Escape or the button.
     await openPaste(p)
-    expect(await p.js(`return document.activeElement === document.querySelector('${field}') && document.querySelector('button[aria-label="Add signatures"]').getAttribute('aria-expanded')`)).toBe('true')
+    expect(await p.js(`return document.activeElement === document.querySelector('${field}') && document.querySelector('button[aria-label="Cancel"]').getAttribute('aria-expanded')`)).toBe('true')
     await p.js(`document.querySelector('${field}').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`)
     await p.until(`!document.querySelector('${field}') && document.querySelector('button[aria-label="Add signatures"]').getAttribute('aria-expanded') === 'false'`, 'the field closed')
     await pasteIntoBatch(p, raw)
@@ -1195,7 +1202,8 @@ test.skipIf(!enabled)('paste waits for owner reads without blocking a peer link 
     await pasteIntoBatch(p, 'bad input')
     await p.until("document.querySelector('.merge-note.bad')", 'invalid paste feedback')
     await hold.release()
-    await p.until("document.querySelectorAll('.signers .signer').length === 2", 'the original paste synced automatically')
+    await p.click('2 of 2 signed')
+    expect(await p.js("return document.querySelectorAll('.signers .signer').length")).toBe(2)
     expect(await pasted(p)).toBe('bad input')
     expect(await p.js("return !!document.querySelector('.merge-note.bad')")).toBe(true)
     await p.type(field, raw)
@@ -1215,17 +1223,17 @@ test.skipIf(!enabled)('paste waits for owner reads without blocking a peer link 
     await pasteIntoBatch(p, await A0.sign({ hash: safeTxHash(replacement.txs[0]) }))
     await p.until(`document.querySelector('.merge-note.bad')?.textContent.includes("not a current owner's signature for this batch. Check which batch it's for")`, 'the replacement signature refused')
     expect(await p.js("return !!document.querySelector('.merge-note.good') || document.querySelectorAll('.signers .signer').length !== 2")).toBe(false)
-    await p.js(`document.querySelector('button[aria-label="Add signatures"]').click()`)
+    await p.click('Cancel')
     await p.until(`!document.querySelector('${field}')`, 'the field closed')
     // No button to read the Safes again: each row has its own, and coming back to the tab after a while reads them all.
-    expect(await p.js(`return [...document.querySelectorAll('.signature-panel button[aria-label]:not(.tap)')].map(b => b.getAttribute('aria-label'))`)).toEqual(['Copy signed link', 'More sharing options'])
+    expect(await p.js(`return [...document.querySelectorAll('.signature-panel button[aria-label]:not(.tap)')].map(b => b.getAttribute('aria-label'))`)).toEqual(['Connect wallet', 'Copy signed link'])
     // Its one Safe now has both signatures: executing is the step, and its row has no Execute of its own.
-    expect(await p.js(`return [[...document.querySelectorAll('.card.sticky .step-label')].map(e => e.textContent), document.querySelectorAll('table.list button.exec').length]`)).toEqual([['Connect', 'Execute'], 0])
-    expect(await p.js(`return [...document.querySelectorAll('.signed-head button:not(.tap)')].map(b => b.getAttribute('aria-label'))`)).toEqual(['Add signatures'])
-    await p.click('More sharing options')
-    expect(await p.js("return document.activeElement.closest('.share-more')?.querySelector('[role=menuitem]').innerText")).toBe('Copy signatures only')
-    await p.js("document.querySelector('.batch h1').click()")
-    expect(await p.js("return !!document.querySelector('.share-more .menu')")).toBe(false)
+    expect(await p.js(`return [[...document.querySelectorAll('.card.sticky .step-label')].map(e => e.textContent), document.querySelectorAll('.checklist button.exec').length]`)).toEqual([['Connect', 'Execute'], 0])
+    expect(await p.js(`return [...document.querySelectorAll('.signed-head button')].map(b => b.innerText)`)).toEqual(['2 of 2 signed', 'Add signatures'])
+    await p.click('Batch details')
+    expect(await p.js("return document.querySelector('#batch-verification button:last-child').innerText")).toBe('Copy signatures only')
+    await p.click('Batch details')
+    expect(await p.text()).not.toContain('Copy signatures only')
     // Both signers head the Safes, with no wallet connected to mark either as the reader's own.
     expect(await p.js(`return [...document.querySelectorAll('.signers .signer')].map(e => e.className + ' ' + e.querySelector('.tap').dataset.tip.toLowerCase())`)).toEqual([A0.address, A1.address].map(a => `signer ${a.toLowerCase()}`).sort())
     // The manual clipboard fallback stays alongside its own explanation and can be dismissed.
@@ -1265,7 +1273,7 @@ test.skipIf(!enabled)('a batch too long to paste travels as a file: saved with s
     await p.go(app)
     return p
   }
-  const opened = (p: Page, count: string) => p.until(`document.querySelector('.fingerprint')?.textContent === ${JSON.stringify(batchId(batch))} && document.querySelector('table.list tbody tr:not(.details) td.grow-cell')?.innerText.trim().split('\\n')[0] === ${JSON.stringify(count)}`, `the batch with ${count} signatures`)
+  const opened = (p: Page, count: string) => p.until(`document.querySelector('.fingerprint')?.textContent === ${JSON.stringify(batchId(batch))} && document.querySelector('.signature-counts')?.innerText === ${JSON.stringify(count.replace('/', ' of ') + ' signed')}`, `the batch with ${count} signatures`)
   const saved = async (p: Page): Promise<{ name: string; text: string }> => {
     await p.until('window.__saved && window.__savedAs', 'a saved file')
     return p.js('const f = { name: window.__savedAs, text: window.__saved }; window.__saved = window.__savedAs = undefined; return f')
@@ -1285,8 +1293,8 @@ test.skipIf(!enabled)('a batch too long to paste travels as a file: saved with s
   expect(await here(signer)).toBe(app) // too long for this address bar, still saved in full
   expect(await signer.js(`return !!document.querySelector('button[aria-label="Copy link"]')`)).toBe(false)
   await connect(signer, A0)
-  await signer.click('Sign 1')
-  await signer.until(`/Signed all 1/.test(document.body.innerText)`, 'signed')
+  await signer.click('Sign transaction')
+  await signer.until(`document.querySelector('.flow-stages li:nth-child(2).done .step-label')?.innerText === 'Signed'`, 'signed')
   expect(await signer.text()).toContain('Storage unavailable')
   await signer.js(`document.querySelector('button[aria-label="Settings"]').click()`)
   await signer.js(`document.querySelector('button[aria-label="Close settings"]').click()`)
@@ -1298,12 +1306,12 @@ test.skipIf(!enabled)('a batch too long to paste travels as a file: saved with s
   expect(full.startsWith(`${url}.`)).toBe(true)
   expect(signedFile).toEqual({ name: `safe-sync-${batchId(batch)}.txt`, text: fileText(full) })
   expect(await signer.js("return document.querySelector('.share-action').innerText")).toBe('Signed file saved')
-  await signer.click('More sharing options')
+  await signer.click('Batch details')
   await signer.click('Copy signature only')
   const raw = await signer.copied()
   expect(raw).toMatch(/^0x[0-9a-f]{130}$/i)
   expect(await signer.js("return document.querySelector('.signature-panel [role=status]').innerText")).toBe('Signature data copied')
-  expect(await signer.js("return document.activeElement.matches('.share-more > button[aria-expanded=false]')")).toBe(true)
+  expect(await signer.js("return !!document.querySelector('.verify-toggle[aria-expanded=true]')")).toBe(true)
 
   // Dropped anywhere on an empty page, the saved file opens with its signature. While it's held over the page, the page says so.
   const other = await fresh()
@@ -1319,7 +1327,7 @@ test.skipIf(!enabled)('a batch too long to paste travels as a file: saved with s
   await opened(stale, '0/2')
   await dropFile(stale, signedFile.name, signedFile.text)
   await stale.until(`document.querySelector('.merge-note')?.innerText.includes('1 signature added')`, 'the dropped signature added')
-  await counts(stale, ['1/2'])
+  await opened(stale, '1/2')
   await addLinks(stale, raw, 'Already included')
   // A file that isn't a batch says so where the batch is, and leaves it open.
   await dropFile(stale, 'notes.txt', 'nothing to sign here')
@@ -1398,7 +1406,7 @@ test.skipIf(!enabled)('a signing link puts the workflow and signature status bef
   const rows = `[...document.querySelectorAll('.calls > li')].map(li => li.innerText.replace(/\\s+/g, ' '))`
   await p.until(`document.querySelectorAll('.calls .verified').length === 12`, 'all twelve calls, decoded')
   const url = await here(p)
-  await p.click('Review calls')
+  await p.js("document.querySelector('.review-jump').click()")
   await p.until(`document.activeElement.id === 'calls-heading' &&
     document.activeElement.getBoundingClientRect().top < innerHeight &&
     document.activeElement.getBoundingClientRect().top >= document.querySelector('.sticky').getBoundingClientRect().bottom`, 'a focused, visible call list')
@@ -1412,7 +1420,7 @@ test.skipIf(!enabled)('a signing link puts the workflow and signature status bef
       const panels = ['.batch', '.sticky', '.checklist', '.review-calls'].map(s => document.querySelector('main > ' + s))
       return panels.every((el, i) => el && (!i || (panels[i - 1].nextElementSibling === el &&
         panels[i - 1].getBoundingClientRect().bottom <= el.getBoundingClientRect().top))) &&
-        panels[1].getBoundingClientRect().bottom <= innerHeight && document.documentElement.scrollWidth === innerWidth
+        panels[1].getBoundingClientRect().bottom <= innerHeight && document.documentElement.scrollWidth === document.documentElement.clientWidth
     `)
     expect({ width, ordered }).toEqual({ width, ordered: true })
     const aligned = await p.js(`
@@ -1513,7 +1521,7 @@ test.skipIf(!enabled)('protected mobile batches keep the access code separate an
   expect(await p.js("return [...document.querySelectorAll('.flow-stages .step-label')].map(s => s.innerText)")).toEqual(['Connect', 'Execute'])
   expect(await p.text()).toContain('Ready to execute')
   expect(await p.text()).not.toContain('Copy access code')
-  expect(await p.js("return !!document.querySelector('.compact [aria-label=\"Protected by an access code\"]')")).toBe(true)
+  expect(await p.js("return !!document.querySelector('.batch [aria-label=\"Protected by an access code\"]')")).toBe(true)
   await p.click('Batch details')
   expect(await p.text()).not.toMatch(/Copy signatures? only/)
   await p.click('Copy access code')
@@ -1546,7 +1554,7 @@ test.skipIf(!enabled)('a full Telegram message fits all 42 approvals, one more c
   expect(text.endsWith('.' + compact)).toBe(true)
   expect(await signaturesFor(b, readFile(fileText(text)))).toEqual(await signaturesFor(b, { sigs: indexed }))
   await receiver.go(text)
-  await receiver.until("document.querySelector('.signature-counts')?.textContent === '3/3'", 'all approvals recovered')
+  await receiver.until("document.querySelector('.signature-counts')?.textContent === '3 signers' && document.querySelectorAll('.count.full').length === 14", 'all approvals recovered')
   await sender.go(url(MAX_MESSAGE + 1))
   await sender.until(`document.querySelector('button[aria-label="Save signed file"]:not(:disabled)')`, 'the oversized file')
   expect(await sender.js(`return !!document.querySelector('button[aria-label="Copy signed link"]')`)).toBe(false)
@@ -1566,7 +1574,7 @@ test.skipIf(!enabled)('one click ignores supplied labels and drafts, and the wal
   const p = await chrome.page(), seen = await observeRequests(p)
   const asked = await fakeSourcify(p, () => ({ status: 404 }))
   await p.go(`${app}?tracking=ignore#${await encodeBatch(source)}`)
-  await p.until("document.querySelector('.review-calls .undecoded') && document.querySelector('.count')", 'the unmatched call on the signing page')
+  await p.until("document.querySelector('.review-calls .undecoded') && document.querySelector('.signature-counts')?.innerText.startsWith('0 of ')", 'the unmatched call on the signing page')
   const contents = await p.js("return document.querySelector('main').innerText")
   expect(contents).toContain(tx.to)
   expect(contents).toContain(tx.data)
@@ -1575,15 +1583,15 @@ test.skipIf(!enabled)('one click ignores supplied labels and drafts, and the wal
   expect(await p.js("return !!document.querySelector('#batch-credential')")).toBe(false)
   await checkNoOverflow(p)
   expect(await p.js("return document.querySelector('.fingerprint').getClientRects().length")).toBe(0)
-  await p.click('Verify batch')
+  await p.click('Batch details')
   expect(await p.js("return document.querySelector('.fingerprint').innerText")).toBe(batchId(source))
   await checkNoOverflow(p)
   await p.js("document.querySelector('button.fingerprint').click()")
   expect(await p.copied()).toBe(batchKey(source))
-  await p.click('Verify batch')
+  await p.click('Batch details')
   await connect(p, A0)
-  await p.click('Sign 1')
-  await p.until('/Signed all 1/.test(document.body.innerText)', 'one signature')
+  await p.click('Sign transaction')
+  await p.until("document.querySelector('.flow-stages li:nth-child(2).done .step-label')?.innerText === 'Signed'", 'one signature')
   const request = seen.filter(r => r.method === 'eth_signTypedData_v4')
   expect(request).toHaveLength(1)
   expect(JSON.parse(request[0].params[1])).toEqual(JSON.parse(walletTypedData(tx)))
@@ -1691,7 +1699,9 @@ test.skipIf(!enabled)('encrypted files and URLs reveal no batch or requests befo
   expect(requests).toEqual([])
   expect(await p.js("return document.querySelector('#batch-credential').value")).toBe('')
   await unlock(p, access.code)
-  await p.until("document.querySelector('.signers .signer')", 'one verified signer')
+  await p.until("document.querySelector('.signer-toggle')?.innerText.startsWith('1 of ')", 'one verified signature')
+  await p.js("document.querySelector('.signer-toggle').click()")
+  await p.click('Batch details')
   await p.js("navigator.clipboard.writeText = async () => { throw new Error('Clipboard unavailable') }")
   await p.click('Copy access code')
   await p.until("document.querySelector('.code-fallback input')", 'manual code copy')
@@ -1699,7 +1709,7 @@ test.skipIf(!enabled)('encrypted files and URLs reveal no batch or requests befo
   await checkNoOverflow(p)
   await p.click('Hide code')
   expect(await p.text()).not.toContain(access.code)
-  expect(await p.js("return !!document.querySelector('.share-more')")).toBe(false)
+  expect(await p.text()).not.toMatch(/Copy signatures? only/)
   const secretData = [access.code, wrong.code, tx.data, encoded, sigs, proof.sig, safeTxHash(tx)]
   await p.until("Object.keys(localStorage).some(k => k.startsWith('safesync:private:'))", 'an encrypted recovery record')
   const retained = await p.js('return JSON.stringify([location.href, history.state, localStorage, sessionStorage])')
@@ -1720,15 +1730,17 @@ test.skipIf(!enabled)('encrypted files and URLs reveal no batch or requests befo
   await dropFile(p, 'protected.txt', fileText(url))
   await p.until(`${locked} && !document.querySelector('.errors')`, 'locked batch file')
   await unlock(p, access.code)
-  await p.until("document.querySelector('.signers .signer')", 'the file with a valid signature')
+  await p.until("document.querySelector('.signer-toggle')?.innerText.startsWith('1 of ')", 'one verified signature')
+  await p.js("document.querySelector('.signer-toggle').click()")
   const second = await ownerProof(tx, A1)
   await dropFile(p, 'another.txt', fileText(`${app}#${await sealLink(access, encoded, encodeSigs(b, [second]))}`))
   await p.until("document.querySelectorAll('.signers .signer').length === 2", 'the other file merged')
-  await p.until("document.querySelector('button[aria-label=\"Save signed file\"]:not(:disabled)')", 'the complete encrypted file')
-  expect(await p.js(`return !!document.querySelector('button[aria-label="Copy signed link"]')`)).toBe(false)
+  const save = `document.querySelector('.share-action:enabled:is([aria-label="Save signed file"], [aria-label="Save file with signatures"])')`
+  await p.until(save, 'the complete encrypted file')
+  expect(await p.js(`return !!document.querySelector('.share-action[aria-label^="Copy"]')`)).toBe(false)
   const joined = await here(p)
   expect((await openLink(access, joined.split('#')[1])).sigs).toBe(encodeSigs(b, [proof, second]))
-  await p.click('Save signed file')
+  await p.js(`${save}.click()`)
   await p.until('!!window.__saved', 'the encrypted download')
   expect(await p.js('return window.__savedAs')).toBe('safe-sync-private.txt')
   const file = await p.js('return window.__saved')
@@ -1749,6 +1761,8 @@ test.skipIf(!enabled)('a forwarded link counts only signatures over these exact 
   expect(seen).toEqual([])
   const signed = `${app}#${encoded}.${encodeSigs(b, [different, correct])}`
   await p.go(signed)
+  await p.until("document.querySelector('.signer-toggle')?.innerText.startsWith('1 of ')", 'one verified signature')
+  await p.js("document.querySelector('.signer-toggle').click()")
   await p.until("document.querySelector('.batch [role=alert]') && document.querySelector('.signer')", 'an invalid proof explained')
   expect(await p.text()).toContain('Excluded signatures')
   expect(await p.js("return [...document.querySelectorAll('.signer .tap')].map(x => x.dataset.tip)")).toEqual([A1.address])
@@ -1760,7 +1774,7 @@ test.skipIf(!enabled)('a fresh on-chain hash mismatch stops signing before the w
   const tx = await noop(ONE), b = signingFixture(tx), p = await chrome.page(), requests = await observeRequests(p)
   await p.go(`${app}#${await encodeBatch(b)}`)
   await connect(p, A0)
-  await p.until(p.button('Sign 1'), 'a checked row')
+  await p.until(p.button('Sign transaction'), 'a checked row')
   // An inconsistent RPC fixture answers the next getTransactionHash differently from the initial read.
   const selector = encodeFunctionData({ abi: parseAbi(['function getTransactionHash(address,uint256,bytes,uint8,uint256,uint256,uint256,address,address,uint256)']),
     functionName: 'getTransactionHash', args: [tx.to, 0n, '0x', 0, 0n, 0n, 0n, tx.safe, tx.safe, 0n] }).slice(0, 10)
@@ -1774,11 +1788,11 @@ test.skipIf(!enabled)('a fresh on-chain hash mismatch stops signing before the w
       body: Buffer.from(JSON.stringify({ jsonrpc: '2.0', id, result: '0x' + '99'.repeat(32) })).toString('base64') })
   })
   await p.cdp('Fetch.enable', { patterns: [{ urlPattern: `${sb.rpc[ONE]}*` }] })
-  await p.click('Sign 1')
-  await p.until(`/Verification failed|Hash mismatch/.test(document.body.innerText) && !${p.button('Sign 1')}`, 'the verification error')
+  await p.click('Sign transaction')
+  await p.until(`/Verification failed|Hash mismatch/.test(document.body.innerText) && !${p.button('Sign transaction')}`, 'the verification error')
   expect(checked).toBeGreaterThan(0)
   expect(requests.some(r => r.method === 'eth_signTypedData_v4' || r.method === 'eth_sendTransaction')).toBe(false)
-  expect(await p.js("return !!document.querySelector('.signer')")).toBe(false)
+  expect(await p.js("return !!document.querySelector('.signers, .signer-toggle')")).toBe(false)
   await leave(p)
 }, 45_000)
 
