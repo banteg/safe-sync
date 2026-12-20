@@ -1,6 +1,7 @@
 // UI. Two screens: compose (proposer) and batch (signers and executors, opened from the link).
 // All state lives in the link, the Safe Transaction Service, the chain, and localStorage.
 import { html, nothing, render, type TemplateResult } from 'lit-html'
+import { guard } from 'lit-html/directives/guard.js'
 import { live } from 'lit-html/directives/live.js'
 import { formatEther, getAddress, isAddress, toHex, type AbiParameter, type Address, type Hex } from 'viem'
 import { CHAINS } from './chains'
@@ -2059,9 +2060,16 @@ const CALLS_FOLD = 8, CALLS_SHOWN = 5
  * they're made on is said once, above them, when they share it. Each transaction also has its exact details.
  */
 function reviewView(txs: Tx[], labels: Record<string, string>) {
+  // Recheck each review for expiry and lookup changes. Skip the whole list's templates and
+  // DOM walk on unrelated wallet, signature and progress updates, even for an expanded list.
+  const reviewed = txs.map(reviewOf)
+  const labelSource = S.mode === 'batch' ? labels : S.names // composer labels are derived from the resolved names
+  return guard([labelSource, S.mode, S.raw, ...S.allCalls, ...reviewed], () => reviewContent(txs, labels, reviewed))
+}
+function reviewContent(txs: Tx[], labels: Record<string, string>, reviewed: ReturnType<typeof reviewOf>[]) {
   const groups = new Map<string, { txs: Tx[]; list: Step[]; lines: ReturnType<typeof callSummary>[] }>()
-  for (const tx of txs) {
-    const { list, key } = reviewOf(tx)
+  for (const [i, tx] of txs.entries()) {
+    const { list, key } = reviewed[i]
     const group = groups.get(key)
     if (group) group.txs.push(tx)
     else {
