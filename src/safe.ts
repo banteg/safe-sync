@@ -121,8 +121,16 @@ function rpcClient(chainId: number, transport: Transport) {
     waitForTransactionReceipt: args => waitForTransactionReceipt(c, args),
   }))
 }
-type RpcClient = ReturnType<typeof rpcClient>
+export type RpcClient = ReturnType<typeof rpcClient>
 const rpcFetch = { credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error', cache: 'no-store' } as const
+const transportFor = (url: string) => http(url, { retryCount: 0, timeout: 15_000, fetchOptions: rpcFetch })
+
+/** Only this endpoint may receive transaction bytes. Never fail over to a different provider. */
+export function transactionClient(chainId: number, url = chainOf(chainId)?.rpcs[0]): RpcClient {
+  if (!url) throw new Error(`No RPC for chain ${chainId}; add one in Settings`)
+  return rpcClient(chainId, transportFor(url))
+}
+
 const clients = new Map<number, { urls: string; client: RpcClient }>()
 export function client(chainId: number): RpcClient {
   const c = chainOf(chainId)
@@ -131,7 +139,7 @@ export function client(chainId: number): RpcClient {
   if (cached?.urls === urls) return cached.client
   // No JSON-RPC batching: free RPCs cap or mangle batches, and HTTP/2 makes single calls cheap.
   // Retry the set once. Retrying each transport as well multiplies waits before the fallback can help.
-  const transports = c.rpcs.map(u => http(u, { retryCount: 0, timeout: 15_000, fetchOptions: rpcFetch }))
+  const transports = c.rpcs.map(transportFor)
   const rpc = rpcClient(chainId, fallback(transports, { retryCount: 1 }))
   clients.set(chainId, { urls, client: rpc })
   return rpc
@@ -733,15 +741,15 @@ export type Sim = { ok: true; gas: bigint } | { ok: false; error: string; defini
  * Reads one Safe, builds its transaction, simulates it and cross-checks the hash on-chain. Never throws.
  * `nonceFor` gets the transaction at the Safe's on-chain nonce and returns the nonce to use (see pickNonce).
  */
-export async function prepareTarget(t: Target, actions: Action[], names: Record<string, Address>, nonceFor?: (tx: Tx) => Promise<number>): Promise<Prepared> {
+export async function prepareTarget(t: Target, actions: Action[], names: Record<string, Address>, nonceFor?: (tx: Tx) => Promise<number>, rpc?: RpcClient): Promise<Prepared> {
   const p: Prepared = { ...t, notes: [] }
   try {
-    const state = p.state = await readSafe(t.chainId, t.safe)
+    const c = rpc ?? transactionClient(t.chainId)
+    const state = p.state = await withSafeCode(c, t.safe, () => readState(c, t.safe))
     if (!VERSIONS.includes(state.version)) throw new Error(`Safe ${state.version} is not supported (1.3.0, 1.4.1, 1.5.0)`)
     const b = buildCalls(actions, t.safe, state, names)
     p.notes.push(...b.notes); p.owners = b.owners; p.threshold = b.threshold
     if (!b.calls.length) { p.skip = 'Already in sync'; return p }
-    const c = client(t.chainId)
     const [, multi, accessor] = await Promise.all([
       checkTargets(c, t.safe, b.calls),
       b.calls.length > 1 ? firstDeployed(c, MULTISEND_CALL_ONLY) : undefined,
@@ -751,7 +759,7 @@ export async function prepareTarget(t: Target, actions: Action[], names: Record<
     const tx: Tx = { chainId: t.chainId, safe: t.safe, nonce: state.nonce, to: payload.to, value: payload.value.toString(), data: payload.data, operation: multi ? 1 : 0 }
     checkOperation(tx)
     if (nonceFor) tx.nonce = await nonceFor(tx)
-    const [onchain, sim] = await Promise.all([onchainHash(tx), typeof accessor === 'string' ? simulateWith(c, tx, accessor) : accessor])
+    const [onchain, sim] = await Promise.all([onchainHash(tx, c), typeof accessor === 'string' ? simulateWith(c, tx, accessor) : accessor])
     p.tx = tx; p.hash = safeTxHash(tx); p.sim = sim
     if (onchain !== p.hash) throw new Error(`Hash mismatch: local ${p.hash}, on-chain ${onchain}`)
     if (!sim.ok && sim.definite) throw new Error(`Simulation reverted: ${sim.error}`)
@@ -759,8 +767,8 @@ export async function prepareTarget(t: Target, actions: Action[], names: Record<
   return p
 }
 
-export async function onchainHash(tx: Tx): Promise<Hex> {
-  return client(tx.chainId).readContract({ address: tx.safe, abi: SAFE_ABI, functionName: 'getTransactionHash', args: [tx.to, BigInt(tx.value), tx.data, tx.operation, 0n, 0n, 0n, ZERO, ZERO, BigInt(tx.nonce)] })
+export async function onchainHash(tx: Tx, c = transactionClient(tx.chainId)): Promise<Hex> {
+  return c.readContract({ address: tx.safe, abi: SAFE_ABI, functionName: 'getTransactionHash', args: [tx.to, BigInt(tx.value), tx.data, tx.operation, 0n, 0n, 0n, ZERO, ZERO, BigInt(tx.nonce)] })
 }
 
 /** A failed integrity check is distinct from a temporarily unavailable RPC or service. */
@@ -778,18 +786,16 @@ export function checkOperation(tx: Tx) {
   if (calls.some(c => same(c.to, ZERO))) throw new UnsafeTransaction('Specify the exact recipient instead of zero in a MultiSend')
 }
 
-/** Repeat at the wallet boundary. The hash commits to the chain, Safe, nonce, operation, value, target and all bytes. */
-export async function checkedSafe(tx: Tx, expected: Hex): Promise<SafeState> {
+/** Safe to run on open and refresh. Inspect the chain and code without sending the proposed calls. */
+export async function reviewSafe(tx: Tx, expected: Hex, c = client(tx.chainId)): Promise<SafeState> {
   checkOperation(tx)
   if (safeTxHash(tx) !== expected) throw new UnsafeTransaction('The transaction changed after review')
-  const c = client(tx.chainId)
-  const [st, id, hash, code] = await withSafeCode(c, tx.safe, () => Promise.all([
-    readState(c, tx.safe), c.getChainId(), onchainHash(tx),
+  const [st, id, code] = await withSafeCode(c, tx.safe, () => Promise.all([
+    readState(c, tx.safe), c.getChainId(),
     tx.operation === 1 ? c.getCode({ address: tx.to }) : undefined,
   ]))
   if (id !== tx.chainId) throw new UnsafeTransaction('The RPC is on a different chain')
   if (!VERSIONS.includes(st.version)) throw new UnsafeTransaction('Unsupported Safe version')
-  if (hash !== expected) throw new UnsafeTransaction(`Hash mismatch: the Safe computes ${hash}`)
   if (tx.operation === 1 && (!code || keccak256(code) !== CALL_ONLY_CODE[getAddress(tx.to)]))
     throw new UnsafeTransaction('The MultiSendCallOnly runtime code does not match the Safe deployment')
   if (!Number.isSafeInteger(st.nonce) || st.nonce < 0 || !(st.threshold >= 1 && st.threshold <= st.owners.length)
@@ -798,9 +804,16 @@ export async function checkedSafe(tx: Tx, expected: Hex): Promise<SafeState> {
   return st
 }
 
+/** Always repeat the checks and ask the Safe to hash the full transaction before involving the wallet. */
+export async function checkedSafe(tx: Tx, expected: Hex, c = transactionClient(tx.chainId)): Promise<SafeState> {
+  const st = await reviewSafe(tx, expected, c)
+  const hash = await onchainHash(tx, c)
+  if (hash !== expected) throw new UnsafeTransaction(`Hash mismatch: the Safe computes ${hash}`)
+  return st
+}
+
 const unavailable = (e: unknown): Sim => ({ ok: false, error: `Could not simulate (${short(msg(e), 80)})`, definite: false })
-export async function simulate(tx: Tx): Promise<Sim> {
-  const c = client(tx.chainId)
+export async function simulate(tx: Tx, c = transactionClient(tx.chainId)): Promise<Sim> {
   const accessor = await firstDeployed(c, SIMULATE_TX_ACCESSOR).catch(unavailable)
   return typeof accessor === 'string' ? simulateWith(c, tx, accessor) : accessor
 }
@@ -814,8 +827,12 @@ async function simulateWith(c: RpcClient, tx: Tx, accessor: Address): Promise<Si
   } catch (e) {
     const d = revertData(e)
     if (!d || size(d) < 64 + 96) return unavailable(e)
-    const [estimate, success, ret] = decodeAbiParameters([{ type: 'uint256' }, { type: 'bool' }, { type: 'bytes' }], slice(d, 64))
-    return success ? { ok: true, gas: estimate } : { ok: false, error: revertReason(ret), definite: true }
+    // The outer revert is expected. Only a successful accessor call carries a simulation verdict.
+    try {
+      if (hexToBigInt(slice(d, 0, 32)) !== 1n || hexToBigInt(slice(d, 32, 64)) !== BigInt(size(d) - 64)) return unavailable(e)
+      const [estimate, success, ret] = decodeAbiParameters([{ type: 'uint256' }, { type: 'bool' }, { type: 'bytes' }], slice(d, 64))
+      return success ? { ok: true, gas: estimate } : { ok: false, error: revertReason(ret), definite: true }
+    } catch { return unavailable(e) }
   }
 }
 
@@ -827,7 +844,9 @@ export function revertData(e: any): Hex | undefined {
 }
 
 export function revertReason(ret: Hex): string {
-  if (ret.startsWith('0x08c379a0')) return decodeAbiParameters([{ type: 'string' }], slice(ret, 4))[0] as string
+  if (ret.startsWith('0x08c379a0')) {
+    try { return decodeAbiParameters([{ type: 'string' }], slice(ret, 4))[0] as string } catch { /* show the raw revert */ }
+  }
   return ret === '0x' ? 'reverted without reason' : `reverted: ${short(ret, 74)}`
 }
 

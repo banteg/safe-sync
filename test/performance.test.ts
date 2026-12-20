@@ -2,7 +2,7 @@
 import { afterEach, expect, test } from 'bun:test'
 import { decodeFunctionData, encodeFunctionResult, getAddress, toHex, type Hex } from 'viem'
 import { CHAINS } from '../src/chains'
-import { checkedSafe, client, config, findSafe, packMultiSend, prepareTarget, readSafe, SAFE_ABI, safeTxHash, type Call, type Tx } from '../src/safe'
+import { checkedSafe, client, config, findSafe, packMultiSend, prepareTarget, readSafe, reviewSafe, SAFE_ABI, safeTxHash, simulate, transactionClient, type Call, type Tx } from '../src/safe'
 import * as svc from '../src/service'
 
 const safe = getAddress('0x1234567890abcdef1234567890abcdef12345678')
@@ -136,6 +136,41 @@ test('known Safes read the head, code and state together, with a fresh set for e
   expect(await read).toEqual(state)
   expect(await readSafe(chainId, safe)).toEqual(state)
   expect(methods).toHaveLength(12)
+})
+
+test('opening a proposal reads its Safe without sending calldata. The wallet check still hashes the full transaction', async () => {
+  config.rpc[chainId] = 'https://rpc.invalid'
+  const tx: Tx = { chainId, safe, nonce: 7, to: target, value: '0', data: '0xdecafbadcafe', operation: 0 }
+  const hash = safeTxHash(tx), sent: string[] = []
+  intercept((_, init) => {
+    const { id, method, params } = JSON.parse(String(init.body))
+    if (method === 'eth_chainId') return Response.json({ jsonrpc: '2.0', id, result: toHex(chainId) })
+    if (String(init.body).includes(tx.data.slice(2))) sent.push(decodeFunctionData({ abi: SAFE_ABI, data: params[0].data }).functionName)
+    return rpc(init, '0x60', hash)
+  })
+  expect(await reviewSafe(tx, hash)).toEqual(state)
+  expect(sent).toEqual([])
+  expect(await checkedSafe(tx, hash)).toEqual(state)
+  expect(sent).toEqual(['getTransactionHash'])
+})
+
+test('simulation never follows a redirect, switches providers or treats a malformed result as a verdict', async () => {
+  const chain = CHAINS.find(c => c.rpcs.length > 1 && !config.rpc[c.id])!
+  const tx: Tx = { chainId: chain.id, safe, nonce: 7, to: target, value: '0', data: '0xdecafbad', operation: 0 }
+  const destinations: string[] = []
+  const c = transactionClient(chain.id)
+  let fail = true
+  intercept((url, init) => {
+    destinations.push(`${url.href} ${init.redirect}`)
+    const { method, id } = JSON.parse(String(init.body))
+    if (method === 'eth_getCode') return rpc(init)
+    if (fail) return new Response(null, { status: 503 })
+    return Response.json({ jsonrpc: '2.0', id, error: { code: 3, message: 'execution reverted', data: '0x' + '00'.repeat(192) } })
+  })
+  expect(await simulate(tx, c)).toMatchObject({ ok: false, definite: false })
+  fail = false
+  expect(await simulate(tx, c)).toMatchObject({ ok: false, definite: false })
+  expect(destinations).toEqual(Array(3).fill(`${new URL(chain.rpcs[0]).href} error`))
 })
 
 test('the final safety check requires the expected chain and deployed MultiSendCallOnly code on every read', async () => {

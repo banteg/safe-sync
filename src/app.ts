@@ -13,7 +13,7 @@ import {
   allSteps, batchId, batchKey, chainName, chainOf, checkedSafe, client, config, decodeBatch, decodeLink, DEFAULT_DRAFT_SIGNING, delegateHash, delegateTypedData, describe, domainHash, encodeBatch, execData,
   executedAt, executionOutcome, type Executed, findSafe, isStale, linesFromTx, linesFromTxBuilder, messageHash, msg, normalizeSig, onchainHash, parseActions, parseDraft, parseDraftPath, parseProposersPath, pickNonce, prepareTarget,
   type ProposerChanges, proposersPath, readSafe, replacementNonce, resolveNames, revertData, revertReason, safeTxHash, settingsFrom, short, sigOwner, SIGNINGS, signingOf, totpNow, txBuilderFrom,
-  checkOperation, payloadKey, reviewBatch, SENTINEL, UnsafeTransaction, validProposerLabel, walletTypedData, ZERO,
+  checkOperation, payloadKey, reviewBatch, reviewSafe, SENTINEL, UnsafeTransaction, validProposerLabel, walletTypedData, ZERO,
   type Action, type Batch, type Found, type NonceChoice, type Prepared, type Queued, type Signing, type Step, type Target, type Tx,
 } from './safe'
 import * as svc from './service'
@@ -55,7 +55,7 @@ type Wallet = { info: { name: string; icon: string; rdns: string }; provider: an
 type WalletAt = 'header' | 'card' | 'footer'
 type DelegationLookup = { data?: svc.Delegation[]; promise: Promise<void> }
 /** Whether the connected wallet can pay to execute: unknown (empty) when the estimate fails, so execution says why. */
-type Gas = { checking?: boolean; low?: boolean; gas?: bigint; need?: bigint; have?: bigint }
+type Gas = { low?: boolean; gas?: bigint; need?: bigint; have?: bigint }
 /** One owner in the target: `from` is who it started as (none for an added owner), `to` who it becomes (null: removed). */
 type OwnerRow = { from?: string; to: string | null; at?: number } // at: when it was replaced, so replacements keep that order
 type Draft = {
@@ -1193,7 +1193,7 @@ async function loadRow(r: Row) {
           r.sigs[k] = { owner, sig: s.sig, posted: false }
       }
     }
-    const st = await checkedSafe(r.tx, r.hash)
+    const st = await reviewSafe(r.tx, r.hash)
     if (seq !== r.reads) return // a newer read of this row answers instead
     r.fatal = undefined
     r.owners = st.owners; r.threshold = st.threshold; r.chainNonce = st.nonce; r.last = { owners: st.owners, threshold: st.threshold }
@@ -2031,24 +2031,10 @@ async function gasCheck(r: Row, account: Address): Promise<Gas> {
   const need = ((gas * 13n) / 10n) * price
   return { low: have < need, gas, need, have }
 }
-/** The connected wallet's gas for a ready Safe, checked once when it's shown (Refresh checks again). */
-function gasFor(r: Row): Gas {
-  const account = S.account!, key = `${account}:${r.hash}`.toLowerCase()
-  if (!S.gas[key]) {
-    S.gas[key] = { checking: true }
-    gasCheck(r, account).then(g => { S.gas[key] = g }, () => { S.gas[key] = {} }).finally(update)
-  }
-  return S.gas[key]
-}
-/**
- * A link batch's signed execution isn't estimated until someone asks to execute it: an estimate sends the whole signed
- * transaction to the RPC. Its gas is checked then, as every execution's is.
- */
-const gasNow = (r: Row) => r.mode !== 'link'
-/** The wallet's gas for a row: checked now, or for a link batch only what its last execution attempt found. */
-const gasOf = (r: Row): Gas => (gasNow(r) ? gasFor(r) : S.gas[`${S.account}:${r.hash}`.toLowerCase()] ?? {})
+// An estimate includes the signatures. Only estimate at execution, never on page load or wallet connection.
+const gasOf = (r: Row): Gas => S.gas[`${S.account}:${r.hash}`.toLowerCase()] ?? {}
 /** Ready, and the wallet has the gas: what Queue all executions takes. */
-const executable = (r: Row) => status(r).kind === 'ready' && !!S.account && !gasOf(r).checking && !gasOf(r).low
+const executable = (r: Row) => status(r).kind === 'ready' && !!S.account && !gasOf(r).low
 /**
  * A link batch whose Safes are read and all have every signature they need: executing is what's left, until each is
  * executed (and after, when it was here).
@@ -2564,7 +2550,7 @@ function reviewView(txs: Tx[], labels: Record<string, string>, footer?: Template
   // DOM walk on unrelated wallet, signature and progress updates, even for an expanded list.
   const reviewed = txs.map(reviewOf)
   const labelSource = S.mode === 'batch' ? labels : S.names // composer labels are derived from the resolved names
-  // Ready composer rows have passed firstDeployed. On a signing page only checkedSafe can populate owners.
+  // Both the composer and the signing page check the deployed MultiSendCallOnly code.
   const checked = S.mode === 'batch' ? S.rows.filter(r => r.tx.operation === 1 && r.owners).map(r => r.tx) : txs.filter(tx => tx.operation === 1)
   const inspected = S.mode === 'batch' && S.rows[0]?.inspectedCall
   const source = inspected ? S.viewing : null
@@ -3486,7 +3472,7 @@ function readyCell(r: Row, st: ReturnType<typeof status>, own: boolean, single: 
   if (S.execQueue.includes(r)) return html`${count} <i class="small muted">queued</i>`
   if (!S.account) return count
   const g = gasOf(r), chain = r.tx.chainId
-  return html`${single && g.low ? nothing : count}${own ? html` <button class="exec" ?disabled=${g.checking || g.low || S.signing} data-tip=${g.checking ? 'Checking gas…' : nothing}
+  return html`${single && g.low ? nothing : count}${own ? html` <button class="exec" ?disabled=${g.low || S.signing}
     @click=${(e: Event) => { e.stopPropagation(); queueExecutions([r]) }}>Execute</button>` : nothing}${g.low ? html`<div class="small warn wrap"
     tabindex=${g.need !== undefined ? 0 : nothing} data-tip=${g.need !== undefined ? `Needs about ${gasAmount(g.need, chain)} for gas` : nothing}>Low gas${g.have === undefined ? '' : ` · ${gasAmount(g.have, chain)}`}</div>` : nothing}`
 }
@@ -3646,7 +3632,6 @@ function progressView() {
   // Nothing found for you yet, and still reading: too early to say there's nothing, so the card shows the reading line alone.
   const undecided = !yours.length && !!waitText
   const queueable = S.rows.filter(r => executable(r) && r !== S.current && !S.execQueue.includes(r))
-  const checkingGas = S.rows.some(r => status(r).kind === 'ready' && S.account && gasOf(r).checking)
   const executed = S.rows.filter(r => status(r).kind === 'executed').length
   const busy = S.signing || S.executing || S.waiting
   const pending = (r: Row) => (r.svc === 'ok' ? unshared(r) : [])
@@ -3697,7 +3682,7 @@ function progressView() {
       : S.executing ? html`${busyLine('Executing…')}<button @click=${() => stop()}>Stop</button>`
       : !queueable.length && S.rows.some(r => r.execHash) ? busyLine('Executing…')
       : html`<button class=${queueable.length && !busy ? 'glint' : nothing} ?disabled=${!queueable.length || busy}
-          data-tip=${queueable.length ? nothing : checkingGas ? 'Checking gas…' : 'Nothing can execute yet: each Safe\'s row says why'}
+          data-tip=${queueable.length ? nothing : 'Nothing can execute yet: each Safe\'s row says why'}
           @click=${() => queueExecutions(queueable)}>${S.waiting ? 'Waiting for wallet…' : `Execute${queueable.length > 1 ? ` ${queueable.length}` : ''}`}</button>`
   return html`
   ${allExecuted ? executedView() : flow || exec ? signaturePanel({ flow, execute: exec }) : html`
@@ -3724,7 +3709,7 @@ function progressView() {
       ${waitText ? busyLine(waitText) : nothing}
       ${executed ? html`<span class="muted">Executed ${executed} of ${S.rows.length}</span>` : nothing}
     </div>
-    ${offerQueue ? html`<button ?disabled=${checkingGas} @click=${() => queueExecutions(queueable)}>Queue all executions</button>` : nothing}
+    ${offerQueue ? html`<button @click=${() => queueExecutions(queueable)}>Queue all executions</button>` : nothing}
     ${S.executing && !exec ? html`<button @click=${() => stop()}>Stop</button>` : nothing}
   </div>` : nothing}
   ${progressNotes(mode)}`
