@@ -406,8 +406,16 @@ test.skipIf(!enabled)('approvals on-chain: per-chain counts from each Safe, noth
   await p0.until(`document.querySelector('.method')?.textContent.trim() === 'Approvals on-chain · gas required' && /public and costs gas/.test(document.querySelector('.method .info').dataset.tip)`, 'what an approval costs')
   await connect(p0, A0)
   await anvil(TWO, 'evm_setAutomine', [false])
+  // Capture the review at the wallet handoff, before the fast sandbox confirms it.
+  await p0.js(`const send = window.fetch
+    window.fetch = (...args) => {
+      if (args[1]?.body?.includes('"eth_sendTransaction"')) window.approval = document.querySelector('.current')?.textContent
+      return send(...args)
+    }`)
   await p0.click('Approve 2')
   await p0.until(`/Approved all 2/.test(document.body.innerText) && /confirming/.test(document.body.innerText)`, 'two approvals sent')
+  const approval = await p0.js('return window.approval')
+  for (const value of [A0.address, sb.team, safeTxHash(txs[1]), 'approveHash(safeTxHash)', ' wei']) expect(approval).toContain(value)
   // A reload goes on waiting for it, and offers nothing to approve again.
   await p0.go(link)
   await connect(p0, A0)
@@ -766,6 +774,13 @@ test.skipIf(!enabled)('one on-chain transaction keeps its nonce passive and line
   }
   await p.click('Transaction details')
   expect(await p.js("return document.querySelector('#transaction-fields').innerText")).toContain('Approved by')
+  for (const label of ['gas token', 'refund receiver']) {
+    const address = await p.js(`const b = document.querySelector('#transaction-fields [aria-label="Copy ${label} address"]')
+      b.click(); return b.previousElementSibling.textContent`)
+    expect(address).toBe('0x' + '0'.repeat(40))
+    expect(await p.copied()).toBe(address)
+  }
+  await checkNoOverflow(p)
   expect(await p.js("return document.querySelectorAll('.fn').length")).toBe(2)
   await leave(p)
 }, 30_000)
@@ -1428,6 +1443,11 @@ test.skipIf(!enabled)('equal participants: each address bar holds every signatur
   const [buttons, sent] = await clean.js(finished) as [number, Hex[]]
   expect(buttons).toBe(0)
   expect(sent).toHaveLength(2)
+  expect(await clean.js("return [...document.querySelectorAll('table.list .tx-link .mono')].map(e => e.textContent)")).toEqual(sent.map(tx => short(tx)))
+  await clean.js("document.querySelector('table.list [aria-label=\"Copy transaction hash\"]').click()")
+  expect(await clean.copied()).toBe(sent[0])
+  expect(await clean.js("return !!document.querySelector('tr.details')")).toBe(false)
+  await checkNoOverflow(clean)
   for (const [i, chainId] of [TWO, THREE].entries())
     expect(await wallet(A0, chainId).getTransactionReceipt({ hash: sent[i] })).toMatchObject({ status: 'success', to: sb.team.toLowerCase() })
   // Opened afresh, with no wallet: the same, read from each Safe's own events.
@@ -1963,6 +1983,28 @@ const checkNoOverflow = async (p: Page, widths = [320, 390, 720, 1260]) => {
   }
 }
 
+test.skipIf(!enabled)('a tiny gas balance stays visible on a custom chain and blocks submission', async () => {
+  const tx = await noop(TWO), b = signingFixture(tx), p = await chrome.page()
+  const proofs = await Promise.all([A0, A1].map(a => ownerProof(tx, a)))
+  await p.go(`${app}#${await encodeBatch(b)}.${encodeSigs(b, proofs)}`)
+  await connect(p, EXECUTOR)
+  const requests = await observeRequests(p)
+  await p.js(`const send = window.fetch
+    window.fetch = async (...args) => {
+      const response = await send(...args)
+      if (!args[1]?.body?.includes('"eth_getBalance"')) return response
+      const result = await response.json()
+      return Response.json({ ...result, result: '0x7' })
+    }`)
+  await p.click('Execute')
+  await p.until("document.querySelector('.single-state .warn')?.textContent.includes('7 wei')", 'an exact balance in wei')
+  expect(await p.js("return [...document.querySelectorAll('button:disabled')].some(b => b.textContent.trim() === 'Execute')")).toBe(true)
+  expect(await p.js("return document.querySelector('.single-state').innerText")).not.toContain('Ready to execute')
+  expect(requests.some(r => r.method === 'eth_sendTransaction')).toBe(false)
+  await checkNoOverflow(p)
+  await leave(p)
+}, 30_000)
+
 test.skipIf(!enabled)('a non-owner can forward the original link and changing accounts restores the right step', async () => {
   const tx = await noop(THREE), b = signingFixture(tx)
   const proofs = await Promise.all([A0, A1].map(a => ownerProof(tx, a)))
@@ -2368,6 +2410,7 @@ test.skipIf(!enabled)('proposer links show exact addresses, reject conflicting c
   await p.click('Add 1 proposer')
   await p.until("!location.hash.includes('+') && /Added ✓/.test(document.body.innerText)", 'an approved addition')
   expect(sb.service.delegates.some(d => d.delegate === delegate && d.chainId === ONE)).toBe(true)
+  await p.until(`document.querySelector('.proposer .who bdi')?.dataset.tip?.includes('${A0.address}')`, 'the actual proposer author')
   await p.js(`location.hash = ${JSON.stringify(remove)}`)
   await p.click('Remove 1 proposer')
   await p.until("/Removed ✓/.test(document.body.innerText)", 'a separately approved removal')

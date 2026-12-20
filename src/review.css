@@ -5,8 +5,8 @@
 .code-fallback { min-width: 0; max-width: 100%; flex: 1 1 260px; gap: 6px; }
 .code-fallback input { min-width: 0; flex: 1; }
 .unknown-bytes { display: block; font-size: 12px; max-height: 12em; overflow: auto; margin-top: 4px; }
-.review-calls .tap { overflow-wrap: anywhere; white-space: normal; max-width: 100%; text-align: left; }
-.review-calls .tap, .actions-detail .addr .mono, .kv .mono.wrap {
+:is(.review-calls, .current) .tap { overflow-wrap: anywhere; white-space: normal; max-width: 100%; text-align: left; }
+:is(.review-calls, .current) .tap, :is(.actions-detail, .current) .addr .mono, .kv .mono.wrap {
   --address-color: light-dark(oklch(46% .13 var(--address-hue)), oklch(81% .13 var(--address-hue)));
   color: var(--address-color, var(--fg));
 }
@@ -209,8 +209,9 @@ button.exec { margin-left: 4px; min-height: 28px; font-size: 12.5px; padding: 4p
 button.exec:hover:enabled { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
 .refresh:disabled { visibility: hidden; }
 @media (hover: hover) { tr:not(:hover) .refresh:not(:focus-visible) { opacity: 0; } }
-.tx-link { display: inline-flex; vertical-align: middle; gap: 4px; align-items: center; font-size: 13px; text-decoration: none; }
-.tx-link:hover { text-decoration: underline; }
+.tx-link, .tx-link a { display: inline-flex; vertical-align: middle; gap: 3px; align-items: center; white-space: nowrap; }
+.tx-link a { text-decoration: none; }
+.tx-link a:hover { text-decoration: underline; }
 /* One dash per signature, with the exact count above. */
 .count { position: relative; display: inline-block; min-width: min(calc(var(--t) * 8px + 16px), 104px); max-width: 100%; padding: 1px 8px 6px; vertical-align: middle; font: 12.5px/1.4 var(--mono); text-align: center; background: var(--chip); border-radius: var(--control); white-space: nowrap; }
 .count.proposed { box-shadow: inset 0 0 0 1px var(--selected); }
@@ -248,7 +249,7 @@ a.count:hover { color: var(--accent); background: var(--active); }
 .sticky .execution-row { min-height: 28px; }
 .done-msg { color: var(--good); }
 .current { border: 1px solid var(--selected); border-radius: var(--control); padding: 10px; display: grid; gap: 5px; background: var(--active); }
-.hashes { font-size: 13px; display: flex; gap: 4px 10px; flex-wrap: wrap; }
+.hashes { font-size: 13px; display: flex; gap: 4px 10px; flex-wrap: wrap; min-width: 0; }
 .hashes > .muted { flex: 0 0 110px; }
 .hashes > :not(.muted) { flex: 1 1 470px; }
 .hashes .mono { word-break: break-all; font-size: 12.5px; }
@@ -359,10 +360,10 @@ a.count:hover { color: var(--accent); background: var(--active); }
     display: flex; flex-flow: row-reverse wrap; align-items: center; gap: 5px;
   }
   .transactions tr .grow-cell .aside, .transactions tr .grow-cell button.exec { margin: 0; }
-  .transactions tr:has(.queue, .grow-cell .bad, .grow-cell > div) {
+  .transactions tr:has(.queue, .tx-link, .grow-cell .bad, .grow-cell > div) {
     grid-template-areas: 'status chain nonce actions' '. meta meta meta' '. state state state';
   }
-  .transactions tr td.grow-cell:has(.queue, .bad, div) { grid-area: state; max-width: 100%; justify-self: stretch; text-align: left; }
+  .transactions tr td.grow-cell:has(.queue, .tx-link, .bad, div) { grid-area: state; max-width: 100%; justify-self: stretch; text-align: left; }
   .transactions .details td { padding: 14px 10px; }
   .kv { gap: 5px 10px; }
   .change { padding: 8px; }

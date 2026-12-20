@@ -1983,7 +1983,7 @@ async function approveAll() {
     } catch (e) {
       if (e instanceof Stopped) break
       if (rejected(e)) { r.error = 'Rejected in your wallet'; stop('Paused: the request was rejected in your wallet.') }
-      else r.error = /insufficient funds/i.test(msg(e)) ? `Not enough ${chainOf(r.tx.chainId)?.symbol ?? 'ETH'} to pay for the approval` : msg(e)
+      else r.error = /insufficient funds/i.test(msg(e)) ? 'Insufficient gas balance for approval' : msg(e)
     } finally { r.phase = undefined; update() }
   }
   done(my)
@@ -2204,8 +2204,11 @@ function safeAddr(chainId: number, safe: string, labels: Record<string, string>,
   </span>`
 }
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
-/** An amount of a chain's native token, to two significant digits. */
-const amount = (v: bigint) => { const n = Number(formatEther(v)); return n < 1e-6 ? '0' : n.toLocaleString('en-US', { maximumSignificantDigits: 2 }) }
+/** Keep small amounts exact. Custom RPCs have no configured currency or decimals. */
+function gasAmount(v: bigint, chainId: number) {
+  const chain = CHAINS.find(c => c.id === chainId)
+  return !chain || (v > 0n && v < 10n ** 12n) ? `${v} wei` : `${formatEther(v)} ${chain.symbol}`
+}
 /** A status mark: what it means is its tooltip, and what a screen reader says. */
 const mark = (cls: string, tip: string, glyph = '') => html`<span class=${`ico ${cls}`} role="img" aria-label=${tip} data-tip=${tip}>${glyph}</span>`
 // Two kinds of waiting: work that blocks the next step spins on that step's own (disabled) button and says what it is
@@ -2921,7 +2924,7 @@ function proposersEditor(rows: ProposerRow[]) {
   const safes = withService(), busy = !!S.proposerRun
   const unread = S.pSafes.filter(f => { if (!svc.serviceUrl(f.chainId) || f.error) return false; const p = S.proposers[keyOf(f)]; return !f.state || !p || (p.reading && !p.list && !p.error) })
   const failed = safes.filter(f => S.proposers[keyOf(f)]?.error), total = S.pSafes.filter(f => svc.serviceUrl(f.chainId) && !f.error).length
-  const by = (r: ProposerRow) => `Added by ${r.by.map(a => (eq(a, S.account) ? 'you' : short(a))).join(', ')}`
+  const by = (r: ProposerRow) => `Added by\n${r.by.join('\n')}`
   const typedText = S.newProposer.address.trim(), delegate = typedProposer()
   const commit = () => {
     if (delegate && !S.newProposer.label.trim()) return focusAfterRender('[aria-label="Its label"]')
@@ -2937,7 +2940,8 @@ function proposersEditor(rows: ProposerRow[]) {
       </div>
       <div class="owners">${rows.map(r => html`<div class="owner proposer">
         <span class="person who-addr">${avatar(r.delegate)}${addr(r.delegate, {}, r.change === 'remove' ? 'mono gone' : 'mono')}</span>
-        <span class="who"><bdi class=${r.change === 'remove' ? 'muted' : ''} data-tip=${r.by.length ? by(r) : nothing}>${r.label && validProposerLabel(r.label) ? r.label : html`<span class="muted">No label</span>`}</bdi>
+        <span class="who"><bdi class=${r.change === 'remove' ? 'muted' : ''} tabindex=${r.by.length ? 0 : nothing}
+          data-tip=${r.by.length ? by(r) : nothing} aria-description=${r.by.length ? by(r) : nothing}>${r.label && validProposerLabel(r.label) ? r.label : html`<span class="muted">No label</span>`}</bdi>
           ${r.change ? html`<span class="delegate-address mono wrap">${r.delegate}</span>` : nothing}</span>
         ${r.change === 'add' ? html`<span class="where good small">${icon('plus')}Adding to ${plural(r.missing.length, 'Safe')}</span>`
         : r.change === 'remove' ? html`<span class="where bad small">${icon('minus')}Removing from ${plural(r.on.length, 'Safe')}</span>`
@@ -3356,13 +3360,14 @@ function execTx(r: Row): Hex | undefined {
   if (r.executedAs?.ok && r.executedAs.hash.toLowerCase() === r.hash.toLowerCase()) return r.executedAs.tx
   return r.svcExecTx
 }
-/** That transaction in the chain's explorer; on a chain without one, its hash to copy. */
-function txLink(r: Row) {
-  const tx = execTx(r), explorer = chainOf(r.tx.chainId)?.explorer
+/** Keep the hash copyable even when it also links to an explorer. */
+function txLink(r: Row, tx = execTx(r)) {
+  const explorer = chainOf(r.tx.chainId)?.explorer
   if (!tx) return nothing
-  return explorer
-    ? html`<a class="tx-link" data-tx=${tx} data-tip=${tx} href=${`${explorer}/tx/${tx}`} target="_blank" rel="noopener" @click=${(e: Event) => e.stopPropagation()}>View transaction ${icon('external')}</a>`
-    : html`<span class="tx-link" data-tx=${tx}><span class="mono" data-tip=${tx}>${short(tx)}</span>${copyButton(tx, 'Copy transaction hash')}</span>`
+  return html`<span class="tx-link" data-tx=${tx}>${explorer
+    ? html`<a class="mono" data-tip=${tx} aria-label=${`View transaction ${tx}`} href=${`${explorer.replace(/\/$/, '')}/tx/${tx}`}
+        target="_blank" rel="noopener noreferrer" @click=${(e: Event) => e.stopPropagation()}>${short(tx)}${icon('external')}</a>`
+    : html`<span class="mono" data-tip=${tx} tabindex="0">${short(tx)}</span>`}${copyButton(tx, 'Copy transaction hash')}</span>`
 }
 /** Every Safe executed: one check, drawn once, and nothing left to connect, sign or share. One Safe links its transaction here; several, on their rows. */
 function executedView() {
@@ -3420,10 +3425,10 @@ function readyCell(r: Row, st: ReturnType<typeof status>, own: boolean, single: 
     : sigCount(r, { ...st, text: `${n}/${t}`, detail: `${n} of ${t} ${r.mode === 'onchain' ? 'approvals on-chain' : 'signatures'}: ready to execute` })
   if (S.execQueue.includes(r)) return html`${count} <i class="small muted">queued</i>`
   if (!S.account) return count
-  const g = gasOf(r), sym = chainOf(r.tx.chainId)?.symbol ?? 'ETH'
-  return html`${count}${own ? html` <button class="exec" ?disabled=${g.checking || g.low || S.signing} data-tip=${g.checking ? 'Checking gas…' : nothing}
-    @click=${(e: Event) => { e.stopPropagation(); queueExecutions([r]) }}>Execute</button>` : nothing}${g.low ? html`<i class="small muted aside"
-    data-tip=${g.need !== undefined ? `Needs about ${amount(g.need)} ${sym} for gas` : `Not enough ${sym} for gas`}>${amount(g.have ?? 0n)} ${sym}</i>` : nothing}`
+  const g = gasOf(r), chain = r.tx.chainId
+  return html`${single && g.low ? nothing : count}${own ? html` <button class="exec" ?disabled=${g.checking || g.low || S.signing} data-tip=${g.checking ? 'Checking gas…' : nothing}
+    @click=${(e: Event) => { e.stopPropagation(); queueExecutions([r]) }}>Execute</button>` : nothing}${g.low ? html`<div class="small warn wrap"
+    tabindex=${g.need !== undefined ? 0 : nothing} data-tip=${g.need !== undefined ? `Needs about ${gasAmount(g.need, chain)} for gas` : nothing}>Low gas${g.have === undefined ? '' : ` · ${gasAmount(g.have, chain)}`}</div>` : nothing}`
 }
 
 /** What's worth knowing but not worth a sentence on the page: an icon, the sentence in its tooltip. */
@@ -3601,10 +3606,13 @@ function progressView() {
   const ready = S.rows.filter(r => status(r).kind === 'ready').length
   const cur = S.current
   const signingNow = cur ? html`<div class="current">
-        <div class="spaced" role="status">${networkCell(cur.tx.chainId)}${addr(cur.tx.safe)}${nonceText(cur.tx.nonce)}<span class="muted">${cur.phase ?? ''}</span></div>
+        <div class="spaced" role="status">${networkCell(cur.tx.chainId)}${onchain ? nothing : addr(cur.tx.safe)}${nonceText(cur.tx.nonce)}<span class="muted">${cur.phase ?? ''}</span></div>
+        ${onchain ? html`<div class="hashes"><span class="muted">From</span><span>${S.account && tapAddr(S.account, {})}</span></div>
+          <div class="hashes"><span class="muted">To</span><span>${tapAddr(cur.tx.safe, {})}</span></div>` : nothing}
         <div class="hashes"><span class="muted">safeTxHash</span><span class="mono">${cur.hash}</span></div>
         ${cur.mode === 'onchain' ? html`
-        <div class="hashes"><span class="muted">transaction</span><span>approveHash(safeTxHash) on this Safe, from your account${cur.approveCost !== undefined ? `: about ${amount(cur.approveCost)} ${chainOf(cur.tx.chainId)?.symbol ?? 'ETH'} in gas` : ''}. It's public and stays on-chain.</span></div>
+        <div class="hashes"><span class="muted">Transaction</span><span><span class="fn">approveHash</span>(safeTxHash)
+          <span class="muted"> · Public on-chain${cur.approveCost !== undefined ? ` · Gas ≈ ${gasAmount(cur.approveCost, cur.tx.chainId)}` : ''}</span></span></div>
         <div class="hashes"><span class="muted">what it approves</span>${steps(cur.tx, S.batch?.labels ?? {})}</div>` : html`
         <div class="hashes"><span class="muted">domain hash</span><span class="mono">${domainHash(cur.tx)}</span></div>
         <div class="hashes"><span class="muted">message hash</span><span class="mono">${messageHash(cur.tx)}</span></div>`}
@@ -3780,7 +3788,8 @@ function signingRecord(r: Row, b: Batch, own: boolean, compact: boolean) {
   const conflict = !reading && r.others.some(o => !o.isExecuted) && needsWork(r)
   const conflictText = `Another transaction is queued at nonce ${r.tx.nonce}`
   const toggle = () => { r.open = !r.open; update() }
-  const retry = compact && (st.kind === 'blocked' || st.kind === 'unknown' || st.kind === 'waiting' || conflict)
+  const retry = compact && (st.kind === 'blocked' || st.kind === 'unknown' || st.kind === 'waiting' || conflict
+    || (st.kind === 'ready' && S.account && gasOf(r).low))
   const reread = html`<button class="ghost refresh" aria-label=${compact ? `Refresh ${chainName(r.tx.chainId)}` : `Read ${chainName(r.tx.chainId)} again`}
     data-tip="Read this Safe again" ?disabled=${reading || S.signing || S.executing || S.waiting}
     @click=${(e: Event) => { e.stopPropagation(); refreshRow(r) }}>${icon('refresh')}${compact ? 'Refresh' : nothing}</button>`
@@ -3807,8 +3816,10 @@ function signingRecord(r: Row, b: Batch, own: boolean, compact: boolean) {
       <span>To</span>${copyable(r.tx.to, 'Copy address')}
       <span>Value</span><span class="mono">${r.tx.value} wei</span>
       <span>Operation</span><span>${r.tx.operation === 1 ? 'DELEGATECALL (1)' : 'CALL (0)'}${r.tx.operation === 1 && r.owners ? ' · MultiSendCallOnly' : ''}</span>
-      <span>Gas and refund</span><span class="fields">${[['safeTxGas', '0'], ['baseGas', '0'], ['gasPrice', '0'], ['gasToken', ZERO], ['refundReceiver', ZERO]].map(([k, v]) =>
-        html`<span><span class="muted">${k}</span> <span class="mono" data-tip=${v.length > 12 ? v : nothing}>${short(v)}</span></span>`)}</span>
+      <span>Gas and refund</span><span class="fields">${['safeTxGas', 'baseGas', 'gasPrice'].map(k =>
+        html`<span><span class="muted">${k}</span> <span class="mono">0</span></span>`)}</span>
+      <span>gasToken</span>${copyable(ZERO, 'Copy gas token address')}
+      <span>refundReceiver</span>${copyable(ZERO, 'Copy refund receiver address')}
       <span>safeTxHash</span>${copyable(r.hash, 'Copy safeTxHash')}
       <span>Domain hash</span>${copyable(domainHash(r.tx), 'Copy domain hash')}
       <span>Message hash</span>${copyable(messageHash(r.tx), 'Copy message hash')}
@@ -3821,7 +3832,8 @@ function signingRecord(r: Row, b: Batch, own: boolean, compact: boolean) {
         <textarea class="grow mono small" rows="1" aria-label="Paste signatures" placeholder="Signatures copied from another signer" .value=${live(S.pasted)} @input=${(e: any) => { S.pasted = e.target.value; update() }}></textarea>
         <button @click=${importSigs} ?disabled=${!S.pasted.trim()}>Add</button>
       </span>` : nothing}
-      ${link ? html`<span>Open in</span><span><a href=${link} target="_blank" rel="noopener">${app && chainOf(r.tx.chainId)?.service ? 'Safe{Wallet}' : 'explorer'}</a>${r.execHash ? html`<a class="aside" href=${`${chainOf(r.tx.chainId)?.explorer}/tx/${r.execHash}`} target="_blank" rel="noopener">execution</a>` : nothing}</span>` : nothing}
+      ${r.execHash && !execTx(r) ? html`<span>Execution</span>${txLink(r, r.execHash)}` : nothing}
+      ${link ? html`<span>Open in</span><span><a href=${link} target="_blank" rel="noopener">${app && chainOf(r.tx.chainId)?.service ? 'Safe{Wallet}' : 'explorer'}</a></span>` : nothing}
     </div>`
 
   const footer = multiple ? undefined : html`<div class="transaction-details">
