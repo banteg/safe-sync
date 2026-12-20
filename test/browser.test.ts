@@ -1604,6 +1604,51 @@ const checkNoOverflow = async (p: Page, widths = [320, 390, 720, 1260]) => {
   }
 }
 
+test.skipIf(!enabled)('a non-owner can forward the original link and changing accounts restores the right step', async () => {
+  const tx = await noop(THREE), b = signingFixture(tx)
+  const proofs = await Promise.all([A0, A1].map(a => ownerProof(tx, a)))
+  const url = `${app}#${await encodeBatch(b)}.${encodeSigs(b, proofs)}`
+  const p = await chrome.page()
+  await p.go(url)
+  await p.until(p.button('2 of 3 signed'), 'two verified signatures')
+  await connect(p, EXECUTOR)
+  await p.until("document.querySelector('.viewer .share-action:enabled')", 'forwarding without signing')
+  expect(await p.js("return [...document.querySelector('.viewer .flow-buttons').children].map(e => e.innerText)")).toEqual(['Not an owner', 'Copy link'])
+  expect(await p.js("return !!document.querySelector('.sticky, .flow-stages, .share-action.glint, .signer')")).toBe(false)
+  expect(await p.js("return document.querySelector('header .account').textContent.trim()")).toBe(short(EXECUTOR.address))
+  for (const width of [320, 390, 680, 681, 1280]) {
+    await p.cdp('Emulation.setDeviceMetricsOverride', { width, height: 780, deviceScaleFactor: 1, mobile: false })
+    const aligned = await p.js(`
+      await document.fonts.ready
+      const box = sel => document.querySelector(sel).getBoundingClientRect()
+      const title = box('.review-jump'), status = box('.flow-buttons [role=status]'), copy = box('.share-action')
+      const mid = r => r.top + r.height / 2
+      return Math.abs(mid(status) - mid(copy)) <= 1 && status.right < copy.left && copy.right < innerWidth &&
+        (innerWidth <= 680 ? title.bottom < copy.top && copy.height >= 44 : Math.abs(mid(title) - mid(copy)) <= 1)
+    `)
+    expect({ width, aligned }).toEqual({ width, aligned: true })
+  }
+  expect(await copyLinkOf(p)).toBe(url)
+  await p.click('2 of 3 signed')
+  const chips = `[...document.querySelectorAll('#signers .signer')].map(s => [s.className, s.querySelector('.tap').ariaDescription, s.querySelector('.avatar path').getAttribute('d')])`
+  const before = await p.js(`return ${chips}`)
+  expect(before).toHaveLength(2)
+  await p.js("document.querySelector('header .account').click()")
+  await connect(p, A4)
+  await p.until(p.button('Sign transaction'), 'the remaining owner can sign')
+  expect(await p.js("return !!document.querySelector('.viewer, .menu')")).toBe(false)
+  await connect(p, A0)
+  expect(await p.js("return [...document.querySelectorAll('.flow-stages .step-label')].map(s => s.innerText)")).toEqual(['Connected', 'Signed', 'Share'])
+  expect(await p.js(`return ${chips}`)).toEqual(before)
+  await connect(p, EXECUTOR)
+  await p.js("navigator.clipboard.writeText = async () => { throw new Error('clipboard blocked') }")
+  await p.click('Copy link with signatures')
+  await p.until("document.activeElement.matches('textarea[aria-label=\"Text to copy\"]')", 'the full link selected for manual copy')
+  expect(await p.js("return document.activeElement.value")).toBe(url)
+  expect(await here(p)).toBe(url)
+  await leave(p)
+}, 30_000)
+
 test.skipIf(!enabled)('a phone can forward a pending proof and retry the owner check without changing the signed link', async () => {
   const tx = await noop(THREE), b = signingFixture(tx), proof = await ownerProof(tx, A0)
   const url = `${app}#${await encodeBatch(b)}.${encodeSigs(b, [proof])}`
@@ -1616,9 +1661,13 @@ test.skipIf(!enabled)('a phone can forward a pending proof and retry the owner c
   expect(await p.js("return document.querySelector('.signature-counts').innerText")).toBe('1 pending')
   expect(await p.js("return [...document.querySelectorAll('.flow-buttons button')].map(b => b.innerText)")).toEqual(['Connect', 'Copy link'])
   expect(await copyLinkOf(p)).toBe(url)
+  await connect(p, EXECUTOR)
+  expect(await p.text()).not.toContain('Not an owner')
+  expect(await p.js("return !!document.querySelector('.viewer')")).toBe(false)
   await restore()
   await p.click('Refresh')
   await p.until(p.button('1 of 3 signed'), 'a verified signature')
+  expect(await p.js("return document.querySelector('.viewer .flow-buttons [role=status]').innerText")).toBe('Not an owner')
   expect(await p.text()).not.toContain('pending')
   expect(await here(p)).toBe(url)
   await leave(p)
@@ -1647,6 +1696,7 @@ test.skipIf(!enabled)('protected mobile batches keep the access code separate an
   expect((await openLink(access, forward.split('#')[1])).sigs).toBe(sigs)
   await connect(p, EXECUTOR)
   await p.until(p.button('Execute'), 'explicit execution')
+  expect(await p.js("return !!document.querySelector('.viewer')")).toBe(false)
   expect(await p.js("return document.querySelectorAll('.flow-buttons button, button.exec').length")).toBe(2)
   expect(await here(p)).toBe(forward)
   await leave(p)

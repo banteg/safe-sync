@@ -3352,7 +3352,7 @@ function signaturesOnly(held: number) {
   </button>`
 }
 
-function signaturePanel(flow?: Flow, execute?: TemplateResult) {
+function signaturePanel({ flow, execute, viewerTitle }: { flow?: Flow; execute?: TemplateResult; viewerTitle?: TemplateResult } = {}) {
   const steps: FlowStep[] = []
   if (flow || execute) steps.push({ name: 'Connect', state: S.account ? 'done' : 'now' })
   if (flow) steps.push({ name: 'Sign', state: flow.sign }, { name: 'Share', state: flow.share })
@@ -3360,7 +3360,7 @@ function signaturePanel(flow?: Flow, execute?: TemplateResult) {
 
   // Keep forwarding available without a wallet. Only render the action for the current step.
   const walletAction = !S.account ? walletButton('card', true) : execute ?? (flow?.sign === 'now' ? flow.signing : undefined)
-  const paired = !!walletAction && (narrow.matches || !execute)
+  const paired = !!viewerTitle || !!walletAction && (narrow.matches || !execute)
   const held = heldSignatures(), long = S.urlReady && S.urlLength > MAX_MESSAGE
   const [shortLabel, shortFeedback] = long ? ['Save file', 'File saved'] : ['Copy link', 'Link copied']
   const label = paired ? shortLabel : long ? (held ? 'Save signed file' : 'Save as file') : (held ? 'Copy signed link' : 'Copy link')
@@ -3368,12 +3368,13 @@ function signaturePanel(flow?: Flow, execute?: TemplateResult) {
   const feedback = paired ? shortFeedback : confirmation
   const complete = S.shareCopied === (long ? 'file' : 'link')
   const hint = long ? LONG_TIP : S.bar === 'behind' ? "Copy here to include everything. The address bar can't hold this batch." : nothing
-  const next = !execute && (flow ? flow.share === 'now' : !!S.account && held > 0)
+  const next = !viewerTitle && !execute && (flow ? flow.share === 'now' : !!S.account && held > 0)
   return html`<div class="signature-panel">
     ${S.privatePage?.error ? html`<div class="errors" role="alert">Could not encrypt the updated link. Keep this tab open. <button @click=${syncUrl}>Try again</button></div>` : nothing}
     <div class="workflow">
-      ${workflow(steps)}
+      ${viewerTitle ?? workflow(steps)}
       <div class="flow-buttons">
+        ${viewerTitle ? html`<span class="muted small" role="status">Not an owner</span>` : nothing}
         ${walletAction ? html`<div class="flow-act">${walletAction}</div>` : nothing}
         <button class=${complete ? 'share-action good' : next ? 'share-action glint' : 'share-action'} aria-label=${paired && held ? `${label} with signatures` : label}
           data-tip=${complete ? nothing : hint} ?disabled=${!shareReady()} @click=${long ? saveSigned : () => void copyShare(false)}>
@@ -3439,6 +3440,13 @@ function signersHead(identity?: TemplateResult, statusLine?: TemplateResult) {
     </div>` : nothing}
     <div class="sync-status small" role="status">${S.merging ? busyLine('Syncing…') : html`${S.mergeAdded ? html`<span class="merge-note good">✓ ${plural(S.mergeAdded, 'signature')} added</span>` : nothing}${S.mergeNote ? html`<span class=${S.mergeError ? 'merge-note bad' : 'merge-note'}>${S.mergeNote}</span>` : nothing}`}</div>
   </div>`
+}
+
+// Only collapse the workflow once every owner list is known and every Safe still needs signatures.
+// Even a non-owner can execute a ready transaction.
+function nonOwnerWhileCollecting() {
+  return !!S.account && !S.signing && !S.executing && !S.waiting && S.rows.length > 0 &&
+    S.rows.every(r => r.svc !== 'loading' && r.owners?.length && !isOwner(r, S.account) && status(r).kind === 'collecting')
 }
 
 function progressView() {
@@ -3518,7 +3526,7 @@ function progressView() {
           data-tip=${queueable.length ? nothing : checkingGas ? 'Checking gas…' : 'Nothing can execute yet: each Safe\'s row says why'}
           @click=${() => queueExecutions(queueable)}>${S.waiting ? 'Waiting for wallet…' : `Execute${queueable.length > 1 ? ` ${queueable.length}` : ''}`}</button>`
   return html`
-  ${allExecuted ? executedView() : flow || exec ? signaturePanel(flow, exec) : html`
+  ${allExecuted ? executedView() : flow || exec ? signaturePanel({ flow, execute: exec }) : html`
     ${!S.account && mode === 'link' ? nothing : !S.account ? html`<div class="row connect-row">
       <strong class="grow">${ready ? `${ready} ready to execute` : onchain ? 'On-chain approvals' : 'Signatures'}</strong>${walletButton('card')}</div>`
     : S.signing ? html`<div class="row"><b class="grow">${working} ${Math.min(done + 1, yours.length)} of ${yours.length}</b><button @click=${() => stop()}>Pause</button></div>
@@ -3534,7 +3542,8 @@ function progressView() {
         ${manual.length ? html`<button @click=${() => copy(exportSigs())}>Copy signatures for ${manual.map(r => chainChip(r.tx.chainId))}</button>` : nothing}
       </div>${bar}`
     : undecided ? nothing
-    : html`<div class="muted">${involved ? `Nothing left for you to ${sign}` : 'Not an owner of these Safes'}</div>`}
+    : involved ? html`<div class="muted">Nothing left for you to ${sign}</div>`
+    : nonOwnerWhileCollecting() ? html`<div class="muted small" role="status">Not an owner</div>` : nothing}
     ${mode === 'link' ? signaturePanel() : nothing}`}
   ${!allExecuted && (waitText || executed || offerQueue || (!exec && S.executing)) ? html`<div class="row small execution-row">
     <div class="grow stack">
@@ -3544,7 +3553,11 @@ function progressView() {
     ${offerQueue ? html`<button ?disabled=${checkingGas} @click=${() => queueExecutions(queueable)}>Queue all executions</button>` : nothing}
     ${S.executing && !exec ? html`<button @click=${() => stop()}>Stop</button>` : nothing}
   </div>` : nothing}
-  ${!storageOk ? html`<div class="notice">This browser can't save signatures</div>` : nothing}
+  ${progressNotes(mode)}`
+}
+
+function progressNotes(mode: Signing) {
+  return html`${!storageOk ? html`<div class="notice">This browser can't save signatures</div>` : nothing}
   ${S.notice ? html`<div class="notice" role="status">${S.notice}</div>` : nothing}
   ${mode === 'link' && S.manualCopy ? html`<div class="row small"><span class="grow">Clipboard unavailable. Select and copy the text below.</span>
     <button class="ghost icon-btn" aria-label="Dismiss manual copy" @click=${() => { S.manualCopy = ''; update() }}>${icon('close')}</button></div><textarea readonly aria-label="Text to copy" .value=${S.manualCopy === 'link' ? signedUrl() : rawSignatureText(S.batch!, proofs(S.rows))} @focus=${(e: Event) => (e.target as HTMLTextAreaElement).select()} @copy=${() => { toSend(false); update() }}></textarea>` : nothing}`
@@ -3600,9 +3613,8 @@ function batchView() {
     focusAfterRender('.verify-toggle')
   }
   const own = !fullySigned() || S.rows.filter(x => status(x).kind === 'ready').length >= 2
-  return html`
-  <section class="card batch" @keydown=${escapeDetails}>
-    <div class="title-row">
+  const viewer = mode === 'link' && nonOwnerWhileCollecting()
+  const titleRow = html`<div class="title-row">
       <h1 tabindex="-1"><button class="ghost review-jump" aria-controls="calls-heading"
         aria-label=${`${title}. Review calls`} data-tip="Review calls" @click=${reviewCalls}>
         <span>${title}</span>${icon('jump')}</button></h1>
@@ -3617,7 +3629,10 @@ function batchView() {
       </div>` : nothing}
       <button class="ghost verify-toggle" aria-label="Batch details" aria-expanded=${S.showFingerprint} aria-controls="batch-verification"
         data-tip=${S.showFingerprint ? nothing : 'Batch details'} @click=${toggleDetails}>${icon('info')}</button>
-    </div>
+    </div>`
+  return html`
+  <section class=${viewer ? 'card batch viewer' : 'card batch'} @keydown=${escapeDetails}>
+    ${viewer ? signaturePanel({ viewerTitle: titleRow }) : titleRow}
     <div class="batch-meta">
       <div id="batch-verification" ?hidden=${!S.showFingerprint}>
         <span class="small muted">Batch fingerprint</span>
@@ -3631,9 +3646,10 @@ function batchView() {
       </div>
     </div>
     ${S.rejectedProofs ? html`<div class="errors" role="alert">Excluded signatures that don't match this transaction or its current owners.</div>` : nothing}
+    ${viewer ? progressNotes(mode) : nothing}
   </section>
 
-  <section class="card sticky" aria-label="Batch progress">${progressView()}</section>
+  ${viewer ? nothing : html`<section class="card sticky" aria-label="Batch progress">${progressView()}</section>`}
 
   <section class=${single ? 'card checklist single-link' : 'card checklist'}>
     ${single ? signingRow(S.rows[0], b, own, true) : html`
