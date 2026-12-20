@@ -3503,19 +3503,25 @@ function batchView() {
   const signers = mode === 'link' ? signersHead() : nothing
   const about = S.privatePage ? PROTECTED_TIP : app ? SIGNING_TEXT[mode].about : SIGNING_TEXT[mode].signer
   const url = mode === 'link' ? '' : `${base()}#${S.encoded}`
+  const title = titleFor(b.txs)
+  const details = html`<button class="ghost verify-toggle" aria-expanded=${S.showFingerprint} aria-controls="batch-verification"
+    aria-label=${compact ? 'Batch details' : nothing} data-tip=${compact && !S.showFingerprint ? 'Batch details' : nothing}
+    @click=${() => { S.showFingerprint = !S.showFingerprint; if (compact) S.showCode = false; update() }}>
+    ${compact ? icon('info') : html`${icon('fingerprint')}Verify batch${icon('down')}`}</button>`
   const fingerprintTip = 'Copy full fingerprint'
   const own = !fullySigned() || S.rows.filter(x => status(x).kind === 'ready').length >= 2
   return html`
   <section class=${compact ? 'card batch compact' : 'card batch'}>
     <div class="title-row">
-      <h1 tabindex="-1">${titleFor(b.txs)}</h1>
-      <button class="ghost text-btn review-jump" @click=${reviewCalls}>Review calls${icon('jump')}</button>
+      <h1 tabindex="-1">${compact ? html`<button class="ghost review-jump" aria-controls="calls-heading"
+        aria-label=${`${title}. Review calls`} data-tip="Review calls" @click=${reviewCalls}>
+        <span>${title}</span>${icon('jump')}</button>` : title}</h1>
+      ${compact && S.privatePage ? html`<span class="muted" role="img" aria-label="Protected by an access code">${icon('lock')}</span>` : nothing}
+      ${compact ? details : html`<button class="ghost text-btn review-jump" @click=${reviewCalls}>Review calls${icon('jump')}</button>`}
     </div>
     <div class="batch-meta">
-      <span class="method small">${compact && !S.privatePage ? nothing : how(mode, !!S.privatePage)}${app ? SIGNING_TEXT[mode].label : SIGNING_TEXT[mode].status}${compact ? nothing : info(about)}</span>
-      <button class="ghost verify-toggle" aria-expanded=${S.showFingerprint} aria-controls="batch-verification"
-        @click=${() => { S.showFingerprint = !S.showFingerprint; if (compact) S.showCode = false; update() }}>
-        ${compact ? 'Batch details' : html`${icon('fingerprint')}Verify batch`}${icon('down')}</button>
+      ${compact ? nothing : html`<span class="method small">${how(mode, !!S.privatePage)}${app ? SIGNING_TEXT[mode].label : SIGNING_TEXT[mode].status}${info(about)}</span>
+        ${details}`}
       <div id="batch-verification" ?hidden=${!S.showFingerprint}>
         <span class="small muted">Batch fingerprint</span>
         <button class="ghost fingerprint" aria-label=${`Copy full fingerprint for ${S.id}`} data-tip=${fingerprintTip}

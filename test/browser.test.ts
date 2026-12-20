@@ -1512,6 +1512,7 @@ test.skipIf(!enabled)('protected mobile batches keep the access code separate an
   expect(await p.js("return [...document.querySelectorAll('.flow-stages .step-label')].map(s => s.innerText)")).toEqual(['Connect', 'Execute'])
   expect(await p.text()).toContain('Ready to execute')
   expect(await p.text()).not.toContain('Copy access code')
+  expect(await p.js("return !!document.querySelector('.compact [aria-label=\"Protected by an access code\"]')")).toBe(true)
   await p.click('Batch details')
   expect(await p.text()).not.toMatch(/Copy signatures? only/)
   await p.click('Copy access code')

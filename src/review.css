@@ -24,8 +24,8 @@
 .batch-copy { margin-left: auto; margin-right: -8px; }
 .verify-toggle, .fingerprint { font-size: 12.5px; padding: 3px 6px; min-height: 28px; }
 .verify-toggle { gap: 5px; margin-left: -6px; }
-.verify-toggle .icon:last-child { width: 14px; transition: transform .16s; }
-.verify-toggle[aria-expanded=true] .icon:last-child { transform: rotate(180deg); }
+.batch-meta .verify-toggle .icon:last-child { width: 14px; transition: transform .16s; }
+.batch-meta .verify-toggle[aria-expanded=true] .icon:last-child { transform: rotate(180deg); }
 #batch-verification:not([hidden]) {
   order: 1; flex-basis: 100%; display: flex; align-items: center; flex-wrap: wrap; gap: 2px 10px;
   padding: 6px 10px; background: var(--soft); border: 1px solid var(--line); border-radius: var(--control);
@@ -288,9 +288,16 @@ a.count:hover { color: var(--accent); background: var(--active); }
 
   /* Join the two regions into one panel, keeping the review jump and wallet focus targets. */
   .batch.compact { gap: 0; padding-block: 0; border-bottom: 0; border-radius: var(--radius) var(--radius) 0 0; }
-  .compact .title-row, .compact .batch-meta { gap: 0 6px; justify-content: space-between; margin: 0; }
-  .compact .review-jump, .compact .verify-toggle { min-height: 42px; margin: 0; padding-inline: 0; gap: 4px; }
-  .compact .verify-toggle { margin-left: auto; font-weight: 470; }
+  .compact .title-row { min-height: 48px; flex-wrap: nowrap; gap: 4px; }
+  .compact h1 { min-width: 0; }
+  .compact .review-jump {
+    min-height: 44px; max-width: 100%; margin: 0; padding: 4px 0; border: 0; gap: 6px;
+    text-align: left; font: inherit; color: var(--fg); overflow-wrap: anywhere;
+  }
+  .compact .review-jump .icon, .compact .verify-toggle[aria-expanded=true] { color: var(--accent); }
+  .compact .verify-toggle { flex: none; width: 44px; min-height: 44px; padding: 0; margin: 0 -12px 0 0; }
+  .compact .verify-toggle .icon { width: 18px; height: 18px; }
+  .compact .batch-meta { margin: 0; }
   .compact #batch-verification:not([hidden]) { padding: 10px; margin-bottom: 10px; }
   .compact #batch-verification p { margin-top: 5px; }
   .compact #batch-verification button { min-height: 40px; }
@@ -384,7 +391,7 @@ a.count:hover { color: var(--accent); background: var(--active); }
 
 @media (max-width: 360px) {
   .compact h1 { font-size: 15px; }
-  .compact .review-jump, .compact .verify-toggle, .compact .method, .flow-stages { font-size: 12px; gap: 3px; }
+  .flow-stages { font-size: 12px; gap: 3px; }
   .flow-stages li { gap: 5px; }
   .flow-buttons { gap: 6px; }
   .flow-buttons .flow-act > button, .flow-buttons .wallet > .connect, .signature-copy .share-action { font-size: 12px; }
