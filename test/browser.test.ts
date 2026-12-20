@@ -587,6 +587,8 @@ test.skipIf(!enabled)('owner calls use the common verified ABI review and group 
   // Two contracts on ONE, plus its proxy resolution; one missing contract on TWO. Five Safes, still one request each.
   expect(requests.map(askedFor).sort()).toEqual([`${ONE} ${safe} abi,compilation.name`, `${ONE} ${safe} proxyResolution`, `${ONE} ${implementation} abi,compilation.name`, `${TWO} ${safe} abi,compilation.name`].sort())
   expectPrivate(requests, [first.slice(2, 10), first.slice(10), second.slice(10), safeTxHash(txs[0]).slice(2)])
+  await p.js("document.querySelector('.checklist .nonce').click()")
+  expect(await p.js("return !!document.querySelector('tr.details, .transaction-toggle')")).toBe(false)
   await p.js("document.querySelector('button[aria-label^=\"Details for\"]').click()")
   const detail = await p.js("return document.querySelector('tr.details').innerText")
   for (const value of ['swapOwner', 'prevOwner', A0.address, A1.address, EXECUTOR.address, implementation.slice(0, 6), 'View verified source']) expect(detail).toContain(value)
@@ -631,10 +633,13 @@ test.skipIf(!enabled)('review labels a checked MultiSendCallOnly and only explai
     document.querySelectorAll('.owner-start').length, document.querySelectorAll('.fn').length,
     !!document.querySelector('#transaction-fields .steps, .checklist .disclose'),
     document.querySelector('#transaction-fields .kv').innerText.includes('MultiSendCallOnly'),
-    document.querySelector('#transaction-fields .payload .mono').textContent,
+    document.querySelector('#transaction-fields .transaction-data .unknown-bytes').textContent,
   ]`)).toEqual([2, 4, false, true, tx.data])
+  expect(await p.js("return document.querySelector('#transaction-fields').innerText")).not.toContain(tx.data)
   await p.click('Copy data')
   expect(await p.copied()).toBe(tx.data)
+  await p.js("document.querySelector('.transaction-data .bytes-toggle').click()")
+  expect(await p.js("return document.querySelector('#transaction-fields').innerText")).toContain(tx.data)
   await checkNoOverflow(p)
   await p.js('window.wrongRuntime = true')
   await refreshRow(p, ONE)
@@ -643,6 +648,38 @@ test.skipIf(!enabled)('review labels a checked MultiSendCallOnly and only explai
   expect(await p.js("return document.querySelector('#transaction-fields .kv').innerText")).not.toContain('MultiSendCallOnly')
   await leave(p)
 }, 45_000)
+
+test.skipIf(!enabled)('one on-chain transaction keeps its nonce passive and lines up address arguments and targets on phones', async () => {
+  const abi = parseAbi(['function setController(address _controller)'])
+  const data = encodeFunctionData({ abi, functionName: 'setController', args: [A0.address] })
+  const tx: Tx = { ...await noop(ONE), operation: 1, to: '0x40A2aCCbd92BCA938b02010E17A5b8929b49130D',
+    data: packMultiSend([A1, A4].map(a => ({ to: a.address, data, value: 0n }))) }
+  const p = await chrome.page()
+  await fakeSourcify(p, (chainId, address) => ({ body: { chainId, address, runtimeMatch: 'exact_match', abi } }))
+  await p.go(`${app}#${await encodeBatch({ ...signingFixture(tx), signing: 'onchain' })}`)
+  await p.until("document.querySelectorAll('.calls .verified').length === 2", 'two verified calls')
+  await p.js("document.querySelector('.checklist .nonce').click()")
+  expect(await p.js("return !!document.querySelector('.checklist .disclose, .checklist .details, #transaction-fields .kv')")).toBe(false)
+  for (const width of [320, 390, 680]) {
+    await p.cdp('Emulation.setDeviceMetricsOverride', { width, height: 800, deviceScaleFactor: 1, mobile: false })
+    await p.until("document.querySelectorAll('.calls .args').length === 2", 'mobile arguments')
+    const aligned = await p.js(`
+      await document.fonts.ready
+      const box = (el, sel) => el.querySelector(sel).getBoundingClientRect()
+      return [...document.querySelectorAll('.calls .call')].every(el =>
+        Math.abs(box(el, '.args .tap').left - box(el, '.on .tap').left) < 1 &&
+        box(el, '.verified').bottom <= box(el, '.args').top + 1) &&
+        [...document.querySelectorAll('.review-calls .seg')].every(b => {
+          const r = document.createRange(); r.selectNodeContents(b); return r.getClientRects().length === 1
+        })
+    `)
+    expect({ width, aligned }).toEqual({ width, aligned: true })
+  }
+  await p.click('Transaction details')
+  expect(await p.js("return document.querySelector('#transaction-fields').innerText")).toContain('Approved by')
+  expect(await p.js("return document.querySelectorAll('.fn').length")).toBe(2)
+  await leave(p)
+}, 30_000)
 
 test.skipIf(!enabled)('access-code links use cached ABIs before consent and evict the oldest entries after opt-in', async () => {
   const p = await chrome.page(), abi = parseAbi(['function run(uint256 amount)'])
@@ -1563,7 +1600,7 @@ test.skipIf(!enabled)('nested review opens in order, folds to a warning count, a
   await page.click('Decoded')
   await page.click('Transaction details')
   expect(await page.js("return document.querySelectorAll('.review-calls .fn').length")).toBe(4)
-  expect(await page.js("return document.querySelector('#transaction-fields .payload .mono').textContent")).toBe(data)
+  expect(await page.js("return document.querySelector('#transaction-fields .transaction-data .unknown-bytes').textContent")).toBe(data)
   expect(await page.js("return !!document.querySelector('.steps, .origin')")).toBe(false)
   // Each check belongs to a single call, even through two wrappers at the same address.
   for (const [name, bytes] of [['multicall, call 1', data], ['multicall, call 1.1', wrap([controller, unknown])],

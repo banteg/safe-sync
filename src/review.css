@@ -74,6 +74,7 @@ button.verified .icon { width: 12px; height: 12px; color: var(--muted); }
 button.verified:hover:enabled, button.verified[aria-expanded=true] { color: var(--accent); background: var(--active); }
 .call-verification { margin: 5px 0; padding: 8px 10px; background: var(--card); border-left: 2px solid var(--selected); }
 .call-verification .origin { font-family: var(--sans); letter-spacing: 0; }
+.call-verification .source .grow { flex: 1 0 auto; white-space: nowrap; }
 .call-verification .source pre { background: var(--soft); }
 .inner-calls { margin: 6px 0 2px 7px; padding-left: 10px; border-left: 1px solid var(--edge); }
 .inner-calls .n { border-color: transparent; }
@@ -120,8 +121,12 @@ button.verified:hover:enabled, button.verified[aria-expanded=true] { color: var(
 .args dt { color: var(--muted); font-family: var(--mono); }
 .args dd { min-width: 0; margin: 0; }
 .args .tap { font-size: inherit; }
+.card.review-calls :is(.args, .call > .on) .tap,
+.card.review-calls .call-sources .tap:not(:only-child) { min-height: 24px; align-content: start; }
 .args .owner-start { display: inline-block; font-size: 12px; }
-.args .unknown-bytes { max-height: 7.75em; padding: 4px 7px; background: var(--card); border: 1px solid var(--line); border-radius: var(--control); }
+.args .unknown-bytes, .transaction-data .unknown-bytes { max-height: calc(7.75em + 10px); line-height: 1.55; padding: 4px 7px; background: var(--card); border: 1px solid var(--line); border-radius: var(--control); }
+.transaction-data .unknown-bytes { background: var(--soft); }
+.transaction-data .bytes-toggle { min-height: 24px; color: var(--fg); }
 .args .small { font-size: 12px; }
 @media (max-width: 600px) {
   /* Use normal flow for the stacked labels. WebKit can overlap baseline-aligned grid
@@ -129,6 +134,7 @@ button.verified:hover:enabled, button.verified[aria-expanded=true] { color: var(
   .args { display: block; padding-left: 8px; }
   .args dd + dt { margin-top: 4px; }
   .args dt, .review-calls .args .tap, .delegate { font-size: 12px; }
+  .call-verification .source select { max-width: 100%; width: 100%; }
 }
 .origin, .steps .small { font-size: 12.5px; }
 .origin { margin-block: 5px 2px; color: var(--muted); }
@@ -139,10 +145,8 @@ button.verified:hover:enabled, button.verified[aria-expanded=true] { color: var(
 .kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: baseline; gap: 7px 22px; font-size: 13px; }
 .kv > span:nth-child(odd) { color: var(--muted); font-size: 12.5px; font-weight: 510; }
 .actions-detail + .kv { margin-top: 12px; border-top: 1px solid var(--line); padding-top: 12px; }
-.payload { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 6px; }
-.payload .wrap { min-width: 0; max-width: calc(100% - 42px); max-height: 8em; overflow: auto; }
 .transaction-details { min-width: 0; }
-.transaction-details:has([hidden]) { margin-bottom: -6px; }
+.transaction-details:has(.transaction-toggle[aria-expanded=false]) { margin-bottom: -6px; }
 .transaction-toggle { margin-left: -6px; padding: 4px 5px; min-height: 30px; font-size: 12.5px; }
 .transaction-toggle[aria-expanded=true] { color: var(--fg); }
 #transaction-fields { margin-top: 6px; border-top: 1px solid var(--line); padding-top: var(--gap); }
@@ -171,6 +175,7 @@ table.transactions { table-layout: fixed; }
 }
 .safe-cell .label { max-width: 100%; }
 .nonce, .pick-nonce { font: 460 12px/1.48 var(--mono); min-width: 0; max-width: 100%; }
+.checklist .nonce-cell { cursor: text; }
 .retry { min-height: 26px; padding: 0 5px; }
 .queue-bar { padding: 7px 10px; border: 1px solid var(--line); border-radius: var(--control); font-size: 13px; }
 .queue-bar .grow { flex: 1 1 210px; }
@@ -351,6 +356,12 @@ a.count:hover { color: var(--accent); background: var(--active); }
   .change { padding: 8px; }
   .call, .call .tap { font-size: 12.5px; }
   .review-calls { --number-width: 22px; --call-gap: 8px; }
+  /* Align the argument and destination while leaving space for both halves of an address. */
+  .card.review-calls .call > .on, .card.review-calls .args:has(> dt:only-of-type + dd > .tap) {
+    display: grid; grid-template-columns: clamp(5ch, 100% - 23ch, 12ch) minmax(0, 1fr); gap: 0 6px;
+    padding: 0; margin: 0; border: 0; align-items: start; font-size: 12px;
+  }
+  .card.review-calls .call > .on .tap, .card.review-calls .args:has(> dt:only-of-type) .tap { font-size: 12px; vertical-align: top; }
   .inner-calls { margin-left: 4px; padding-left: 4px; }
   .batch .title-row { min-height: 48px; flex-wrap: wrap; }
   .batch .review-jump { min-height: 44px; }
@@ -435,6 +446,7 @@ a.count:hover { color: var(--accent); background: var(--active); }
 }
 @media (pointer: coarse) {
   button.verified { min-width: 36px; min-height: 34px; }
+  .transaction-data .bytes-toggle { min-height: 36px; }
   .transaction-toggle { min-height: 44px; }
   .fingerprint { min-height: 34px; }
   .transactions button.exec, .pick-nonce { min-height: 34px; }

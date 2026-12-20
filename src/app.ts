@@ -166,7 +166,7 @@ function applyAppearance() {
 }
 applyAppearance()
 dark.addEventListener('change', applyAppearance)
-// The paired Execute and Share buttons use shorter labels on phones.
+// Phones use shorter action labels and stack long call arguments below the function name.
 narrow.addEventListener('change', () => {
   if (S.mode !== 'batch' || S.settingsOpen) return
   update()
@@ -2323,6 +2323,13 @@ function toggleDisclosure(e: Event) {
   const button = e.currentTarget as HTMLButtonElement
   button.setAttribute('aria-expanded', String(button.getAttribute('aria-expanded') !== 'true'))
 }
+function byteDisclosure(data: string, kind: 'argument' | 'transaction', open = false) {
+  const count = (data.length - 2) / 2, transaction = kind === 'transaction'
+  return keyed(data, html`<span class=${transaction ? 'transaction-data' : 'argument-bytes'}>
+    <button class="fold bytes-toggle" aria-expanded=${open} @click=${toggleDisclosure}>${count === 1 ? '1 byte' : `${count.toLocaleString('en-US')} bytes`}${icon('next')}</button>${copyButton(data, transaction ? 'Copy data' : 'Copy bytes')}
+    <span class="unknown-bytes mono wrap" tabindex="0" role="group" aria-label=${transaction ? 'Transaction data' : 'Argument bytes'}>${data}</span>
+  </span>`)
+}
 type ArgCtx = { safe: string; labels: Record<string, string>; full?: boolean; showBytes?: boolean }
 /** An argument's exact value, by its ABI type: arrays and tuples keep their structure, integers stay exact. */
 function argView(p: AbiParameter, v: unknown, c: ArgCtx): unknown {
@@ -2341,11 +2348,7 @@ function argView(p: AbiParameter, v: unknown, c: ArgCtx): unknown {
     return c.full ? html`<span class="addr"><span class="mono wrap">${fullAddress(s)}</span>${copyButton(s)}</span>${c.labels[s.toLowerCase()] ? html` <span class="label">(${c.labels[s.toLowerCase()]})</span>` : nothing}` : tapAddr(s, c.labels)
   }
   if (p.type === 'string') return html`<bdi class="mono wrap">${JSON.stringify(s).replace(/[\p{Cf}\p{Zl}\p{Zp}]/gu, c => `\\u{${c.codePointAt(0)!.toString(16)}}`)}</bdi>`
-  if (p.type === 'bytes' && s.length > 66 && !c.full) {
-    const count = ((s.length - 2) / 2).toLocaleString('en-US')
-    return keyed(s, html`<span class="argument-bytes"><button class="fold bytes-toggle" aria-expanded=${!!c.showBytes} @click=${toggleDisclosure}>${count} bytes${icon('next')}</button>${copyButton(s, 'Copy bytes')}
-      <span class="unknown-bytes mono wrap" tabindex="0" role="group" aria-label="Argument bytes">${s}</span></span>`)
-  }
+  if (p.type === 'bytes' && s.length > 66 && !c.full) return byteDisclosure(s, 'argument', c.showBytes)
   return html`<span class="mono wrap">${s}</span>`
 }
 
@@ -2421,7 +2424,8 @@ function callSummary(s: Step, labels: Record<string, string>, safe: Address, mar
   if (S.raw) return html`${operation}<span class="wrap">${s.data}</span>${copyButton(s.data, 'Copy calldata')}${value}`
   const c: ArgCtx = { safe, labels, showBytes: !!s.nestedError }
   const [arg] = s.args
-  const expanded = s.args.length > 1 || !s.nested && arg && (arg.param.type.includes('[') || arg.param.type === 'tuple'
+  const stacked = S.mode === 'batch' && narrow.matches && arg?.param.type === 'address'
+  const expanded = s.args.length > 1 || !s.nested && arg && (stacked || arg.param.type.includes('[') || arg.param.type === 'tuple'
     || typeof arg.value === 'string' && arg.value.length > 66)
   const call = s.raw
     ? html`${decoding(s) ? busyLine(s.op === 1 ? 'Decoding delegatecall…' : 'Decoding…')
@@ -2447,7 +2451,7 @@ function callList(list: Step[], txs: Tx[], labels: Record<string, string>, share
       <div class="call">
         <div class="call-line">${callSummary(s, labels, txs[0].safe, mark)}
           ${s.look?.state === 'error' ? html`<button class="ghost" @click=${() => txs.forEach(tx => void retryLookup(s, tx))}>Retry lookup</button>` : nothing}</div>
-        ${sharedTarget ? nothing : html`<div class="on"><span class="muted">on</span> ${callTarget(s, labels)}</div>`}
+        ${sharedTarget ? nothing : html`<div class="on"><span class="muted">on</span> <span>${callTarget(s, labels)}</span></div>`}
         ${details}
         ${!S.raw && s.nested ? callList(s.nested.calls, txs, labels, s.fn === 'multicall', path + '.') : nothing}
       </div>
@@ -2480,7 +2484,7 @@ function reviewView(txs: Tx[], labels: Record<string, string>, footer?: Template
   const checked = S.mode === 'batch' ? S.rows.filter(r => r.tx.operation === 1 && r.owners).map(r => r.tx) : txs.filter(tx => tx.operation === 1)
   const inspected = S.mode === 'batch' && S.rows[0]?.inspectedCall
   const source = inspected ? S.viewing : null
-  const calls = guard([labelSource, S.mode, S.raw, inspected, source, source?.state, source?.pick, ...S.toggledCalls, ...reviewed, ...checked],
+  const calls = guard([labelSource, S.mode, S.raw, narrow.matches, inspected, source, source?.state, source?.pick, ...S.toggledCalls, ...reviewed, ...checked],
     () => reviewContent(txs, labels, reviewed, new Set(checked)))
   return html`<section class=${S.mode === 'batch' ? 'card review-calls' : 'review-calls'} aria-labelledby="calls-heading">
     ${calls}
@@ -3775,8 +3779,8 @@ function signingRecord(r: Row, b: Batch, own: boolean, compact: boolean) {
       <span>safeTxHash</span>${copyable(r.hash, 'Copy safeTxHash')}
       <span>Domain hash</span>${copyable(domainHash(r.tx), 'Copy domain hash')}
       <span>Message hash</span>${copyable(messageHash(r.tx), 'Copy message hash')}
-      <span>Data</span><span class="payload">
-        <span class="mono wrap" tabindex=${r.tx.data.length > 130 ? '0' : nothing}>${r.tx.data}</span>${copyButton(r.tx.data, 'Copy data')}
+      <span>Data</span><span>
+        ${r.tx.data === '0x' ? html`<span class="mono">0x</span>${copyButton('0x', 'Copy data')}` : byteDisclosure(r.tx.data, 'transaction')}
         ${app ? html`<a class="nowrap" href=${`https://safe.eth.sh/calldata-decoder?calldata=${encodeURIComponent(r.tx.data)}`} target="_blank" rel="noopener noreferrer" title="Decode in ETH.sh">View on ETH.sh ↗</a>` : nothing}
       </span>
       ${compact ? nothing /* the card's head lists them */ : html`<span>${mode === 'onchain' ? 'Approved by' : 'Signed by'}</span><span class="signers">${!validSigs(r).length ? '—' : validSigs(r).map(x => html`<span class="signer">${tapAddr(x.owner, b.labels, 'signer')}${r.svc === 'ok' && !x.posted ? html` <span class="warn">not uploaded</span>` : nothing}</span>`)}</span>`}
@@ -3803,7 +3807,7 @@ function signingRecord(r: Row, b: Batch, own: boolean, compact: boolean) {
     <td class="ico-cell">${rowIcon(r, st)}</td>
     <td>${network}</td>
     <td class="safe-cell">${safe}</td>
-    <td class="nonce-cell">${nonce}</td>
+    <td class="nonce-cell" @click=${(e: Event) => e.stopPropagation()}>${nonce}</td>
     <td class="grow-cell">${state}</td>
     <td class="row-actions">${reread}${multiple ? disclose(!!r.open, `Details for ${chainName(r.tx.chainId)}`, toggle) : nothing}</td>
   </tr>
