@@ -278,6 +278,8 @@ button:disabled:has(.spin) { opacity: .8; cursor: progress; }
 .tip[data-side=below]::after { top: -5px; transform: translateX(-50%) rotate(225deg); }
 
 /* Wallet popover */
+.wallet-backdrop { position: fixed; inset: 0; z-index: 10; }
+.wallet-backdrop + header { position: relative; z-index: 20; }
 .wallet { position: relative; display: inline-flex; }
 .topbar .wallet { flex: none; }
 .wallet .account { font-weight: 500; padding: 4px 8px; gap: 6px; }

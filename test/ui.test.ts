@@ -602,8 +602,12 @@ ui('Desktop signing keeps one wallet, aligned actions, and one expandable tally 
   await check(['Sign', 'Copy link'])
   await click(p, 'header .account')
   expect(await p.js("return document.activeElement.matches('.copy-account')")).toBe(true)
+  expect(await p.js("return document.querySelector('main').inert")).toBe(true)
   await keys(p, 'Escape', 27)
   expect(await p.js("return document.activeElement.matches('header .account')")).toBe(true)
+  await click(p, 'header .account')
+  await keys(p, 'Tab', 9)
+  expect(await p.js("return !document.querySelector('main').inert && document.activeElement.matches('.review-jump')")).toBe(true)
   await p.click('Sign transaction')
   await p.until(p.button('Copy signed link'), 'the link with a new signature')
   await check(['Copy signed link'])
@@ -633,6 +637,16 @@ ui('Desktop signing keeps one wallet, aligned actions, and one expandable tally 
         address.textContent === '${ACCOUNTS[1].address}' && address.clientHeight <= 2 * parseFloat(getComputedStyle(address).lineHeight) + 1
     `)).toBe(true)
   }
+  // A real outside click dismisses the menu without activating the control beneath the pointer.
+  const point = await p.js(`
+    const r = document.querySelector('.signer-toggle').getBoundingClientRect()
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 }
+  `)
+  for (const type of ['mousePressed', 'mouseReleased']) {
+    await p.cdp('Input.dispatchMouseEvent', { type, ...point, button: 'left', clickCount: 1 })
+  }
+  expect(await p.js("return !document.querySelector('.menu') && !document.querySelector('#signers').hidden")).toBe(true)
+  await click(p, 'header .account')
   await p.click('Disconnect')
   expect(await p.js("return document.activeElement.matches('.workflow .connect') && !document.querySelector('header .wallet, .menu')")).toBe(true)
   expect(await p.js('return location.href')).toBe(signed)

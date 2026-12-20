@@ -1720,6 +1720,8 @@ test.skipIf(!enabled)('a full Telegram message fits all 42 approvals, one more c
   expect(await signaturesFor(b, readFile(fileText(text)))).toEqual(await signaturesFor(b, { sigs: indexed }))
   await receiver.go(text)
   await receiver.until("document.querySelector('.signature-counts')?.textContent === '3 signers' && document.querySelectorAll('.count.full').length === 14", 'all approvals recovered')
+  // A background tab can defer the media-query change until it becomes visible.
+  await sender.cdp('Page.bringToFront')
   await sender.go(url(MAX_MESSAGE + 1))
   await sender.until(`document.querySelector('button[aria-label="Save signed file"]:not(:disabled)')`, 'the oversized file')
   expect(await sender.js(`return !!document.querySelector('button[aria-label="Copy signed link"]')`)).toBe(false)
@@ -1927,6 +1929,10 @@ test.skipIf(!enabled)('a forwarded link counts only signatures over these exact 
   const signed = `${app}#${encoded}.${encodeSigs(b, [different, correct])}`
   await p.go(signed)
   await p.until("document.querySelector('.signer-toggle')?.innerText.startsWith('1 of ')", 'one verified signature')
+  expect(await p.js(`const toggle = document.querySelector('.signer-toggle')
+    toggle.focus()
+    toggle.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }))
+    return !!document.querySelector('.tip.on, .signer-toggle[title]')`)).toBe(false)
   await p.js("document.querySelector('.signer-toggle').click()")
   await p.until("document.querySelector('.batch [role=alert]') && document.querySelector('.signer')", 'an invalid proof explained')
   expect(await p.text()).toContain('Excluded signatures')

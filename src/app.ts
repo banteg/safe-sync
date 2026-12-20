@@ -1823,8 +1823,9 @@ document.addEventListener('click', dismissMenu)
 document.addEventListener('focusin', dismissMenu)
 document.addEventListener('keydown', e => {
   if (!S.menu) return
-  if (e.key === 'Escape') {
-    e.preventDefault()
+  if (e.key === 'Escape' || e.key === 'Tab') {
+    // Escape returns to the trigger. Tab continues from it in the usual direction.
+    if (e.key === 'Escape') e.preventDefault()
     closeMenu()
   } else if (['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) {
     const items = [...document.querySelectorAll<HTMLElement>('.menu [role=menuitem]')]
@@ -3418,7 +3419,6 @@ function signersHead(identity?: TemplateResult, statusLine?: TemplateResult) {
       <div class="signed-head">
         <span class="signature-counts" aria-live="polite">${by.size
           ? html`<button class="ghost signer-toggle" aria-expanded=${expanded} aria-controls="signers"
-            data-tip="Each signature matches the exact transaction and a current owner of that Safe."
             @click=${() => { S.showSigners = !S.showSigners; update() }}>${count}${icon('down')}</button>`
           : count}</span>
         <button class=${adding ? 'ghost tool on' : 'ghost tool'} aria-expanded=${adding} aria-label=${addLabel}
@@ -4021,17 +4021,21 @@ function view(): TemplateResult {
   const batch = !S.settingsOpen && S.mode === 'batch' && S.batch
   const proposal = !S.settingsOpen && S.mode === 'proposers' && S.pSafes.length ? proposerAction() : nothing
   const inPanel = proposal === 'connect' || !S.account && batch && S.rows.some(r => status(r).kind !== 'executed')
+  const headerWallet = !inPanel && (S.mode !== 'batch' || !!S.batch)
+  // Tapping the page dismisses the menu without activating a partially covered action.
+  const headerMenuOpen = headerWallet && S.menu === 'header'
   const settings = S.settingsOpen ? nothing : html`<button class="ghost icon-btn" aria-label="Settings" data-tip="Settings" @click=${openSettings}>${icon('settings')}</button>`
   return html`
+  ${headerMenuOpen ? html`<div class="wallet-backdrop" aria-hidden="true" @click=${closeMenu}></div>` : nothing}
   <header><div class="topbar">
     <a class="brand" aria-label="Safe Sync" href=${location.pathname + location.search} @click=${home}><img src=${markUrl} width="34" height="34" alt=""><span>Safe Sync</span></a>
     <span class="grow"></span>
     ${settings}
-    ${(S.mode === 'batch' && !S.batch) || inPanel ? nothing : walletButton()}
+    ${headerWallet ? walletButton() : nothing}
   </div></header>
   ${S.walletError ? html`<div class="wallet-error" role="alert">${icon('alert')}<span class="grow">${S.walletError}</span>
     <button class="ghost icon-btn" aria-label="Dismiss wallet error" @click=${() => { S.walletError = ''; update() }}>${icon('close')}</button></div>` : nothing}
-  <main class=${wide ? 'wide' : welcome ? 'start' : ''}>
+  <main class=${wide ? 'wide' : welcome ? 'start' : ''} ?inert=${headerMenuOpen}>
     ${S.settingsOpen ? settingsView() : S.mode === 'batch' ? batchView() : S.mode === 'proposers' ? html`${stageBar(2, true)}${proposersView(proposal)}` : composeView()}
   </main>
   ${S.dropping ? html`<div class="drop-over" aria-hidden="true"><span>${icon('upload')}${inBuilder() ? 'Drop JSON or a batch file' : 'Drop to open'}</span></div>` : nothing}`
