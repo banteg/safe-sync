@@ -3221,23 +3221,18 @@ type Flow = { connect: StepAt; sign: StepAt; share: StepAt; signing: unknown; un
 type ExecFlow = { connect: StepAt; execute: StepAt; action: unknown }
 type FlowStep = { name: 'Connect' | 'Sign' | 'Share' | 'Execute'; state: StepAt; action: unknown }
 
-const flowButtons = (action: unknown, tools: TemplateResult) => html`<div class="flow-buttons">
-  ${action ? html`<div class="flow-act">${action}</div>` : nothing}
-  ${tools}
-</div>`
-
-// Use the same steps and actions at every width. On a phone, keep just the next
-// action beside the complete link. A recipient can forward it without a wallet.
-function workflow(steps: FlowStep[], tools: TemplateResult, long: boolean) {
+// On a phone the controls sit together below the steps. Wider screens keep
+// each step's action under its label.
+function workflow(steps: FlowStep[], controls: TemplateResult, long: boolean) {
+  if (!steps.length) return controls
   const execute = steps.length === 2
   if (narrow.matches) {
-    const active = steps.find(s => s.state === 'now' && s.name !== 'Share')
     return html`<ol aria-label="Progress" class="flow-stages">
       ${steps.map((s, i) => html`<li class=${s.state} aria-current=${s.state === 'now' ? 'step' : nothing}>
         ${stepMark(i + 1, s.state)}<span class="step-label">${s.name}</span>${s.state === 'done' ? html`<span class="sr-only"> complete</span>` : nothing}
       </li>`)}
     </ol>
-    ${flowButtons(active?.action, tools)}`
+    ${controls}`
   }
   return html`<div class=${execute ? 'flow exec-flow' : 'flow'}>
     ${steps.map((s, i) => html`<div class=${`flow-step ${s.name === 'Share' ? 'share-step ' : ''}${s.state}`}>
@@ -3247,7 +3242,7 @@ function workflow(steps: FlowStep[], tools: TemplateResult, long: boolean) {
       </div>
       <div class="flow-act">${s.action}</div>
     </div>`)}
-    ${execute ? html`<div class="flow-tools">${tools}</div>` : nothing}
+    ${execute ? html`<div class="flow-tools">${controls}</div>` : nothing}
   </div>`
 }
 
@@ -3261,31 +3256,43 @@ function signaturesOnly(held: number) {
 }
 
 function signaturePanel(needsSignature: boolean, flow?: Flow, exec?: ExecFlow) {
+  const phone = narrow.matches
+  const steps: FlowStep[] = [], connect = flow?.connect ?? exec?.connect
+  if (connect) steps.push({ name: 'Connect', state: connect, action: walletButton('card', phone) })
+  if (flow) steps.push({ name: 'Sign', state: flow.sign, action: flow.signing })
+  if (exec) steps.push({ name: 'Execute', state: exec.execute, action: exec.action })
+
+  // A recipient can forward the whole link without a wallet. Keep labels short
+  // beside a wallet action, then spell out what to share once signing is done.
+  const walletAction = phone && (steps.length ? steps.find(s => s.state === 'now')?.action : !S.account && walletButton('card', true))
   const held = heldSignatures(), long = S.urlReady && S.urlLength > MAX_MESSAGE
-  const label = long ? (held ? 'Save signed file' : 'Save as file') : (held ? 'Copy signed link' : 'Copy link')
-  const confirmation = long ? (held ? 'Signed file saved' : 'File saved') : (held ? 'Signed link copied' : 'Link copied')
+  const [shortLabel, shortFeedback] = long ? ['Save file', 'File saved'] : ['Copy link', 'Link copied']
+  const label = walletAction ? shortLabel : long ? (held ? 'Save signed file' : 'Save as file') : (held ? 'Copy signed link' : 'Copy link')
+  const confirmation = !held ? shortFeedback : long ? 'Signed file saved' : 'Signed link copied'
+  const feedback = walletAction ? shortFeedback : confirmation
   const complete = S.shareCopied === (long ? 'file' : 'link')
   const hint = long ? LONG_TIP : S.bar === 'behind' ? "Copy here to include everything. The address bar can't hold this batch." : nothing
   const more = S.menu === 'share'
   const next = exec ? false : flow ? flow.share === 'now' : !!S.account && !needsSignature && held > 0
   const tools = html`<div class="signature-copy">
-    <button class=${complete ? 'share-action good' : next ? 'share-action glint' : 'share-action'} aria-label=${label}
+    <button class=${complete ? 'share-action good' : next ? 'share-action glint' : 'share-action'} aria-label=${walletAction && held ? `${label} with signatures` : label}
       data-tip=${complete ? nothing : hint} ?disabled=${!shareReady()} @click=${long ? saveSigned : () => void copyShare(false)}>
-      ${icon(complete ? 'check' : long ? 'download' : 'link')}<span data-alt=${complete ? label : confirmation}>${complete ? confirmation : label}</span>
+      ${icon(complete ? 'check' : long ? 'download' : 'link')}<span data-alt=${complete ? label : feedback}>${complete ? feedback : label}</span>
     </button>
-    ${!narrow.matches && held && !S.privatePage ? html`<span class="share-more" data-menu="share">
+    ${!phone && held && !S.privatePage ? html`<span class="share-more" data-menu="share">
       <button class="ghost tool" aria-label="More sharing options" data-tip=${more ? nothing : 'More sharing options'}
         aria-haspopup="menu" aria-expanded=${more} @click=${() => toggleMenu('share')}>${icon('more')}</button>
       ${more ? html`<span class="menu" role="menu" aria-label="More sharing options">${signaturesOnly(held)}</span>` : nothing}
     </span>` : nothing}
   </div>`
-  const steps: FlowStep[] = [], connect = flow?.connect ?? exec?.connect
-  if (connect) steps.push({ name: 'Connect', state: connect, action: walletButton('card') })
-  if (flow) steps.push({ name: 'Sign', state: flow.sign, action: flow.signing }, { name: 'Share', state: flow.share, action: tools })
-  if (exec) steps.push({ name: 'Execute', state: exec.execute, action: exec.action })
+  if (flow) steps.push({ name: 'Share', state: flow.share, action: tools })
+  const controls = phone ? html`<div class="flow-buttons">
+    ${walletAction ? html`<div class="flow-act">${walletAction}</div>` : nothing}
+    ${tools}
+  </div>` : tools
   return html`<div class="signature-panel">
     ${S.privatePage?.error ? html`<div class="errors" role="alert">Could not encrypt the updated link. Keep this tab open. <button @click=${syncUrl}>Try again</button></div>` : nothing}
-    ${steps.length ? workflow(steps, tools, long) : narrow.matches && !S.account ? flowButtons(walletButton('card'), tools) : tools}
+    ${workflow(steps, controls, long)}
     ${flow?.under}
     <span class=${S.shareCopied === 'signature' ? 'small good' : 'sr-only'} role="status">${complete ? confirmation : S.shareCopied === 'signature' ? 'Signature data copied' : ''}</span>
     ${S.rows.some(r => r.unsaved && Object.keys(r.sigs).length) ? html`<span class="small warn">Storage unavailable. ${long ? 'Save the file' : 'Copy the link'} before closing.</span>` : nothing}
@@ -3362,7 +3369,7 @@ function progressView() {
   const progress = [signs.length && `${signedWord} ${signed} of ${signs.length}`, proposals.length && `proposed ${proposed} of ${proposals.length}`].filter(Boolean).join(', ')
   const working = both ? 'Signing and proposing' : proposals.length ? 'Proposing' : signing
   const finished = both ? `Signed ${signs.length}, proposed ${proposals.length}` : `${proposals.length ? 'Proposed' : signedWord.replace(/^./, c => c.toUpperCase())} all ${yours.length}`
-  const signLabel = narrow.matches && S.rows.length === 1 ? 'Sign transaction' : action
+  const singleSign = narrow.matches && S.rows.length === 1 && !S.waiting
   const confirming = S.rows.filter(approving).length
   const involved = !!S.account && S.rows.some(r => isOwner(r, S.account) || isDelegate(r, S.account!))
   const reading = S.rows.filter(loadingRow).length, read = S.rows.length - reading
@@ -3407,7 +3414,8 @@ function progressView() {
     share: !yours.length || remaining ? 'todo' : owed() ? 'now' : 'done',
     signing: !S.account || undecided ? html`<button disabled>Sign</button>`
       : S.signing ? html`<b>${working} ${Math.min(done + 1, yours.length)} of ${yours.length}</b><button @click=${() => stop()}>Pause</button>`
-      : remaining ? html`<button class="glint" @click=${signAll} ?disabled=${busy}>${icon('signature')}${S.waiting ? 'Waiting for wallet…' : signLabel}</button>${done ? html`<span class="muted small">You ${progress}</span>` : nothing}`
+      : remaining ? html`<button class="glint" aria-label=${singleSign ? 'Sign transaction' : nothing} @click=${signAll} ?disabled=${busy}>
+        ${icon('signature')}${S.waiting ? 'Waiting for wallet…' : singleSign ? 'Sign' : action}</button>${done ? html`<span class="muted small">You ${progress}</span>` : nothing}`
       : html`<span class="done-msg">${finished}</span>`,
     under: !S.account ? nothing : S.signing ? html`${bar}${signingNow}`
       : narrow.matches && done > 1 && !remaining ? html`<span class="small muted" role="status">${finished}</span>` : bar,
@@ -3867,14 +3875,15 @@ function walletMenu() {
 }
 
 /** The same trigger in the header and at the point of signing. */
-function walletButton(at: WalletAt = 'header') {
+function walletButton(at: WalletAt = 'header', compact = false) {
   const open = S.menu === at, choose = S.wallets.length > 1
   return html`<span class=${at === 'card' ? 'wallet in-card' : 'wallet'} data-menu=${at}>
     ${S.account
       ? html`<button class="account" aria-haspopup="menu" aria-expanded=${open} @click=${() => toggleMenu(at)}>
           ${avatar(S.account)}<span class="mono">${short(S.account)}</span>${icon('down')}</button>`
       : html`<button class=${at === 'header' ? 'connect' : 'glint connect'} aria-haspopup=${choose ? 'menu' : nothing} aria-expanded=${choose || open ? open : nothing} ?disabled=${S.connecting}
-          @click=${() => connect(undefined, at)}>${S.connecting ? html`<i class="spin"></i>Connecting…` : html`${icon('wallet')}Connect wallet`}</button>`}
+          aria-label=${compact && !S.connecting ? 'Connect wallet' : nothing}
+          @click=${() => connect(undefined, at)}>${S.connecting ? html`<i class="spin"></i>Connecting…` : html`${icon('wallet')}${compact ? 'Connect' : 'Connect wallet'}`}</button>`}
     ${open ? walletMenu() : nothing}
   </span>`
 }

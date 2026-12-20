@@ -428,6 +428,16 @@ async function phoneFlow(p: Page, labels: string[], current: string) {
     if (steps.some(el => box(el).bottom > panel.top)) issues.push('labels overlap actions')
     if (rects.some(r => r.top !== panel.top || r.height !== 44 || Math.abs(r.width - rects[0].width) > 1)) issues.push('button alignment')
     if (rects[0].left !== panel.left || rects.at(-1).right !== panel.right) issues.push('outer edges')
+    for (const b of buttons) {
+      const icon = b.querySelector('svg[aria-hidden="true"]')
+      if (!icon || !icon.getClientRects().length) { issues.push('missing icon'); continue }
+      const r = box(icon), label = document.createRange()
+      label.selectNodeContents(b)
+      label.setStartAfter(icon)
+      const text = label.getBoundingClientRect()
+      if (text.left <= r.right || Math.abs((r.left + text.right) / 2 - mid(box(b))) > 1) issues.push('icon and label off center')
+      if (Math.abs(r.top + r.height / 2 - text.top - text.height / 2) > 1.5) issues.push('icon and label at different heights')
+    }
     if (document.documentElement.scrollWidth > innerWidth || buttons.some(b => b.scrollWidth > b.clientWidth + 1)) issues.push('overflow')
     return { issues, top: panel.top }
   `)
@@ -441,7 +451,7 @@ ui('Phone actions stay aligned from connect to copy and a recipient can forward 
   await resize(p, 390)
   await p.go(link)
   await p.until(p.button('Copy link'), 'a loaded unsigned link')
-  const start = await phoneFlow(p, ['Connect wallet', 'Copy link'], 'Connect')
+  const start = await phoneFlow(p, ['Connect', 'Copy link'], 'Connect')
   expect(start.issues).toEqual([])
   expect(await p.js(`
     const header = document.querySelector('.batch')
@@ -451,7 +461,7 @@ ui('Phone actions stay aligned from connect to copy and a recipient can forward 
   `)).toEqual(['1 call on 1 Safe', '1 call on 1 Safe. Review calls', 'false', 0])
   await p.click('Connect wallet')
   await p.until(p.button('Sign transaction'), 'one transaction to sign')
-  expect(await phoneFlow(p, ['Sign transaction', 'Copy link'], 'Sign')).toEqual(start)
+  expect(await phoneFlow(p, ['Sign', 'Copy link'], 'Sign')).toEqual(start)
   await p.click('Sign transaction')
   await p.until(p.button('Copy signed link'), 'the updated link')
   expect(await phoneFlow(p, ['Copy signed link'], 'Share')).toEqual(start)
@@ -462,14 +472,17 @@ ui('Phone actions stay aligned from connect to copy and a recipient can forward 
   const recipient = await chrome.page()
   await resize(recipient, 320)
   await recipient.go(signed)
-  await recipient.until(recipient.button('Copy signed link'), 'the received signature')
+  await recipient.until(recipient.button('Copy link with signatures'), 'the received signature')
   for (const width of [320, 351, 375, 390, 430, 680]) {
     await resize(recipient, width)
-    const { issues } = await phoneFlow(recipient, ['Connect wallet', 'Copy signed link'], 'Connect')
+    const { issues } = await phoneFlow(recipient, ['Connect', 'Copy link'], 'Connect')
     expect({ width, issues }).toEqual({ width, issues: [] })
   }
-  await recipient.click('Copy signed link')
+  await resize(recipient, 320)
+  await recipient.click('Copy link')
   expect(await recipient.copied()).toBe(signed)
+  expect((await phoneFlow(recipient, ['Connect', 'Link copied'], 'Connect')).issues).toEqual([])
+  expect(await recipient.js("return document.querySelector('.signature-panel [role=status]').textContent")).toBe('Signed link copied')
   expect(await recipient.js("return !!document.querySelector('header .account')")).toBe(false)
   await resize(recipient, 390)
   await recipient.click('1 of 2 signed')

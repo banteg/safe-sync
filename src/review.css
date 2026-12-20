@@ -328,8 +328,7 @@ a.count:hover { color: var(--accent); background: var(--active); }
   .flow-buttons .flow-act > button, .flow-buttons .wallet > .connect, .signature-copy .share-action {
     width: 100%; min-height: 44px; font-size: 12.5px; line-height: 1.25; padding: 5px; white-space: normal; letter-spacing: -.03em;
   }
-  .flow-buttons:has(.flow-act) > .signature-copy .icon, .flow-buttons .flow-act > button .icon,
-  .flow-buttons .wallet > .connect .icon, .share-action span::after { display: none; }
+  .share-action span::after { display: none; }
   .flow-act .wallet .menu { left: 0; right: auto; }
   .signature-panel .glint::before { display: none; }
   .checklist { padding-block: 8px; gap: 6px; }

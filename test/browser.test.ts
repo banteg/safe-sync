@@ -1016,8 +1016,9 @@ const addLinks = async (p: Page, text: string, says: string) => {
 }
 /** Copy signed link copies what the address bar holds. */
 async function copyLinkOf(p: Page) {
-  await p.until(`document.querySelector('button[aria-label="Copy signed link"]:not(:disabled)')`, 'a copyable link')
-  await p.js(`document.querySelector('button[aria-label="Copy signed link"]').click()`)
+  const button = `document.querySelector('.share-action:enabled:is([aria-label="Copy signed link"], [aria-label="Copy link with signatures"])')`
+  await p.until(button, 'a copyable link')
+  await p.js(`${button}.click()`)
   const copied = await p.copied()
   expect(copied).toBe(await here(p))
   return copied
@@ -1490,7 +1491,7 @@ test.skipIf(!enabled)('a phone can forward a pending proof and retry the owner c
   await p.until("document.querySelector('.single-link .refresh:enabled') && document.querySelector('.single-link .warn')", 'a visible retry')
   expect((await p.text()).match(/owner check pending/gi)).toHaveLength(1)
   expect(await p.js("return document.querySelector('.signature-counts').innerText")).toBe('1 pending')
-  expect(await p.js("return [...document.querySelectorAll('.flow-buttons button')].map(b => b.innerText)")).toEqual(['Connect wallet', 'Copy signed link'])
+  expect(await p.js("return [...document.querySelectorAll('.flow-buttons button')].map(b => b.innerText)")).toEqual(['Connect', 'Copy link'])
   expect(await copyLinkOf(p)).toBe(url)
   await restore()
   await p.click('Refresh')
@@ -1549,6 +1550,10 @@ test.skipIf(!enabled)('a full Telegram message fits all 42 approvals, one more c
   await sender.go(url(MAX_MESSAGE + 1))
   await sender.until(`document.querySelector('button[aria-label="Save signed file"]:not(:disabled)')`, 'the oversized file')
   expect(await sender.js(`return !!document.querySelector('button[aria-label="Copy signed link"]')`)).toBe(false)
+  await sender.cdp('Emulation.setDeviceMetricsOverride', { width: 320, height: 780, deviceScaleFactor: 1, mobile: true })
+  await sender.until(sender.button('Save file with signatures'), 'the compact file action')
+  expect(await sender.js(`return [...document.querySelectorAll('.flow-buttons button')].map(b => [b.innerText, b.offsetHeight])`))
+    .toEqual([['Connect', 44], ['Save file', 44]])
   expect(await here(sender)).toBe(url(MAX_MESSAGE + 1))
   await leave(sender)
   await leave(receiver)
