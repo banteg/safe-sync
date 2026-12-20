@@ -443,10 +443,10 @@ test.skipIf(!enabled)('an ordinary link with the same transactions as a link bat
   // Only the full link is offered directly. Raw data takes a deliberate second step.
   expect(await signedHere.js(`return ${lit}`)).toEqual(['Copy signed link'])
   expect(await signedHere.text()).not.toContain('Copy signature only')
-  // The count expands to show the connected account alone, marked as such.
+  // The connected account gets the same neutral chip as every signer.
   expect(await signerCounts(signedHere)).toBe('1 of 3 signed')
   await signedHere.click('1 of 3 signed')
-  expect(await signedHere.js(`return [...document.querySelectorAll('.signers .signer')].map(e => e.className + ' ' + e.querySelector('.tap').dataset.tip)`)).toEqual([`signer me ${A0.address}`])
+  expect(await signedHere.js(`return [...document.querySelectorAll('.signers .signer')].map(e => e.className + ' ' + e.querySelector('.tap').dataset.tip)`)).toEqual([`signer ${A0.address}`])
   await signedHere.go(asLink)
   await connect(signedHere, A0)
   await signedHere.until(owed, 'the link still to share on coming back')
@@ -1214,14 +1214,14 @@ test.skipIf(!enabled)('equal participants: each address bar holds every signatur
   await counts(clean, ['2/2', '3/3'])
   expect(await signerCounts(clean)).toBe('3 signers')
   expect(await here(clean)).toBe(all)
-  const steps = `[...document.querySelectorAll('.card.sticky .flow-stages li')].map(s => s.querySelector('.step-n').textContent + ' ' + s.className.split(' ').pop() + ' ' + (s.querySelector('.step-label') ?? s.querySelector('.account')).textContent.trim())`
+  const steps = `[...document.querySelectorAll('.card.sticky .flow-stages li')].map(s => s.querySelector('.step-n').textContent + ' ' + s.className.split(' ').pop() + ' ' + s.querySelector('.step-label').textContent.trim())`
   const acts = `[...document.querySelectorAll('.card.sticky .flow-buttons button')].map(b => (b.textContent.trim() || b.getAttribute('aria-label')) + (b.disabled ? ' (off)' : '') + (b.classList.contains('glint') ? ' (lit)' : ''))`
   expect(await clean.js(`return ${steps}`)).toEqual(['1 now Connect', '2 todo Execute'])
   expect(await clean.js(`return ${acts}`)).toEqual(['Connect (lit)', 'Copy signed link'])
   // Connected, by any account: Execute stands for both Safes, each on its own network; each row keeps its own too.
   await connect(clean, EXECUTOR)
   await clean.until(`${clean.button('Execute 2')}`, 'Execute 2')
-  expect(await clean.js(`return ${steps}`)).toEqual([`✓ done ${short(EXECUTOR.address)}`, '2 now Execute'])
+  expect(await clean.js(`return ${steps}`)).toEqual(['✓ done Connected', '2 now Execute'])
   expect(await clean.js(`return ${acts}`)).toEqual(['Execute 2 (lit)', 'Copy signed link'])
   await counts(clean, ['2/2', '3/3'])
   expect(await clean.js(`return document.querySelectorAll('table.list button.exec').length`)).toBe(2)
@@ -1944,8 +1944,11 @@ test.skipIf(!enabled)('proposer links show exact addresses, reject conflicting c
   await p.until("document.querySelector('.delegate-address')", 'the address of the proposed delegate')
   expect(await p.js("return document.querySelector('.delegate-address').textContent")).toBe(delegate)
   expect(await p.js("return document.querySelector('.p-safes').innerText")).toContain(sb.team)
+  await p.until("document.querySelector('.footer .connect')", 'connect to propose')
+  expect(await p.js("return document.querySelectorAll('.wallet').length")).toBe(1)
   await checkNoOverflow(p)
   await connect(p, A0)
+  expect(await p.js("return !!document.querySelector('header .account')")).toBe(true)
   await p.click('Add 1 proposer')
   await p.until("!location.hash.includes('+') && /Added ✓/.test(document.body.innerText)", 'an approved addition')
   expect(sb.service.delegates.some(d => d.delegate === delegate && d.chainId === ONE)).toBe(true)

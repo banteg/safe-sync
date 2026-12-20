@@ -164,11 +164,9 @@ function applyAppearance() {
 }
 applyAppearance()
 dark.addEventListener('change', applyAppearance)
-// On phones the connected wallet moves to the header. Close any menu
-// anchored to the old layout, without restarting the batch or its pending requests.
+// The paired Execute and Share buttons use shorter labels on phones.
 narrow.addEventListener('change', () => {
   if (S.mode !== 'batch' || S.settingsOpen) return
-  S.menu = false
   update()
 })
 
@@ -1770,13 +1768,14 @@ function use(provider: any, account: string) {
   unlisten()
   const changed = (a: string[]) => {
     S.account = a[0] ? getAddress(a[0]) : null
+    S.menu = false
     if (S.signing || S.executing || S.proposerRun) stop('Wallet account changed, so I stopped.')
     findDelegations(); update()
   }
   provider.on?.('accountsChanged', changed)
   unlisten = () => provider.removeListener?.('accountsChanged', changed)
   // Wallets may return lowercase addresses; the Safe service rejects anything not checksummed.
-  S.provider = provider; S.account = getAddress(account)
+  S.provider = provider; S.account = getAddress(account); S.menu = false
   findDelegations(); update()
 }
 
@@ -1804,6 +1803,7 @@ function disconnect() {
   // Wallets that support it forget this site as well, so the next Connect asks again.
   provider?.request?.({ method: 'wallet_revokePermissions', params: [{ eth_accounts: {} }] }).catch(() => {})
   update()
+  focusAfterRender('.wallet .connect')
 }
 
 function toggleMenu(at: WalletAt) {
@@ -2167,11 +2167,11 @@ const addr = (a: string, labels: Record<string, string> = S.batch?.labels ?? {},
   html`<span class="addr"><span class=${cls} data-tip=${a} tabindex="0">${short(a)}</span>${copyButton(a)}</span>${labels[a.toLowerCase()] ? html` <span class="label">(${labels[a.toLowerCase()]})</span>` : nothing}`
 // Give small screens one natural break between the two halves without changing the copied address.
 const fullAddress = (a: string) => html`${a.slice(0, 22)}<wbr>${a.slice(22)}`
-/** Only shortened addresses need a tooltip to reveal the full value. */
-const tapAddr = (a: string, labels: Record<string, string>, full = false) => {
-  const tip = full ? undefined : a
-  return html`<button class="tap" aria-label=${`Copy ${full ? a : short(a)}`} aria-description=${tip ?? nothing} data-tip=${tip ?? nothing}
-    @click=${copyClick(a, tip)}>${full ? fullAddress(a) : short(a)}</button>${labels[a.toLowerCase()] ? html` <span class="label">(${labels[a.toLowerCase()]})</span>` : nothing}`
+/** Only signer chips abbreviate the address. The whole chip copies the full value. */
+const tapAddr = (a: string, labels: Record<string, string>, format: 'full' | 'signer' = 'full') => {
+  const tip = format === 'signer' ? a : undefined
+  return html`<button class="tap" aria-label=${`Copy ${tip ? short(a) : a}`} aria-description=${tip ?? nothing} data-tip=${tip ?? nothing}
+    @click=${copyClick(a, tip)}>${tip ? html`${avatar(a)}${short(a)}` : fullAddress(a)}</button>${labels[a.toLowerCase()] ? html` <span class="label">(${labels[a.toLowerCase()]})</span>` : nothing}`
 }
 /** Custom chains keep the same space for an icon as the built-in networks. */
 const logo = (id: number) => LOGO[id] ? html`<img class="logo" src=${LOGO[id]} alt="">` : html`<span class="logo fallback-logo" aria-hidden="true">${icon('chain')}</span>`
@@ -2306,7 +2306,7 @@ function argView(p: AbiParameter, v: unknown, c: ArgCtx): unknown {
   const s = String(v)
   if (p.type === 'address') {
     if (eq(s, c.safe)) return html`<b data-tip=${s}>this Safe</b>`
-    return c.full ? html`<span class="addr"><span class="mono wrap">${fullAddress(s)}</span>${copyButton(s)}</span>${c.labels[s.toLowerCase()] ? html` <span class="label">(${c.labels[s.toLowerCase()]})</span>` : nothing}` : tapAddr(s, c.labels, true)
+    return c.full ? html`<span class="addr"><span class="mono wrap">${fullAddress(s)}</span>${copyButton(s)}</span>${c.labels[s.toLowerCase()] ? html` <span class="label">(${c.labels[s.toLowerCase()]})</span>` : nothing}` : tapAddr(s, c.labels)
   }
   if (p.type === 'string') return html`<bdi class="mono wrap">${JSON.stringify(s).replace(/[\p{Cf}\p{Zl}\p{Zp}]/gu, c => `\\u{${c.codePointAt(0)!.toString(16)}}`)}</bdi>`
   if (p.type.startsWith('bytes') && s.length > 66 && !c.full) return html`<span class="muted">${(s.length - 2) / 2} bytes</span>${copyButton(s, 'Copy bytes')}
@@ -2378,7 +2378,7 @@ function callSummary(s: Step, labels: Record<string, string>, safe: Address) {
     step: s, call: html`${call}${value}${s.from ? verifiedMark(s.from) : nothing}${expanded ? argumentsView(s, c) : nothing}`,
     // The same call as the bytes it is, for whoever checks it against another source.
     bytes: html`${s.op === 1 ? html`<b class="bad">Delegatecall</b> ` : nothing}<span class="wrap">${s.data}</span>${copyButton(s.data, 'Copy calldata')}${value}`,
-    target: s.target === 'self' ? html`this Safe` : tapAddr(s.target, labels, true),
+    target: s.target === 'self' ? html`this Safe` : tapAddr(s.target, labels),
   }
 }
 
@@ -2437,13 +2437,13 @@ function reviewContent(txs: Tx[], labels: Record<string, string>, reviewed: Retu
       <div class="calls-head">
         <span class="grow"><b>${plural(n, 'call')}</b>${one ? html` <span class="muted">on</span> ${g.lines[0].target}` : nothing}</span>
         ${groups.size > 1 || repeated ? html`<div class="targets">${[...scopes].map(([safe, rows]) => html`
-          ${safes.size > 1 ? html`<span class="target-safe">${tapAddr(safe, labels, true)}</span>` : nothing}
+          ${safes.size > 1 ? html`<span class="target-safe">${tapAddr(safe, labels)}</span>` : nothing}
           <span class="chips">${rows.map(tx => repeated ? html`<span>${chainChip(tx.chainId)} nonce ${tx.nonce}</span>` : chainChip(tx.chainId))}</span>
         `)}</div>` : nothing}
       </div>
       ${g.txs[0].operation === 1 ? html`<div class="delegate small muted">
         <span>DELEGATECALL${g.txs.every(tx => checked.has(tx)) ? ' to MultiSendCallOnly' : ''} <span class="nowrap">· ${g.txs[0].value} wei</span></span>
-        ${tapAddr(g.txs[0].to, labels, true)}
+        ${tapAddr(g.txs[0].to, labels)}
       </div>` : nothing}
       <ol class=${n > 1 ? 'calls' : 'calls single'}>${g.lines.map((l, i) => html`<li>
         ${n > 1 ? html`<span class="n" aria-hidden="true">${i + 1}</span>` : nothing}
@@ -2464,7 +2464,7 @@ function reviewContent(txs: Tx[], labels: Record<string, string>, reviewed: Retu
     </div>
     <div class="call-sources small muted">
       <span>From ${safes.size === 1 ? 'Safe' : 'Safes'}</span>
-      <div>${[...safes].map(a => tapAddr(a, {}, true))}</div>
+      <div>${[...safes].map(a => tapAddr(a, {}))}</div>
     </div>
     ${groupViews}
   </section>`
@@ -2794,7 +2794,7 @@ function proposerSafes() {
 function safeChips<T extends Target>(targets: T[], chip: (t: T) => TemplateResult) {
   return html`<div class="p-safes">${[...new Set(targets.map(t => t.safe))].map(safe => html`
     <div class="spaced">
-      <span class="person">${avatar(safe)}${tapAddr(safe, {}, true)}</span>
+      <span class="person">${avatar(safe)}${tapAddr(safe, {})}</span>
       <span class="chips">${targets.filter(t => t.safe === safe).map(chip)}</span>
     </div>`)}</div>`
 }
@@ -2862,10 +2862,10 @@ function proposerAction() {
   if (S.proposerRun) return waitButton(S.proposerRun)
   const { ops, left, adds, removes } = proposerPlan(pageRows(true))
   if (!adds.length && !removes.length) return nothing
-  if (!S.account) return walletButton('footer')
+  if (!S.account) return 'connect' as const
   if (S.pSafes.some(f => !f.error && (!f.state || (svc.serviceUrl(f.chainId) && !S.proposers[keyOf(f)]?.list && !S.proposers[keyOf(f)]?.error)))) return waitButton('Reading proposers…')
   if (!ops.length) return adds.length
-    ? html`<span class="muted" data-tip="Copy the link for an owner">Not an owner of these Safes</span>`
+    ? html`<span class="muted" data-tip="Copy the link for an owner">Not an owner</span>`
     : html`<span class="muted" data-tip="Only the owner who added it, or the proposer, can remove it">Added by another owner</span>`
   const a = new Set(ops.filter(o => o.label !== null).map(o => o.delegate)).size, r = new Set(ops.filter(o => o.label === null).map(o => o.delegate)).size
   return html`<button class="primary" data-tip=${left ? `${plural(left, 'Safe')} left for another owner` : nothing} @click=${applyProposers}>${
@@ -2941,7 +2941,7 @@ function leaveProposers(stage: 1 | 2, mode?: Draft['mode']) {
  * Manage proposers, as Action shows it (the steps say so too): the same two rows, then its Safes, their proposers, and
  * its own link, with the changes in it, to send to an owner.
  */
-function proposersView() {
+function proposersView(action: ReturnType<typeof proposerAction>) {
   const pending = changes(), url = proposersLink(S.pSafes, pending)
   const tip = pending.add.length || pending.remove.length ? 'This page with these Safes and changes, for an owner to open' : 'This page with these Safes, for an owner to open'
   return html`<section class="card action-card proposers-card">
@@ -2954,7 +2954,7 @@ function proposersView() {
       ${url.length > MAX_MESSAGE
         ? html`<button data-tip=${LONG_TIP} @click=${() => saveFile(url, 'proposers')}>${icon('download')}Save as file</button>`
         : html`<button data-tip=${tip} ?disabled=${!!S.pErrors.length} @click=${() => copyProposersLink(url)}>${icon('link')}${S.copied === 'yes' ? 'Copied ✓' : S.copied === 'failed' ? "Couldn't copy" : 'Copy link'}</button>`}
-      ${S.pSafes.length ? proposerAction() : nothing}</div>
+      ${action === 'connect' ? walletButton('footer') : action}</div>
   </section>`
 }
 function copyProposersLink(url: string) {
@@ -3333,16 +3333,13 @@ const SHARE_TIP = 'Signing sends nothing: your signature is only in this link an
 type Flow = { sign: StepAt; share: StepAt; signing: unknown; under: unknown }
 type FlowStep = { name: 'Connect' | 'Sign' | 'Share' | 'Execute'; state: StepAt }
 
-// Keep the account in reach as the workflow sticks. On a phone it's already in the header.
 function workflow(steps: FlowStep[]) {
-  const account = !narrow.matches && S.account ? walletButton('card') : nothing
-  if (!steps.length) return account
+  if (!steps.length) return nothing
   return html`<ol aria-label="Progress" class="flow-stages">
     ${steps.map(({ name, state }, i) => html`<li class=${state} aria-current=${state === 'now' ? 'step' : nothing}>
       ${stepMark(i + 1, state)}
-      ${name === 'Connect' && account !== nothing ? account
-        : html`<span class="step-label">${name === 'Sign' && state === 'done' && !narrow.matches ? 'Signed' : name}</span>`}
-      ${state === 'done' ? html`<span class="sr-only"> complete</span>` : nothing}
+      <span class="step-label">${state !== 'done' ? name : name === 'Connect' ? 'Connected' : name === 'Sign' ? 'Signed' : name}</span>
+      ${state === 'done' && name === 'Share' ? html`<span class="sr-only"> complete</span>` : nothing}
     </li>`)}
   </ol>`
 }
@@ -3395,7 +3392,7 @@ function signaturePanel(flow?: Flow, execute?: TemplateResult) {
  * keep each threshold on its own row. Owners may have signed only a subset.
  */
 function signersHead(identity?: TemplateResult, statusLine?: TemplateResult) {
-  const rows = S.rows, labels = S.batch?.labels ?? {}, me = S.account?.toLowerCase(), adding = S.adding || !!S.pasted.trim()
+  const rows = S.rows, labels = S.batch?.labels ?? {}, adding = S.adding || !!S.pasted.trim()
   const pending = rows.reduce((n, r) => n + (r.owners ? 0 : Object.keys(r.sigs).length), 0)
   const by = new Map<string, { owner: string; n: number }>()
   for (const r of rows) {
@@ -3410,8 +3407,8 @@ function signersHead(identity?: TemplateResult, statusLine?: TemplateResult) {
   const count = pending && rows.length === 1 ? `${pending} pending` : !by.size && rows.some(r => r.threshold === undefined) ? 'Signatures'
     : rows.length === 1 ? `${by.size} of ${rows[0].threshold} signed` : plural(by.size, 'signer')
   const signers = by.size ? html`<span id="signers" class="signers" role="group" aria-label="Signed by" aria-live="polite" ?hidden=${!expanded}>
-    ${expanded ? [...by].sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, x]) =>
-      html`<span class=${k === me ? 'signer me' : 'signer'}>${tapAddr(x.owner, labels)}${x.n < rows.length ? html`<span class="muted small" data-tip=${`Signed ${x.n} of ${rows.length} transactions`}>${x.n}/${rows.length}</span>` : nothing}</span>`) : nothing}
+    ${expanded ? [...by].sort(([a], [b]) => (a < b ? -1 : 1)).map(([, x]) =>
+      html`<span class="signer">${tapAddr(x.owner, labels, 'signer')}${x.n < rows.length ? html`<span class="muted small" data-tip=${`Signed ${x.n} of ${rows.length} transactions`}>${x.n}/${rows.length}</span>` : nothing}</span>`) : nothing}
   </span>` : nothing
   const addLabel = adding ? 'Cancel' : 'Add signatures'
   return html`<div class="signed-by">
@@ -3694,7 +3691,7 @@ function signingRow(r: Row, b: Batch, own: boolean, single: boolean) {
       <span>safeTxHash</span>${copyable(r.hash, 'Copy safeTxHash')}
       <span>Domain hash</span>${copyable(domainHash(r.tx), 'Copy domain hash')}
       <span>Message hash</span>${copyable(messageHash(r.tx), 'Copy message hash')}
-      ${single ? nothing /* the card's head lists them */ : html`<span>${mode === 'onchain' ? 'Approved by' : 'Signed by'}</span><span>${!validSigs(r).length ? '—' : validSigs(r).map(x => html`<div>${addr(x.owner)}${r.svc === 'ok' && !x.posted ? html` <span class="warn">not uploaded</span>` : nothing}</div>`)}</span>`}
+      ${single ? nothing /* the card's head lists them */ : html`<span>${mode === 'onchain' ? 'Approved by' : 'Signed by'}</span><span class="signers">${!validSigs(r).length ? '—' : validSigs(r).map(x => html`<span class="signer">${tapAddr(x.owner, b.labels, 'signer')}${r.svc === 'ok' && !x.posted ? html` <span class="warn">not uploaded</span>` : nothing}</span>`)}</span>`}
       ${r.svc === 'none' && needsWork(r) ? html`<span>Add signatures</span><span class="row">
         <textarea class="grow mono small" rows="1" aria-label="Paste signatures" placeholder="Signatures copied from another signer" .value=${live(S.pasted)} @input=${(e: any) => { S.pasted = e.target.value; update() }}></textarea>
         <button @click=${importSigs} ?disabled=${!S.pasted.trim()}>Add</button>
@@ -3974,12 +3971,12 @@ function walletMenu() {
   if (!a && !S.wallets.length) return html`<div class="menu" role="status"><div class="muted small">No browser wallet found</div></div>`
   return html`<div class="menu" role="menu" aria-label="Wallet">${a
     ? html`<button class="ghost copy-account" role="menuitem" aria-label=${`Copy address ${short(a)}`} aria-description=${a}
-        data-tip=${a} @click=${copyClick(a, a)}>${avatar(a)}<span class="mono">${short(a)}</span>${icon('copy')}${icon('check')}</button>
+        @click=${copyClick(a)}>${avatar(a)}<span class="mono">${fullAddress(a)}</span>${icon('copy')}${icon('check')}</button>
       <button class="ghost danger" role="menuitem" @click=${disconnect}>${icon('disconnect')}Disconnect</button>`
     : S.wallets.map(w => html`<button class="ghost" role="menuitem" @click=${() => connect(w)}><img src=${w.info.icon} alt="">${w.info.name}</button>`)}</div>`
 }
 
-/** The same trigger in the header and at the point of signing. */
+/** Connect where the action is. Once connected, the account always lives in the header. */
 function walletButton(at: WalletAt = 'header', compact = false) {
   const open = S.menu === at, choose = S.wallets.length > 1
   return html`<span class=${at === 'card' ? 'wallet in-card' : 'wallet'} data-menu=${at}>
@@ -4006,21 +4003,20 @@ function view(): TemplateResult {
   const wide = !S.settingsOpen && (S.mode === 'batch' || S.mode === 'compose' && S.stage === 3)
   const welcome = !S.settingsOpen && S.mode === 'compose' && S.stage === 1 && initial()
   const batch = !S.settingsOpen && S.mode === 'batch' && S.batch
-  const phone = narrow.matches && !!batch
-  const inPanel = batch && (!S.account || !phone && signingOf(batch) === 'link') && S.rows.some(r => status(r).kind !== 'executed')
+  const proposal = !S.settingsOpen && S.mode === 'proposers' && S.pSafes.length ? proposerAction() : nothing
+  const inPanel = proposal === 'connect' || !S.account && batch && S.rows.some(r => status(r).kind !== 'executed')
   const settings = S.settingsOpen ? nothing : html`<button class="ghost icon-btn" aria-label="Settings" data-tip="Settings" @click=${openSettings}>${icon('settings')}</button>`
   return html`
-  <header><div class=${phone ? 'topbar batch-bar' : 'topbar'}>
-    <a class="brand" href=${location.pathname + location.search} @click=${home}><img src=${markUrl} width="34" height="34" alt="">Safe Sync</a>
+  <header><div class="topbar">
+    <a class="brand" aria-label="Safe Sync" href=${location.pathname + location.search} @click=${home}><img src=${markUrl} width="34" height="34" alt=""><span>Safe Sync</span></a>
     <span class="grow"></span>
-    ${phone ? nothing : settings}
+    ${settings}
     ${(S.mode === 'batch' && !S.batch) || inPanel ? nothing : walletButton()}
-    ${phone ? settings : nothing}
   </div></header>
   ${S.walletError ? html`<div class="wallet-error" role="alert">${icon('alert')}<span class="grow">${S.walletError}</span>
     <button class="ghost icon-btn" aria-label="Dismiss wallet error" @click=${() => { S.walletError = ''; update() }}>${icon('close')}</button></div>` : nothing}
   <main class=${wide ? 'wide' : welcome ? 'start' : ''}>
-    ${S.settingsOpen ? settingsView() : S.mode === 'batch' ? batchView() : S.mode === 'proposers' ? html`${stageBar(2, true)}${proposersView()}` : composeView()}
+    ${S.settingsOpen ? settingsView() : S.mode === 'batch' ? batchView() : S.mode === 'proposers' ? html`${stageBar(2, true)}${proposersView(proposal)}` : composeView()}
   </main>
   ${S.dropping ? html`<div class="drop-over" aria-hidden="true"><span>${icon('upload')}${inBuilder() ? 'Drop JSON or a batch file' : 'Drop to open'}</span></div>` : nothing}`
 }

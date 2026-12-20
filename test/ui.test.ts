@@ -177,6 +177,7 @@ ui('Discovery distinguishes a threshold-only change, supports bulk selection and
     await resize(p, width)
     const aligned = await p.js(`
       const logos = [...document.querySelectorAll('.scope .logo')].map(el => el.getBoundingClientRect()).filter(r => r.width)
+      if ([...document.querySelectorAll('.owner .person .avatar')].some(el => !el.getBoundingClientRect().width)) return false
       const actions = [...document.querySelectorAll('.owner .actions .icon-btn')]
       const ref = document.querySelector('.reference-select').getBoundingClientRect()
       const threshold = document.querySelector('.reference .check select').getBoundingClientRect()
@@ -299,6 +300,8 @@ ui('The guide and wallet menu work by keyboard and restore focus on dismissal', 
   await p.until("document.querySelector('header .account')", 'connected wallet')
   await click(p, 'header .account')
   expect(await p.js("return document.activeElement.matches('[role=menuitem].copy-account')")).toBe(true)
+  expect(await p.js("return document.activeElement.textContent.trim()")).toBe(ACCOUNTS[1].address)
+  expect(await p.js("return document.activeElement.hasAttribute('data-tip')")).toBe(false)
   await keys(p, 'Enter', 13)
   expect(await p.js('return window.__copied?.toLowerCase()')).toBe(ACCOUNTS[1].address.toLowerCase())
   await keys(p, 'ArrowDown', 40)
@@ -477,6 +480,7 @@ async function pickFile(p: Page, label: string, text: string, json = false) {
 // The current step stays above the same two columns. Copy never needs a wallet.
 async function phoneFlow(p: Page, labels: string[], current: string) {
   await p.until(`document.querySelector('.flow-stages [aria-current] .step-label')?.textContent === ${JSON.stringify(current)}`, current)
+  const stages = current === 'Connect' ? 'Connect,Sign,Share' : current === 'Sign' ? 'Connected,Sign,Share' : 'Connected,Signed,Share'
   return p.js(`
     await document.fonts.ready
     const issues = []
@@ -486,9 +490,9 @@ async function phoneFlow(p: Page, labels: string[], current: string) {
     const buttons = [...document.querySelectorAll('.flow-buttons button')]
     const panel = box(document.querySelector('.flow-buttons'))
     const rects = buttons.map(box)
-    if (steps.map(el => el.innerText).join() !== 'Connect,Sign,Share') issues.push('steps')
+    if (steps.map(el => el.innerText).join() !== ${JSON.stringify(stages)}) issues.push('steps')
     if (buttons.map(el => el.innerText).join() !== ${JSON.stringify(labels.join())}) issues.push('actions')
-    if (document.querySelectorAll('.wallet').length !== 1) issues.push('duplicated wallet')
+    if (document.querySelectorAll('.wallet').length !== 1 || !document.querySelector('${current === 'Connect' ? '.workflow .connect' : 'header .account .avatar'}')) issues.push('wallet')
     if (Math.abs(mid(box(steps[1].parentElement)) - mid(panel)) > 1) issues.push('Sign off center')
     if (steps.some(el => box(el).bottom > panel.top)) issues.push('labels overlap actions')
     if (rects.some(r => r.top !== panel.top || r.height !== 44 || Math.abs(r.width - rects[0].width) > 1)) issues.push('button alignment')
@@ -578,7 +582,7 @@ ui('Desktop signing keeps one wallet, aligned actions, and one expandable tally 
           return Math.max(...mids) - Math.min(...mids) <= 1.5
         }
         const all = selector => [...document.querySelectorAll(selector)]
-        if (all('.wallet').length !== 1 || !document.querySelector('.workflow .wallet')) issues.push('wallet')
+        if (all('.wallet').length !== 1 || !document.querySelector('${labels[0] === 'Connect' ? '.workflow .connect' : 'header .account .avatar'}')) issues.push('wallet')
         if (all('.checklist table, .checklist .count, .batch .method').length || all('.signature-counts').length !== 1) issues.push('duplicate summary')
         const buttons = all('.flow-buttons button')
         if (buttons.map(b => b.innerText).join() !== ${JSON.stringify(labels.join())}) issues.push('wrong actions')
@@ -596,16 +600,19 @@ ui('Desktop signing keeps one wallet, aligned actions, and one expandable tally 
   await p.click('Connect wallet')
   await p.until(p.button('Sign transaction'), 'ready to sign')
   await check(['Sign', 'Copy link'])
-  await click(p, '.workflow .account')
+  await click(p, 'header .account')
   expect(await p.js("return document.activeElement.matches('.copy-account')")).toBe(true)
   await keys(p, 'Escape', 27)
-  expect(await p.js("return document.activeElement.matches('.workflow .account')")).toBe(true)
+  expect(await p.js("return document.activeElement.matches('header .account')")).toBe(true)
   await p.click('Sign transaction')
   await p.until(p.button('Copy signed link'), 'the link with a new signature')
   await check(['Copy signed link'])
   expect(await p.js("return document.querySelector('#signers').hidden")).toBe(true)
   await p.click('1 of 2 signed')
-  expect(await p.js("return document.querySelector('.signer.me .tap').dataset.tip")).toBe(ACCOUNTS[1].address)
+  expect(await p.js("return document.querySelector('.signer .tap').dataset.tip")).toBe(ACCOUNTS[1].address)
+  expect(await p.js("return document.querySelector('.signer .tap .avatar').isEqualNode(document.querySelector('header .account .avatar'))")).toBe(true)
+  await click(p, '.signer .tap')
+  expect(await p.copied()).toBe(ACCOUNTS[1].address)
   await p.click('Copy signed link')
   const signed = await p.copied()
   expect(signed).toBe(await p.js('return location.href'))
@@ -613,6 +620,21 @@ ui('Desktop signing keeps one wallet, aligned actions, and one expandable tally 
   await resize(p, 390)
   await p.until("document.querySelector('header .account')", 'the wallet in the phone header')
   expect(await p.js("return !document.querySelector('#signers').hidden && document.querySelectorAll('.wallet').length === 1")).toBe(true)
+  await click(p, 'header .account')
+  for (const width of [320, 375, 680, 681, 1280]) {
+    await resize(p, width)
+    expect(await p.js(`
+      const box = sel => document.querySelector(sel).getBoundingClientRect()
+      const wallet = box('header .account'), menu = box('.menu'), avatar = box('.account .avatar')
+      const address = document.querySelector('.copy-account .mono')
+      return document.activeElement.matches('.copy-account') && document.querySelectorAll('.menu button').length === 2 &&
+        avatar.width > 0 && box('[aria-label="Settings"]').right < wallet.left && wallet.right === menu.right &&
+        menu.left > 0 && menu.right < innerWidth && menu.top > wallet.bottom && address.scrollWidth <= address.clientWidth &&
+        address.textContent === '${ACCOUNTS[1].address}' && address.clientHeight <= 2 * parseFloat(getComputedStyle(address).lineHeight) + 1
+    `)).toBe(true)
+  }
+  await p.click('Disconnect')
+  expect(await p.js("return document.activeElement.matches('.workflow .connect') && !document.querySelector('header .wallet, .menu')")).toBe(true)
   expect(await p.js('return location.href')).toBe(signed)
 }, 30_000)
 
@@ -642,7 +664,7 @@ ui('The compact file controls import a payload, reopen a batch and add signature
   await p.cdp('Emulation.setTouchEmulationEnabled', { enabled: true })
   for (const width of [320, 351, 390, 680, 681, 1280]) {
     await resize(p, width)
-    await p.until(`document.querySelector('${width <= 680 ? 'header' : '.flow-stages'} .account')`, 'wallet at ' + width)
+    await p.until("document.querySelector('header .account')", 'wallet at ' + width)
     expect(await p.js(`
       const button = document.querySelector('.share-action'), label = document.querySelector('.flow-stages li:last-child .step-label')
       const b = button.getBoundingClientRect(), l = label.getBoundingClientRect()

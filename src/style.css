@@ -140,7 +140,7 @@ main.wide { width: min(calc(100% - 40px), 960px); }
     background: var(--card); border-radius: 0 0 var(--radius) var(--radius);
     padding-bottom: max(10px, env(safe-area-inset-bottom));
   }
-  .footer .wallet.in-card .menu { top: auto; bottom: calc(100% + 8px); left: auto; right: 0; }
+  .footer .wallet .menu { top: auto; bottom: calc(100% + 8px); }
 }
 .spaced { gap: 6px 14px; }
 .aside { margin-inline-start: 10px; }
@@ -279,9 +279,11 @@ button:disabled:has(.spin) { opacity: .8; cursor: progress; }
 
 /* Wallet popover */
 .wallet { position: relative; display: inline-flex; }
+.topbar .wallet { flex: none; }
 .wallet .account { font-weight: 500; padding: 4px 8px; gap: 6px; }
 .account .avatar { width: 19px; height: 19px; }
 .account .icon { color: var(--muted); width: 15px; }
+.account[aria-expanded="true"] { background: var(--chip); border-color: var(--selected); }
 .account[aria-expanded="true"] .icon { transform: rotate(180deg); }
 .menu {
   position: absolute; top: calc(100% + 8px); right: 0; z-index: 20; width: min(224px, calc(100vw - 28px)); padding: 4px;
@@ -290,7 +292,12 @@ button:disabled:has(.spin) { opacity: .8; cursor: progress; }
 .menu > .muted { padding: 10px; }
 .menu > button { justify-content: flex-start; text-align: left; }
 .menu > button :is(img, .avatar) { width: 21px; height: 21px; flex-shrink: 0; }
-.menu .copy-account .icon { margin-left: auto; }
+.menu:has(.copy-account) { width: min(272px, calc(100vw - 28px)); padding: 6px; }
+.menu .copy-account { padding: 8px; gap: 8px; line-height: 1.5; color: var(--fg); cursor: copy; }
+.menu .copy-account .avatar { width: 19px; height: 19px; }
+.menu .copy-account .icon { margin-left: auto; color: var(--muted); }
+.menu .danger { position: relative; color: var(--bad); padding-inline: 8px; margin-top: 5px; }
+.menu .danger::before { content: ""; position: absolute; inset: -6px 0 auto; border-top: 1px solid var(--line); }
 .copy-account:not(.ok) .icon:last-child, .copy-account.ok .icon:not(:last-child) { display: none; }
 .copy-account.ok .icon { color: var(--good); }
 .copy-account.failed .icon { color: var(--bad); }
@@ -328,11 +335,16 @@ tr:hover .disclose, .disclose[aria-expanded=true] { color: var(--fg); background
   main.start { margin-top: clamp(20px, 4vh, 40px); gap: 16px; }
   .in-card .menu { max-width: calc(100vw - 64px); }
 }
+@media (max-width: 680px) {
+  .topbar .icon-btn, .topbar .account, .topbar .connect, .menu > button { min-height: 44px; }
+  .topbar .icon-btn { width: 44px; }
+  .topbar > .icon-btn:last-child { margin-right: -8px; }
+}
 @media (max-width: 480px) {
   :root { --pad: 12px; --gap: 10px; }
   .topbar { padding-inline: 10px; gap: 4px; }
   .topbar .connect, .topbar .account { font-size: 12.5px; padding-inline: 8px; }
-  .topbar .account { gap: 5px; }
+  .topbar .account { gap: 5px; padding-inline: 6px; }
   .topbar .account .mono { font-size: 12px; }
   main, main.wide { width: calc(100% - 20px); margin-bottom: 28px; }
   h1 { font-size: 17px; }
@@ -340,9 +352,12 @@ tr:hover .disclose, .disclose[aria-expanded=true] { color: var(--fg); background
   .footer { gap: 6px; }
 }
 @media (max-width: 375px) {
-  .topbar .wallet .connect .icon, .topbar .wallet .account .avatar { display: none; }
+  .topbar .wallet .connect .icon { display: none; }
   .brand { gap: 6px; font-size: 16px; }
   .brand img { width: 24px; height: 24px; }
+}
+@media (max-width: 340px) {
+  .topbar:has(.account) .brand span { display: none; }
 }
 @media (pointer: coarse) {
   :root { --button: 38px; }

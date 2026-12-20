@@ -203,7 +203,8 @@ a.count:hover { color: var(--accent); background: var(--active); }
 .flow-stages { display: flex; align-items: center; padding: 0; margin: 0; list-style: none; }
 .flow-stages li { display: flex; align-items: center; gap: 7px; }
 .step-label { font-weight: 590; white-space: nowrap; }
-.flow-stages li:not(.now) .step-label { color: var(--muted); font-weight: 500; }
+.flow-stages li:not(.now) .step-label { font-weight: 500; }
+.flow-stages li.todo .step-label { color: var(--muted); }
 .flow-buttons { margin-left: auto; }
 .flow-act { min-height: var(--button); }
 .share-action { white-space: nowrap; }
@@ -216,8 +217,6 @@ a.count:hover { color: var(--accent); background: var(--active); }
   .flow-stages li:not(:last-child) { flex: 1 0 auto; }
   .flow-stages li:not(:last-child)::after { content: ""; flex: 1; height: 1px; margin-inline: 5px 12px; background: var(--edge); }
   .flow-stages li.done::after { background: var(--selected); }
-  .workflow .account { background: transparent; border-color: transparent; padding-inline: 0; }
-  .workflow .account:hover { color: var(--accent); }
   .flow-buttons .flow-act > button, .flow-buttons .connect, .share-action { min-width: 128px; }
   .flow-buttons .share-action { padding-inline: 9px; }
   .share-action:only-child { min-width: 182px; }
@@ -245,9 +244,9 @@ a.count:hover { color: var(--accent); background: var(--active); }
 .single-link .details .refresh { display: flex; margin-bottom: 6px; }
 .signers { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
 .signers[hidden] { display: none; }
-.signer { display: inline-flex; align-items: baseline; gap: 4px; }
-.signer .tap { font-size: 12.5px; border-radius: var(--control); padding: 3px 8px; background: var(--chip); }
-.signer.me .tap { color: var(--accent); background: var(--active); }
+.signer { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.signer .tap { display: inline-flex; align-items: center; min-height: 29px; font-size: 12.5px; padding: 4px 7px; background: var(--chip); white-space: nowrap; }
+.signer .avatar { width: 16px; height: 16px; }
 .signature-input { display: flex; align-items: center; gap: 8px; padding: 0 5px 0 12px; background: var(--soft); border: 1px solid var(--edge); border-radius: var(--control); color: var(--muted); }
 .signature-input textarea { flex: 1; height: 36px; padding: 7px 0; border: 0; box-shadow: none; background: transparent; resize: none; font-family: var(--sans); line-height: 22px; white-space: pre; overflow: hidden; }
 .signature-input .submit-sigs { min-height: 36px; }
@@ -312,12 +311,6 @@ a.count:hover { color: var(--accent); background: var(--active); }
   .calls li { gap: 6px; }
   .calls .n { min-width: 14px; }
   .review-calls:has(.calls .n) .calls.single { padding-left: 20px; }
-  /* The header owns the connected account. Keep Settings in the same corner throughout. */
-  .batch-bar { height: 52px; }
-  .batch-bar .icon-btn { width: 44px; min-height: 44px; margin-right: -8px; }
-  .batch-bar .account { min-height: 44px; border-color: transparent; padding-inline: 2px; }
-  .batch-bar .wallet .menu { right: -42px; }
-
   .batch .title-row { min-height: 48px; flex-wrap: wrap; }
   .batch .review-jump { min-height: 44px; }
   .batch-tools { order: 1; width: 100%; padding-bottom: 6px; }
@@ -350,7 +343,7 @@ a.count:hover { color: var(--accent); background: var(--active); }
   .checklist { padding-block: 8px; gap: 6px; }
   .signed-head { width: 100%; justify-content: space-between; min-height: 44px; gap: 0 6px; }
   .signed-head .tool, .signer-toggle { min-height: 44px; padding-inline: 0; }
-  .signer .tap { min-height: 36px; }
+  .signer .tap { min-height: 44px; padding-inline: 5px; gap: 5px; font-size: 12px; }
   .checklist.single-link { padding-block: 2px; gap: 0; }
   .single-link .signed-by:has(.signers:not([hidden]), .signature-input, .single-state > *, .sync-status:not(:empty)) { padding-bottom: 8px; }
   .single-link .identity { width: 100%; min-height: 44px; border-bottom: 1px solid var(--line); }

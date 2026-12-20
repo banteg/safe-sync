@@ -223,7 +223,8 @@ span.choice-label, .field-name { display: inline-flex; align-items: center; font
   .discovery-tools .text-btn { min-height: 36px; padding: 0; width: 36px; }
   .discovery-tools .text-btn span { display: none; }
   .choices .seg { font-size: 12px; padding-inline: 0; }
-  .owner .person .avatar, .owner .actions [data-undo] .icon { display: none; }
+  .owner .person .avatar { width: 16px; height: 16px; }
+  .owner .actions [data-undo] .icon { display: none; }
   .action-card > .title-row .scope { font-size: 12px; }
   .proposer { grid-template-columns: 1fr; grid-template-areas: 'who' 'addr' 'where' 'act'; }
   .proposer .actions { margin-left: -8px; }
