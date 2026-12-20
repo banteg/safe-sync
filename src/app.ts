@@ -4,7 +4,8 @@ import { html, nothing, render, type TemplateResult } from 'lit-html'
 import { guard } from 'lit-html/directives/guard.js'
 import { keyed } from 'lit-html/directives/keyed.js'
 import { live } from 'lit-html/directives/live.js'
-import { formatEther, getAddress, isAddress, keccak256, toFunctionSignature, toHex, type AbiParameter, type Address, type Hex } from 'viem'
+import { formatEther, getAddress, isAddress, toFunctionSignature, toHex, type AbiParameter, type Address, type Hex } from 'viem'
+import { addressKey, AddressColors } from './addressColors'
 import { CHAINS } from './chains'
 import { LOGO } from './logos'
 import { icon, avatar, githubMark } from './icons'
@@ -2158,10 +2159,18 @@ function copyButton(text: string, label = 'Copy address') {
     ${icon('copy')}${icon('check')}
   </button>`
 }
-// Hash all 20 bytes so case, call order and shared prefixes or suffixes don't determine the color.
-// Keep the zero address and the Safe owner list sentinel neutral.
-const addressStyle = (a: string) => a === ZERO || a === SENTINEL || !isAddress(a) ? nothing
-  : `--address-hue:${parseInt(keccak256(a).slice(2, 6), 16) % 360}`
+// Palette lifetime follows the batch or preparation, including while Settings covers the review.
+const palettes = new WeakMap<Batch | Prep[], AddressColors>()
+function reviewColors() {
+  const review = S.batch ?? S.prepared
+  let colors = palettes.get(review)
+  if (!colors) palettes.set(review, colors = new AddressColors())
+  return colors
+}
+function addressStyle(value: string) {
+  const key = addressKey(value)
+  return key ? `--address-hue:${reviewColors().hue(key)}` : nothing
+}
 
 /** A long value in full, with a copy button after it. */
 const copyable = (v: string, label: string) => html`<span><span class="mono wrap" style=${addressStyle(v)}>${v}</span>${copyButton(v, label)}</span>`
@@ -2524,8 +2533,11 @@ function reviewView(txs: Tx[], labels: Record<string, string>, footer?: Template
 }
 function reviewContent(txs: Tx[], labels: Record<string, string>, reviewed: ReturnType<typeof reviewOf>[], checked: Set<Tx>) {
   const groups = new Map<string, { txs: Tx[]; list: Step[]; lines: Step[] }>()
+  const targets = new Set<Address>()
   for (const [i, tx] of txs.entries()) {
     const { list, key } = reviewed[i]
+    targets.add(tx.safe).add(tx.to)
+    for (const step of allSteps(list)) targets.add(step.target)
     const group = groups.get(key)
     if (group) group.txs.push(tx)
     else {
@@ -2534,6 +2546,7 @@ function reviewContent(txs: Tx[], labels: Record<string, string>, reviewed: Retu
       groups.set(key, { txs: [tx], list, lines: visible })
     }
   }
+  reviewColors().reserve(targets)
   const view = (raw: boolean, label: string) => html`<button class=${S.raw === raw ? 'seg on' : 'seg'} aria-pressed=${S.raw === raw} @click=${() => { S.raw = raw; update() }}>${label}</button>`
   const safes = new Set(txs.map(tx => tx.safe))
   const repeated = new Set(txs.map(keyOf)).size < txs.length

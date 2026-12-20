@@ -968,9 +968,14 @@ test.skipIf(!enabled)('a slow Sourcify: each call reads Decoding… with no warn
   expect(await p.js(`return !!${p.button('Connect wallet')}`)).toBe(true)
   // Eight contracts, but Sourcify is asked about four at once: the rest wait their turn.
   expect(asked).toHaveLength(4)
+  const targetColors = () => p.js(`return [...document.querySelectorAll('.change :is(.calls-head, .delegate, .on) .tap')]
+    .map(el => [el.textContent, el.style.getPropertyValue('--address-hue')])`)
+  const before = await targetColors()
+  expect(before.length).toBeGreaterThanOrEqual(8)
 
   release()
   await p.until(`document.querySelectorAll('.change .verified').length === 7 && document.querySelector('.change .undecoded') && !/Decoding/.test(document.querySelector('.review-calls').innerText)`, 'every call decoded or unknown')
+  expect(await targetColors()).toEqual(before)
   const done = await summaries(p)
   expect(done.map(s => [s.undecoded, s.retry, s.verified])).toEqual([[false, 0, 1], [true, 0, 0], [false, 0, 6]])
   // One call: its contract above it. Six calls on six contracts: numbered, each with its contract beneath it.
