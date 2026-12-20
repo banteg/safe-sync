@@ -2,7 +2,7 @@
 // hash/simulate/sign/execute it. No UI and no network state beyond RPC reads.
 import {
   bytesToHex, concat, createClient, decodeAbiParameters, decodeFunctionData, encodeFunctionData, encodePacked,
-  getAddress, hashDomain, hashMessage, hashStruct, hashTypedData, fallback, hexToBigInt, hexToBytes, http, isAddress, keccak256,
+  getAddress, getCreate2Address, hashDomain, hashMessage, hashStruct, hashTypedData, fallback, hexToBigInt, hexToBytes, http, isAddress, keccak256,
   parseAbi, parseAbiItem, parseEther, recoverAddress, size, slice, toFunctionSignature, toHex,
   type AbiFunction, type AbiParameter, type Address, type Hex, type PublicActions, type Transport,
 } from 'viem'
@@ -1326,6 +1326,7 @@ export type Step = {
   // The original argument stays intact for Raw and the technical view. Only the summary replaces it with its calls.
   nested?: { index: number; calls: Step[] }
   nestedError?: string
+  predictedAddress?: Address
   allowFailure?: boolean
 }
 /** What a contract's call does, as far as is known here now (see verified.ts): pure, it looks nothing up. */
@@ -1333,6 +1334,8 @@ export type Explainer = (to: Address, data: Hex) => Explained
 
 const argsOf = (fn: AbiFunction, values: readonly unknown[]): Arg[] => fn.inputs.map((param, i) => ({ name: param.name || `arg${i}`, param, value: values[i] }))
 const NOT_LOOKED_UP: Look = { state: 'idle', why: 'Not looked up on Sourcify yet' }
+
+const IMMUTABLE_CREATE2_FACTORY = '0x0000000000FFe8B47B3e2130213B802212439497'
 
 type InnerCall = Call & { operation?: number; allowFailure?: boolean }
 const NESTED_DEPTH = 4, NESTED_CALLS = 128
@@ -1396,6 +1399,12 @@ export function describe(tx: Pick<Tx, 'to' | 'value' | 'data' | 'operation' | 's
     const e = explain?.(to, data) ?? NOT_LOOKED_UP
     if (!('fn' in e)) return { ...at, fn: `unknown ${data.slice(0, 10)}`, args: [], raw: data, look: e }
     const s: Step = { ...at, fn: e.fn.name, args: argsOf(e.fn, e.args), from: e.from }
+    // This factory passes the salt and initialization code through unchanged. A delegatecall
+    // would execute CREATE2 in another account's context, even with the same verified ABI.
+    if (op === 0 && same(to, IMMUTABLE_CREATE2_FACTORY) && !e.from.impl && toFunctionSignature(e.fn) === 'safeCreate2(bytes32,bytes)') {
+      const [salt, bytecode] = e.args as readonly [Hex, Hex]
+      s.predictedAddress = getCreate2Address({ from: to, salt, bytecode })
+    }
     let inner
     try { inner = innerCalls(to, data, e.fn, e.args) } catch {
       s.nestedError = 'Invalid nested calls. Check Raw.'

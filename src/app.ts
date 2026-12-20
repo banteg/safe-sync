@@ -2390,7 +2390,8 @@ function argumentsView(s: Step, c: ArgCtx) {
   return html`<dl class="args">${s.args.map((a, i) => !c.full && s.nested?.index === i ? nothing : html`
     <dt>${a.name}${c.full ? html` <span class="small">${a.param.type}</span>` : nothing}</dt>
     <dd>${argView(a.param, a.value, c)}${!i && startsOwnerList(s) ? html` <span class="muted owner-start">Start of owner list</span>` : nothing}</dd>`)}
-  </dl>`
+  </dl>
+  ${s.predictedAddress ? html`<div><span class="muted">Predicted address</span> ${argView({ type: 'address' }, s.predictedAddress, c)}</div>` : nothing}`
 }
 
 const failurePolicy = (s: Step) => s.allowFailure === undefined ? nothing : html` <span class="muted">allowFailure</span> ${String(s.allowFailure)}`

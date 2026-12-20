@@ -1570,6 +1570,25 @@ test.skipIf(!enabled)('an old link passes on the same batch in short form and it
   expect(sb.service.requests).toEqual([])
 }, 120_000)
 
+test.skipIf(!enabled)('safeCreate2 shows a copyable prediction outside the signed arguments and leaves Raw intact', async () => {
+  const abi = parseAbi(['function safeCreate2(bytes32 salt, bytes initializationCode)'])
+  const data = encodeFunctionData({ abi, args: [`0x${'00'.repeat(32)}`, '0xdeadbeef'] })
+  const tx = { ...await noop(ONE, '0x0000000000FFe8B47B3e2130213B802212439497'), data }
+  const p = await chrome.page(), predicted = '0x33F6ea037415f7aD69E7c94fE55C4BF631A0f4eD'
+  const asked = await fakeSourcify(p, (chainId, address) => ({ body: { chainId, address, runtimeMatch: 'exact_match', abi } }))
+  await p.go(app + '#' + await encodeBatch({ title: '', txs: [tx], created: Date.now(), src: null, labels: {}, signing: 'link' }))
+  await p.until("document.querySelector('.calls .verified')", 'decoded factory call')
+  expect(await p.js("return document.querySelector('.calls').innerText")).toContain('Predicted address')
+  expect(await p.js("return document.querySelectorAll('.calls .args dt').length")).toBe(2)
+  await p.click('Copy ' + predicted)
+  expect(await p.copied()).toBe(predicted)
+  await checkNoOverflow(p)
+  await p.click('Raw')
+  expect(await p.js("return document.querySelector('.calls').innerText.trim()")).toBe(data)
+  expectPrivate(asked, [data, predicted])
+  await leave(p)
+}, 45_000)
+
 test.skipIf(!enabled)('nested review opens in order, folds to a warning count, and preserves opaque bytes and the original calldata', async () => {
   const abi = parseAbi(['function multicall(bytes[] data)', 'function setController(address controller)', 'function safeCreate2(bytes32 salt, bytes initializationCode)'])
   const wrap = (data: Hex[]) => encodeFunctionData({ abi, functionName: 'multicall', args: [data] })
