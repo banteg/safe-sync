@@ -5,7 +5,11 @@
 .code-fallback { min-width: 0; max-width: 100%; flex: 1 1 260px; gap: 6px; }
 .code-fallback input { min-width: 0; flex: 1; }
 .unknown-bytes { display: block; font-size: 12px; max-height: 12em; overflow: auto; margin-top: 4px; }
-.review-calls .tap { overflow-wrap: anywhere; white-space: normal; max-width: 100%; text-align: left; color: var(--fg); }
+.review-calls .tap { overflow-wrap: anywhere; white-space: normal; max-width: 100%; text-align: left; }
+.review-calls .tap, .actions-detail .addr .mono, .kv .mono.wrap {
+  --address-color: light-dark(oklch(46% .13 var(--address-hue)), oklch(81% .13 var(--address-hue)));
+  color: var(--address-color, var(--fg));
+}
 .review-calls, .change, .calls, .calls .call, .calls-head .targets { min-width: 0; overflow-wrap: anywhere; }
 .call-sources, .call-sources > div, .delegate { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 10px; }
 .call-sources > div { flex: 1 1 322px; min-width: 0; row-gap: 4px; }

@@ -4,7 +4,7 @@ import { html, nothing, render, type TemplateResult } from 'lit-html'
 import { guard } from 'lit-html/directives/guard.js'
 import { keyed } from 'lit-html/directives/keyed.js'
 import { live } from 'lit-html/directives/live.js'
-import { formatEther, getAddress, isAddress, toFunctionSignature, toHex, type AbiParameter, type Address, type Hex } from 'viem'
+import { formatEther, getAddress, isAddress, keccak256, toFunctionSignature, toHex, type AbiParameter, type Address, type Hex } from 'viem'
 import { CHAINS } from './chains'
 import { LOGO } from './logos'
 import { icon, avatar } from './icons'
@@ -2158,8 +2158,13 @@ function copyButton(text: string, label = 'Copy address') {
     ${icon('copy')}${icon('check')}
   </button>`
 }
+// Hash all 20 bytes so case, call order and shared prefixes or suffixes don't determine the color.
+// Keep the zero address and the Safe owner list sentinel neutral.
+const addressStyle = (a: string) => a === ZERO || a === SENTINEL || !isAddress(a) ? nothing
+  : `--address-hue:${parseInt(keccak256(a).slice(2, 6), 16) % 360}`
+
 /** A long value in full, with a copy button after it. */
-const copyable = (v: string, label: string) => html`<span><span class="mono wrap">${v}</span>${copyButton(v, label)}</span>`
+const copyable = (v: string, label: string) => html`<span><span class="mono wrap" style=${addressStyle(v)}>${v}</span>${copyButton(v, label)}</span>`
 /** A row's open/close toggle: a chevron that turns down when open. The click doesn't also reach the row's own toggle. */
 const disclose = (open: boolean, label: string, toggle: () => void) => html`<button class="ghost disclose" aria-expanded=${open}
   aria-label=${label} @click=${(e: Event) => { e.stopPropagation(); toggle() }}>
@@ -2173,7 +2178,7 @@ const fullAddress = (a: string) => html`${a.slice(0, 22)}<wbr>${a.slice(22)}`
 /** Only signer chips abbreviate the address. The whole chip copies the full value. */
 const tapAddr = (a: string, labels: Record<string, string>, format: 'full' | 'signer' = 'full') => {
   const tip = format === 'signer' ? a : undefined
-  return html`<button class="tap" aria-label=${`Copy ${tip ? short(a) : a}`} aria-description=${tip ?? nothing} data-tip=${tip ?? nothing}
+  return html`<button class="tap" style=${tip ? nothing : addressStyle(a)} aria-label=${`Copy ${tip ? short(a) : a}`} aria-description=${tip ?? nothing} data-tip=${tip ?? nothing}
     @click=${copyClick(a, tip)}>${tip ? html`${avatar(a)}${short(a)}` : fullAddress(a)}</button>${labels[a.toLowerCase()] ? html` <span class="label">(${labels[a.toLowerCase()]})</span>` : nothing}`
 }
 /** Custom chains keep the same space for an icon as the built-in networks. */
@@ -2371,7 +2376,7 @@ function argView(p: AbiParameter, v: unknown, c: ArgCtx): unknown {
   const s = String(v)
   if (p.type === 'address') {
     if (eq(s, c.safe)) return html`<b data-tip=${s}>this Safe</b>`
-    return c.full ? html`<span class="addr"><span class="mono wrap">${fullAddress(s)}</span>${copyButton(s)}</span>${c.labels[s.toLowerCase()] ? html` <span class="label">(${c.labels[s.toLowerCase()]})</span>` : nothing}` : tapAddr(s, c.labels)
+    return c.full ? html`<span class="addr"><span class="mono wrap" style=${addressStyle(s)}>${fullAddress(s)}</span>${copyButton(s)}</span>${c.labels[s.toLowerCase()] ? html` <span class="label">(${c.labels[s.toLowerCase()]})</span>` : nothing}` : tapAddr(s, c.labels)
   }
   if (p.type === 'string') return html`<bdi class="mono wrap">${JSON.stringify(s).replace(/[\p{Cf}\p{Zl}\p{Zp}]/gu, c => `\\u{${c.codePointAt(0)!.toString(16)}}`)}</bdi>`
   if (p.type === 'bytes' && s.length > 66 && !c.full) return byteDisclosure(s, 'argument', c.showBytes)
