@@ -31,7 +31,8 @@
 .fingerprint .icon { color: var(--muted); }
 .batch-meta .ok { color: var(--good); background: var(--active); }
 .batch-meta .failed { color: var(--bad); }
-.review-calls { display: grid; gap: 8px; border-top: 1px solid var(--line); padding-top: var(--gap); }
+.review-calls { display: grid; gap: 8px; }
+.review-card .review-calls { border-top: 1px solid var(--line); padding-top: var(--gap); }
 .change { display: grid; gap: 6px; padding: 9px 12px; border-radius: var(--control); background: var(--soft); border: 1px solid var(--line); }
 .calls-head { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 10px; font-size: 12.5px; }
 .calls-head .grow { flex: 1 0 auto; max-width: 100%; }
@@ -156,7 +157,7 @@ a.count:hover { color: var(--accent); background: var(--active); }
 .sticky { align-self: start; padding-block: 12px; gap: 7px; }
 @media (min-width: 681px) and (min-height: 740px) {
   .sticky:not(:has(.current, .notice, textarea, .executed)) { position: sticky; top: 10px; z-index: 2; box-shadow: var(--float); }
-  .checklist :is(a, button, input, textarea), .checklist tr { scroll-margin-top: 195px; }
+  .checklist :is(a, button, input, textarea, tr), .card.review-calls :is(a, button) { scroll-margin-top: 195px; }
 }
 .sticky .connect-row .menu { left: auto; right: 0; }
 .sticky strong.grow, .done-msg { font-size: 14px; font-weight: 590; }

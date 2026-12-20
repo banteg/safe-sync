@@ -135,7 +135,7 @@ try {
   await go(link)
   await click('Connect wallet'); await as(OWNERS[5].address)
   await until(`[...document.querySelectorAll('button')].some(b => /^Sign \\d/.test(b.textContent.trim())) && document.querySelectorAll('.count').length === ${txs.length} && !document.querySelector('.spin')`, 'the signing page')
-  await shot('4-sign', '.card.sticky', 'main > .card:last-child')
+  await shot('4-sign', '.card.batch', '.card.checklist')
 
   // Enough signatures: anyone executes.
   await post(OWNERS[5], false); await post(OWNERS[7], false)

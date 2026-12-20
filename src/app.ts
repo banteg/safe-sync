@@ -2312,15 +2312,15 @@ function reviewContent(txs: Tx[], labels: Record<string, string>, reviewed: Retu
       ${n > CALLS_FOLD ? html`<button class="more-calls" aria-expanded=${whole} @click=${() => { S.toggledCalls.has(gi) ? S.toggledCalls.delete(gi) : S.toggledCalls.add(gi); update() }}>${icon('down')}${whole ? 'Show fewer' : `Show ${n - CALLS_SHOWN} more calls`}</button>` : nothing}
     </div>`
   })
-  return html`<div class="review-calls">
+  return html`<section class=${S.mode === 'batch' ? 'card review-calls' : 'review-calls'} aria-labelledby="calls-heading">
     <div class="title-row">
-      <h2>Contract calls</h2>
+      <h2 id="calls-heading">Contract calls</h2>
       ${[...groups.values()].some(g => g.list.some(s => s.look?.state === 'deferred')) ? lookupChoice() : nothing}
       <span class="segs mini" role="group" aria-label="Show calls as">${view(false, 'Decoded')}${view(true, 'Raw')}</span>
     </div>
     <div class="small muted wrap">From ${safes.size === 1 ? 'Safe' : 'Safes'} ${[...safes].map(a => tapAddr(a, {}, true))}</div>
     ${groupViews}
-  </div>`
+  </section>`
 }
 
 /** Use a shared function name or call count only when it describes every transaction in the batch. */
@@ -3396,7 +3396,6 @@ function batchView() {
         : html`<button class="ghost text-btn batch-copy" @click=${copyClick(url, 'Copy signing link')}>${icon('link')}Copy link</button>`}
     </div>
     ${S.rejectedProofs ? html`<div class="errors" role="alert">Excluded signatures that don't match this transaction or its current owners.</div>` : nothing}
-    ${reviewView(b.txs, b.labels)}
   </section>
 
   <section class="card sticky" aria-label="Batch progress">${progressView()}</section>
@@ -3454,7 +3453,9 @@ function batchView() {
         </div>
       </td></tr>` : nothing}`
     })}</tbody></table></div>
-  </section>`
+  </section>
+
+  ${reviewView(b.txs, b.labels)}`
 }
 
 // ---------------------------------------------------------------- settings & shell
