@@ -14,7 +14,7 @@ Transaction Builder batch or manage who can propose transactions.
 
 Share one link with the signers. They can review the calls before connecting a wallet, then confirm
 one wallet prompt per Safe. By default the Safe Transaction Service tracks signatures and status.
-You can also [collect approvals by link or on-chain](#without-the-safe-service).
+For a private group, choose [**Private via URL**](#without-the-safe-service) before sharing.
 
 ### 1. See the drift
 
@@ -59,8 +59,10 @@ These screenshots use local ABI fixtures for the sandbox contracts.
 Choose **Copy signing link** to share the batch with other signers. To open the same batch yourself,
 choose **Propose now**, **Sign now** or **Approve now**, depending on the signature method.
 
-Each signer checks the fingerprint with the sender, connects a wallet and chooses **Sign 13**.
-With **Safe API**, signatures also appear in Safe{Wallet}.
+Each signer opens the link, reviews the transactions, connects a wallet and chooses **Sign 13**.
+With **Safe API**, submitted proposals and signatures appear in Safe{Wallet}. Anyone with access to
+the [Safe Transaction Service](https://docs.safe.global/reference-sdk-api-kit/getpendingtransactions)
+can look up pending proposals by Safe address. Use **Private via URL** to keep a batch off that queue.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/4-sign-dark.png">
@@ -87,6 +89,9 @@ to see who has access. Add a proposer where they're missing, remove them or ente
 Each change needs an owner's signature for that proposer, with no transaction to execute.
 
 The page link includes the proposed changes, so you can send it to an owner for approval.
+Long lists use **Save as file**. Drop the file on Safe Sync to review the changes.
+Check the full Safe and proposer addresses before approving. Labels can come from the link.
+Each new add or remove request prompts the owner again. Managing proposers uses the Safe service.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/6-proposers-dark.png">
@@ -95,78 +100,81 @@ The page link includes the proposed changes, so you can send it to an owner for 
 
 ### Without the Safe service
 
-Choose **Private via URL** or **Approve on-chain** under **Signature collection** to keep approvals
-off the Safe service. Managing proposers always uses the service.
+For a multisig group, choose **Private via URL**. If you're an owner and ready to approve the calls,
+choose **Sign now**, sign and use **Copy link** to post the signed link in the group chat. Other
+owners can check your signature against each transaction you signed. If you want everyone to review
+first, **Copy signing link** shares an unsigned proposal.
 
-- **Private via URL.** Connect, sign and choose **Copy link**. The link holds the batch and every
-  signature this browser has collected. Send it to the other signers. Your signature stays in this
-  browser until you share it. The share step remains highlighted until you copy or save it.
+Either link opens in one click. No separate code, account or fingerprint exchange is required.
+Each owner reviews the calls, connects a wallet, signs and uses **Copy link** to send the updated
+link back to the group.
 
-  Once every Safe has the signatures it needs, the steps are connect and **Execute**, which runs each
-  Safe in turn, with the link's icons beside them. Which steps to show waits until the Safes are read,
-  since a link holding signatures may or may not be complete.
+The link carries the batch and collected signatures after `#`. Browsers omit this
+[fragment](https://developer.mozilla.org/en-US/docs/Web/URI/Reference/Fragment) when requesting the page.
+Safe Sync has no link directory or lookup endpoint. Anyone who gets a complete one-click link can
+read it. That includes anyone with access to a forwarded message, clipboard or synced browser history.
+Once enough owners have signed, anyone holding those signatures can execute the transaction when
+its nonce is current. Deleting a message cannot revoke a copy.
 
-  The signers appear above the list, and each Safe's row shows its count. Use **Add signatures** (+)
-  to paste a link or raw signature, or import signatures from a batch file. Safe Sync checks them and
-  merges any new ones. Opening a signed link does the same. The browser keeps every
-  signature it has seen for a transaction, so opening each signer's link in turn is enough to execute. A link
-  or signature for another batch is refused, and a link holding another transaction for a nonce this batch
-  uses, a replacement, is named as that. You can do this without a wallet, in any order. **Copy signature**
-  copies only the signature data, for someone who already has the batch. Each current owner counts once per
-  transaction. A shared link can carry a signature while its chain is offline.
+- **Collect signatures.** Open each signer's link in the same browser or use **Add signatures** (+).
+  Safe Sync merges signatures in any order and counts each current owner once per transaction.
+  **Copy signature** shares just the signature data for a one-click batch.
+- **Large batches.** Safe Sync counts the full signing link against
+  [Telegram's 4,096-character message limit](https://core.telegram.org/bots/api#sendmessage).
+  When every transaction has the same number of signatures, Safe Sync can omit repeated row numbers
+  to fit the message. These compact links require a current build. If the link still exceeds the limit,
+  **Save as file** replaces **Copy link**. Drop the file on Safe Sync to open it or merge its signatures.
+- **Optional encryption.** Select **Require code** in **Review** if a leaked link alone must be
+  unreadable. This only helps if the code stays separate from the link. Safe Sync encrypts the
+  batch and signatures with
+  [AES-GCM](https://developer.mozilla.org/en-US/docs/Web/API/AesGcmParams). The URL changes to
+  `#private/…` and changes again as signatures are added. The same code unlocks those updates and
+  checks the original batch. Keep it to reopen the link after a reload. The app keeps it in tab memory,
+  encrypts local signature copies and disables raw signature export. Old links remain readable as before.
+- **Approve on-chain** is another way to skip the service. Each owner sends `approveHash(safeTxHash)`
+  to each Safe and pays gas. Approvals are public and remain on-chain. Safe Sync follows pending
+  approvals across reloads and lets you retry a dropped transaction.
 
-  Links are packed tightly: about 30 characters for each call that names a new address, so a batch of a
-  hundred such calls, fully signed, still fits one chat message. A batch too long for that gets a second
-  icon, **Save as file**. The file is only the link in a text file: dropped on Safe Sync it opens, and
-  dropped on the same batch already open it adds its signatures. If a batch outgrows the address bar,
-  **Copy link** still copies all of it.
-- **Approve on-chain.** Each signer sends `approveHash(safeTxHash)` to each Safe and pays its gas. Progress
-  is read from the Safes themselves, so everyone sees the same count, and anyone can execute a Safe once it
-  has enough. An approval still on its way is followed until it confirms, after a reload too, and isn't
-  sent twice; if it was dropped, the row lets you approve again.
+Both methods use the Safe's on-chain nonce without consulting the service queue. Coordinate nonces
+with other owners. Your configured RPCs see calldata during verification and simulation, and signatures
+when simulating or sending a signed execution. Use RPCs you trust. Safe reads and simulations skip
+off-chain gateways. Resolving an ENS name you enter while composing can use its resolver's gateway.
+Executed transactions are public.
 
-The choice goes in the link, so it's part of the fingerprint, and a version of Safe Sync that doesn't know it
-refuses the link instead of using the Safe service. Links made by earlier versions still open, as the same
-batch with the same fingerprint, and are passed on in the current, shorter format; a copy of Safe Sync from
-before that format can't open a new link. Before choosing:
+### How to check a signing link
 
-- The batch and its signatures sit after the link's `#`, which browsers don't send to the web host. The
-  signed address can end up in browser history, and in history sync if it's on. Anyone holding a signed
-  link with enough signatures can execute it once its nonce comes up, so only send it through trusted
-  channels.
-- Your RPC still sees the calldata (hash check, simulation) and, when you execute, the signed transaction.
-  Use one you trust for sensitive batches.
-- Each Safe's on-chain nonce is used, without checking what's queued in the Safe service or elsewhere.
-  Agree on nonces with the other owners.
-- On-chain approvals are public as soon as they're sent, and stay on-chain after execution.
+Open Safe Sync at a trusted address. Check the chain, Safe, nonce, targets, amounts and calls against
+what the group agreed to. A whole unsigned link can be replaced with another valid proposal. The link
+alone cannot identify its sender. For an independent check, click the fingerprint on the signing page
+to copy its full value and compare it with the proposer through a trusted channel. The displayed
+fingerprint is the first 128 bits of the full 256-bit value. It covers the ordered transactions and
+collection method. Older links show a longer fingerprint here than in older releases.
 
-Whichever way approvals come back, the link shows what each Safe's transaction does before anyone
-connects a wallet. Safe Sync unpacks MultiSend in execution order. It decodes each call, including calls
-to the Safe itself, with the ABI [Sourcify](https://sourcify.dev) verified for the target on that chain.
-The calldata must match the function's encoding exactly. The
-review shows the function, named arguments with exact values (arrays and tuples keep their shape), and
-whether Sourcify matched the deployed code exactly or all but its metadata. A proxy without the function
-is decoded by the one implementation Sourcify resolves it to, shown beside it and read again for each
-review. Anything not decoded is
-flagged with its selector, target and bytes. Each call is one numbered line, with the contract named once
-above them when they share it; a long list shows its first five with the rest a click away, and **Raw**
-shows each call as the bytes it sends. Titles and address labels come from the proposer: they're
-context, not proof.
+Safe Sync builds the review from the transaction bytes, ignoring shared titles, labels and draft text.
+It shows each call in order on the signing page. **Raw** shows the bytes. Expand a Safe's row for
+its transaction hash and details. Before signing, approving or executing, the app checks the chain,
+Safe state and [transaction hash](https://docs.safe.global/reference-smart-account/transactions/getTransactionHash)
+again. The URL, encryption and other owners' signatures do not change this hash. A signature for changed
+calldata does not count. Each owner signs individual Safe transactions. These signatures do not bind
+the group of transactions together or enforce execution order across Safes.
 
-Every review automatically looks up the verified ABI for each contract it needs. Your browser sends
-Sourcify the chain, contract address and requested fields. Calldata and signatures stay out of these
-requests. Safe Sync decodes the calls locally and reuses fresh cached ABIs. **View verified source**
-downloads source files on demand. Safe state and simulations use the configured RPCs.
+The app accepts ordinary calls and zero-value delegatecalls to supported MultiSendCallOnly contracts.
+It checks their runtime code against [Safe deployments](https://github.com/safe-global/safe-deployments)
+and requires ordinary calls with explicit nonzero targets inside the batch.
+
+For **Private via URL**, the browser uses fresh cached ABIs automatically. Choose **Decode with
+Sourcify** to look up missing details. Other modes look up verified ABIs automatically.
+[Sourcify](https://sourcify.dev) receives the chain, contract address and requested
+fields. Decoding happens locally. The app checks the function encoding against the original bytes,
+identifies proxy implementations and shows undecoded bytes. **View verified source** fetches source
+files on demand. Even a matching ABI cannot establish what a call will do when it executes.
 
 ## Good to know
 
-- **No backend.** The link carries every transaction in its `#` fragment, which browsers never send
-  to a server. Your browser reads the chains through public RPCs and talks to the Safe service and
-  Sourcify itself.
-- **Signatures aren't lost.** They're also kept in your browser and uploaded again whenever you open
-  the link. A link batch's signatures are kept apart and never uploaded, even if the same transaction
-  turns up in an ordinary link; they're always in the page's address too, so a browser that can't keep
-  them loses nothing that was copied.
+- **Local storage.** Private drafts stay in memory. This browser can remember signatures for the same
+  transaction, separately for link and service batches. Service signatures may be sent again when a
+  service batch opens. Save or share your updated link before closing the page, especially if browser
+  storage is unavailable.
 - **Queued transactions are left alone.** A Safe with something already queued and signed gets the
   next nonce after it, unless you choose to replace one. Review shows what each queued transaction does
   and how many owners have signed it; replacing one takes its nonce and leaves the rest of the queue.
@@ -215,8 +223,8 @@ field through layout. It uses local Safe contracts and a local ABI fixture. Comp
 same machine with the same browser.
 
 `src/safe.ts` is the core: finding Safes, owner sync, hashing, simulation and the link format.
-`src/service.ts` is the Safe service client, `src/sharing.ts` the signed links and on-chain approvals,
-and `src/app.ts` the UI.
+`src/service.ts` is the Safe service client, `src/sharing.ts` handles signed links and on-chain approvals,
+`src/private.ts` handles optional access codes and encryption, and `src/app.ts` is the UI.
 
 ## Host it
 

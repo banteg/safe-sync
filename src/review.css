@@ -1,4 +1,14 @@
 /* Review and signing share a transaction summary and the same expandable rows. */
+.verify-batch { max-width: 620px; margin: 5vh auto 0; }
+.protect { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; margin-left: 6px; }
+.protect input { width: 15px; height: 15px; min-height: 0; margin: 0; padding: 0; accent-color: var(--accent); appearance: auto; }
+.code-fallback { min-width: 0; max-width: 100%; flex: 1 1 260px; gap: 6px; }
+.code-fallback input { min-width: 0; flex: 1; }
+.unknown-bytes { display: block; font-size: 12px; max-height: 12em; overflow: auto; margin-top: 4px; }
+.review-calls .tap { overflow-wrap: anywhere; white-space: normal; max-width: 100%; text-align: left; color: var(--fg); }
+.review-calls, .change, .calls, .calls .call, .calls-head .targets { min-width: 0; overflow-wrap: anywhere; }
+.review-calls > .wrap .tap { margin-right: 8px; }
+.batch-meta .fingerprint { font-size: 12px; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .summary, .review-method, .method, .batch-meta, .summary > span, .share-review { display: flex; align-items: center; flex-wrap: wrap; }
 .summary { gap: 5px 16px; font-weight: 510; margin-top: -4px; }
 .summary > span { gap: 6px; }
@@ -7,7 +17,7 @@
 .review-method .info, .method .info { margin-left: -5px; }
 .share-review { gap: 7px; }
 .batch h1 { flex: 1; }
-.batch .text-btn { margin-right: -8px; }
+.batch > .title-row .text-btn { margin-right: -8px; }
 .batch-meta { margin-top: -5px; gap: 5px 12px; }
 .batch-copy { margin-left: auto; }
 .fingerprint { padding: 4px 8px; color: var(--accent); min-height: 28px; font: 580 13px var(--mono); background: var(--active); border-color: var(--selected); box-shadow: none; border-radius: var(--control); }
@@ -20,7 +30,7 @@
 .calls-head .grow { flex: 1 0 auto; max-width: 100%; }
 .calls-head .chip { padding-block: 1px; }
 .calls-head .targets { display: grid; align-items: start; gap: 4px 10px; max-width: 100%; }
-.targets:has(.target-safe) { grid-template-columns: minmax(min-content, 116px) minmax(0, 1fr); }
+.targets:has(.target-safe) { grid-template-columns: minmax(0, max-content) minmax(0, 1fr); }
 .target-safe .label { display: block; }
 .target-safe + .chips { min-height: 24px; }
 .targets .chips { gap: 4px; }
@@ -253,7 +263,7 @@ a.count:hover { color: var(--accent); background: var(--active); }
   .kv > span:nth-child(odd) { margin-top: 8px; }
   .steps { padding-left: 16px; }
   .origin, .steps .mono { font-size: 12px; }
-  .targets:has(.target-safe):has(.chip:nth-child(3)) { grid-template-columns: minmax(0, 1fr); }
+  .targets:has(.target-safe) { grid-template-columns: minmax(0, 1fr); }
   .sticky { padding-block: 10px; }
   .sticky .connect { font-size: 13px; padding-inline: 10px; }
   .review-card .footer:has(.share-review) { display: grid; grid-template-columns: auto 1fr; }
@@ -261,8 +271,7 @@ a.count:hover { color: var(--accent); background: var(--active); }
   .share-review { display: contents; }
   .share-review .button { justify-self: end; }
   .share-review button { grid-column: 1 / -1; }
-  .share-review button[aria-label="Save as file"] { grid-column: 1; }
-  .share-review button[aria-label="Save as file"] + button { grid-column: 2; }
+  .share-review .code-fallback { grid-column: 1 / -1; }
   .fingerprint { font-size: 12px; }
   .batch-meta { gap: 6px 12px; }
 }

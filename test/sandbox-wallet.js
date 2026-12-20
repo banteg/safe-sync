@@ -12,7 +12,8 @@
     localStorage.setItem('safesync:sandbox-run', cfg.runId)
   }
 
-  let chain = 1, account = cfg.accounts[1].address, rejectNext = false
+  // Delegate typed data has no chain ID and won't request a switch. Start on a real sandbox chain in both modes.
+  let chain = Number(Object.keys(cfg.rpcs)[0]), account = cfg.accounts[1].address, rejectNext = false
   const listeners = {}
   const emit = (event, value) => (listeners[event] || []).forEach(f => f(value))
   const fail = (message, code) => Object.assign(new Error(message), { code })

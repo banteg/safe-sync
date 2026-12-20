@@ -5,8 +5,9 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test'
 import { createWalletClient, encodeFunctionData, getAddress, http, parseAbi, publicActions, type Address, type Hex } from 'viem'
 import { build } from '../scripts/build'
-import { batchId, decodeBatch, encodeBatch, execData, normalizeSig, pack, packMultiSend, parseActions, prepareTarget, readSafe, safeTxHash, short, walletTypedData, type Batch, type Tx } from '../src/safe'
-import { approveData, encodeSigs, fileText } from '../src/sharing'
+import { createAccess, openLink, readAccess, sealLink } from '../src/private'
+import { batchId, batchKey, decodeBatch, encodeBatch, execData, normalizeSig, pack, packMultiSend, parseActions, prepareTarget, readSafe, safeTxHash, short, walletTypedData, type Batch, type Tx } from '../src/safe'
+import { approveData, encodeSigs, fileText, MAX_MESSAGE, readFile, signaturesFor } from '../src/sharing'
 import { startChrome, type Page } from './chrome'
 import { ACCOUNTS, SIMPLE_CHAIN_IDS, startSandbox, type Sandbox } from './sandbox'
 
@@ -44,6 +45,13 @@ beforeAll(async () => {
   chrome = await startChrome(process.env.CHROME!)
 }, 120_000)
 afterAll(() => { chrome?.stop(); server?.stop(true); sb?.stop() })
+
+async function unlock(p: Page, code: string) {
+  await p.until("document.querySelector('#batch-credential')", 'the access code prompt')
+  await p.type('#batch-credential', code)
+  await p.click('Unlock batch')
+  await p.until("document.querySelector('.batch .fingerprint')", 'the unlocked batch')
+}
 
 /** Picks the sandbox wallet's account and connects it (after a reload, the app may reconnect the wallet by itself). */
 async function connect(p: Page, a: Account) {
@@ -86,12 +94,14 @@ async function pasteIntoBatch(p: Page, text: string) {
 const here = (p: Page): Promise<string> => p.js('return location.href')
 /** A browser that won't store link signatures (a full or locked-down storage); everything else it stores as usual. */
 const NO_SIG_STORE = `const set = Storage.prototype.setItem
-Storage.prototype.setItem = function (k, v) { if (String(k).startsWith('safesync:link-proof:')) throw new DOMException('full', 'QuotaExceededError'); return set.call(this, k, v) }`
+Storage.prototype.setItem = function (k, v) { if (/^safesync:(link-proof|private):/.test(String(k))) throw new DOMException('full', 'QuotaExceededError'); return set.call(this, k, v) }`
 const refreshRow = (p: Page, chainId: number) => p.js(`document.querySelector('button[aria-label="Read Chain ${chainId} again"]').click()`)
 
-/** Waits until each Safe's row says these, in order: its count ("1/2"), or its status, or Execute. */
+/** Read the count separately from any Execute button beside it, or the row's status if there's no count. */
 const counts = (p: Page, want: string[]) => p.until(`JSON.stringify([...document.querySelectorAll('table.list tbody tr:not(.details) td.grow-cell')]
-  .map(td => td.innerText.trim().split('\\n')[0])) === ${JSON.stringify(JSON.stringify(want))}`, `the rows to read ${want.join(', ')}`)
+  .map(td => (td.querySelector('.count') ?? td).innerText.trim().split('\\n')[0])) === ${JSON.stringify(JSON.stringify(want))}`, `the rows to read ${want.join(', ')}`)
+
+const signerCounts = (p: Page): Promise<string> => p.js("return document.querySelector('section.card:last-of-type .signed-head .signature-counts')?.textContent")
 
 test.skipIf(!enabled)('signatures by link: composed without the service, signed in two browsers, merged in either order, executed by a third', async () => {
   // The proposer chose Private via URL before Review (the draft has it), so preparing asks the service nothing.
@@ -101,13 +111,22 @@ test.skipIf(!enabled)('signatures by link: composed without the service, signed 
   await proposer.until(`document.querySelector('.signing .seg.on')?.textContent.trim() === 'Private via URL'`, 'the approval method on Action')
   await proposer.click('Review 3 Safes')
   await proposer.until(`/3 ready to sign/.test(document.body.innerText) && !document.querySelector('main .spin')`, 'the review')
+  expect(await proposer.js("return document.querySelector('#protect-link').checked")).toBe(false)
+  expect(await proposer.text()).not.toMatch(/Anyone with|Link privacy options|Copy fingerprint|Copy access code/)
+  await proposer.js("document.querySelector('#protect-link').click()")
+  await proposer.until(proposer.button('Copy access code'), 'the optional encrypted link')
+  await checkNoOverflow(proposer)
   // Why nonces need agreeing on without the service is a hover away, not a paragraph.
   expect(await proposer.js(`return document.querySelector('.review-method .info')?.dataset.tip`)).toContain("Each Safe's on-chain nonce is used")
   expect(await proposer.text()).not.toContain('on-chain nonce is used')
   expect(await proposer.js(`return !!document.querySelector('button[aria-label="Save as file"]')`)).toBe(false) // a link this short is only copied
   await proposer.click('Copy signing link')
   const link = await proposer.copied()
-  const batch = await decodeBatch(link.split('#')[1])
+  await proposer.click('Copy access code')
+  const code = await proposer.copied(), access = await readAccess(code)
+  expect(link).toContain('#private/')
+  expect(link).not.toContain(code)
+  const batch = await decodeBatch((await openLink(access, link.split('#')[1])).batch)
   expect(batch.signing).toBe('link')
 
   // Two owners open their own copies of the link in fresh browsers, read how their signature will travel, sign, and copy
@@ -116,13 +135,16 @@ test.skipIf(!enabled)('signatures by link: composed without the service, signed 
     const p = await chrome.page()
     if (noStore) await p.cdp('Page.addScriptToEvaluateOnNewDocument', { source: NO_SIG_STORE })
     await p.go(link)
+    await unlock(p, code)
     await p.until(`document.querySelector('.method') && document.querySelector('button[aria-label="Add signatures"]')`, 'how signatures are shared')
     // How they travel is a label by the fingerprint, its explanation a hover away; nothing to paste into until asked.
     expect(await p.js(`return [document.querySelector('.method').textContent.trim(), document.querySelector('.method .info').dataset.tip]`)).toEqual(['Signatures by link', expect.stringContaining('not through the Safe service')])
     expect(await p.js(`return !!document.querySelector('.signature-input') || !!document.querySelector('button[aria-label="Save as file"]')`)).toBe(false)
     expect(await p.text()).not.toContain('Save signed batch')
-    // Who has signed heads the Safes, nobody yet; each Safe's count is on its own row, and nowhere else.
-    expect(await p.js("return [document.querySelector('section.card:last-of-type .signed-head')?.textContent.includes('nobody yet'), !!document.querySelector('.card.sticky .signed-by')]")).toEqual([true, false])
+    // The heading groups matching counts, keeping both thresholds visible even before anyone signs.
+    await counts(p, ['0/2', '0/2', '0/3'])
+    expect(await signerCounts(p)).toBe('0/2 · 0/3')
+    expect(await p.js("return !!document.querySelector('.card.sticky .signed-by')")).toBe(false)
     // Each Safe's row says the nonce its transaction is signed for, without opening it.
     expect(await p.js(`return [...document.querySelectorAll('table.list tbody tr:not(.details) .nonce')].map(e => e.textContent.trim())`)).toEqual(batch.txs.map(tx => `nonce ${tx.nonce}`))
     await connect(p, a)
@@ -131,6 +153,7 @@ test.skipIf(!enabled)('signatures by link: composed without the service, signed 
     await p.until(`/Signed all 3/.test(document.body.innerText)`, 'three signatures')
     // Beside the result: what's known here, and that the page's address holds it, in place of the link opened.
     const text = await p.text()
+    expect(await signerCounts(p)).toBe('1/2 · 1/3')
     expect(await p.js(`return [...document.querySelectorAll('.signers .signer .tap')].map(e => e.dataset.tip.toLowerCase())`)).toEqual([a.address.toLowerCase()])
     if (noStore) expect(text).toContain('Storage unavailable')
     await p.until(`location.href !== ${JSON.stringify(link)}`, 'the signatures in the address bar')
@@ -142,20 +165,27 @@ test.skipIf(!enabled)('signatures by link: composed without the service, signed 
     return { p, signed }
   }
   const a0 = await sign(A0), a1 = await sign(A1, true)
-  expect(a0.signed.startsWith(`${link}.`)).toBe(true)
+  expect(a0.signed).toContain('#private/')
+  expect(a0.signed).not.toContain(code)
+  expect((await openLink(access, a0.signed.split('#')[1])).sigs).toBeDefined()
   // Opening the original again, A0's browser has them, apart from the store an ordinary link uploads from, and its
   // address bar holds them again.
   await a0.p.go(link)
+  await unlock(a0.p, code)
   await connect(a0.p, A0)
-  await a0.p.until(`/Signed all 3/.test(document.body.innerText) && location.href === ${JSON.stringify(a0.signed)}`, 'the signatures after a reload')
+  await a0.p.until(`/Signed all 3/.test(document.body.innerText) && location.href !== ${JSON.stringify(link)}`, 'the signatures after a reload')
+  expect(await openLink(access, (await here(a0.p)).split('#')[1])).toEqual(await openLink(access, a0.signed.split('#')[1]))
   const keys: string[] = await a0.p.js('return Object.keys(localStorage)')
-  expect(keys.filter(k => k.startsWith('safesync:link-proof:'))).toHaveLength(3)
+  expect(keys.filter(k => k.startsWith('safesync:link-proof:'))).toEqual([])
+  expect(keys.filter(k => k.startsWith(access.storage))).toHaveLength(3)
+  expect(await a0.p.js('return JSON.stringify(localStorage)')).not.toContain(code)
   expect(keys.filter(k => k.startsWith('safesync:sig:'))).toEqual([])
 
   // Whoever gathers them opens one returned link and pastes the other, in either order, without connecting a wallet.
   const merge = async (open: string, then: string) => {
     const p = await chrome.page()
     await p.go(open)
+    await unlock(p, code)
     await p.until(p.button('Connect wallet'), 'no wallet')
     await counts(p, ['1/2', '1/2', '1/3'])
     // Opening a link shows its count without narrating the initial import.
@@ -172,23 +202,28 @@ test.skipIf(!enabled)('signatures by link: composed without the service, signed 
   // both signers' with nothing pasted, and what has enough can be executed.
   const opener = await chrome.page()
   await opener.go(a0.signed)
+  await unlock(opener, code)
   await counts(opener, ['1/2', '1/2', '1/3'])
   await opener.go(a1.signed)
+  await unlock(opener, code)
   await counts(opener, ['2/2', '2/2', '2/3'])
+  expect(await signerCounts(opener)).toBe('2/2 · 2/3')
   expect(await opener.js("return document.querySelectorAll('.signers .signer').length")).toBe(2)
   const coordinator = await merge(a0.signed, a1.signed)
   await counts(coordinator, ['2/2', '2/2', '2/3'])
   // Another batch's link is turned away.
   const other: Batch = { ...batch, txs: batch.txs.slice(0, 2) }
   await openPaste(coordinator)
-  await coordinator.type(PASTE, `${app}#${await encodeBatch(other)}.${a0.signed.slice(a0.signed.lastIndexOf('.') + 1)}`)
+  const otherBytes = await encodeBatch(other)
+  await coordinator.type(PASTE, `${app}#${await sealLink(await createAccess(otherBytes), otherBytes)}`)
   await coordinator.js(`document.querySelector('${PASTE}').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}))`)
-  await coordinator.until(`/That link is for a different batch/.test(document.body.innerText)`, 'the other batch refused')
+  await coordinator.until(`/access code does not match/.test(document.body.innerText)`, 'the other batch refused')
   // Still without a wallet, the coordinator copies one link with both; a browser that has never seen the batch opens it.
   await coordinator.click('Copy link')
   const merged = await coordinator.copied()
   const executor = await chrome.page()
   await executor.go(merged)
+  await unlock(executor, code)
   await executor.until("document.querySelectorAll('.signers .signer').length === 2", 'the merged link\'s signatures')
   await counts(executor, ['2/2', '2/2', '2/3'])
 
@@ -286,6 +321,7 @@ test.skipIf(!enabled)('an ordinary link with the same transactions as a link bat
   expect(await signedHere.js(`return document.querySelector('button[aria-label="Copy link"]').dataset.tip`)).toBe('Copy link')
   await connect(signedHere, A0)
   await signedHere.until(signedHere.button('Sign 1'), 'Sign')
+  expect(await signerCounts(signedHere)).toBe('0/3')
   expect(await signedHere.js(`return ${lit}`)).toEqual(['Sign 1'])
   await signedHere.click('Sign 1')
   await signedHere.until(`/Signed all 1/.test(document.body.innerText)`, 'a link signature')
@@ -297,6 +333,7 @@ test.skipIf(!enabled)('an ordinary link with the same transactions as a link bat
   // The link's button says what it carries, beside the one that copies the signature alone.
   expect(await signedHere.js(`return [...document.querySelectorAll('.signature-copy button')].map(b => b.dataset.tip)`)).toEqual(['Copy link with signature', 'Copy signature only'])
   // Who has signed so far is listed beside the count: here the connected account alone, marked as such.
+  expect(await signerCounts(signedHere)).toBe('1/3')
   expect(await signedHere.js(`return [...document.querySelectorAll('.signers .signer')].map(e => e.className + ' ' + e.querySelector('.tap').dataset.tip)`)).toEqual([`signer me ${A0.address}`])
   await signedHere.go(asLink)
   await connect(signedHere, A0)
@@ -398,7 +435,7 @@ test.skipIf(!enabled)('owner calls use the common verified ABI review and group 
   const second = encodeFunctionData({ abi, functionName: 'swapOwner', args: [A4.address, A1.address, EXECUTOR.address] })
   const tx = (chainId: number, data: Hex): Tx => ({ chainId, safe, to: safe, data, nonce: 0, operation: 0, value: '0' })
   // Two more Safes call the same external target with identical bytes. Only one address argument is “this Safe”.
-  const txs = [tx(ONE, first), tx(ONE, second), tx(TWO, first), { ...tx(ONE, first), safe: A0.address }, { ...tx(ONE, first), safe: A4.address }]
+  const txs = [tx(ONE, first), { ...tx(ONE, second), nonce: 1 }, tx(TWO, first), { ...tx(ONE, first), safe: A0.address }, { ...tx(ONE, first), safe: A4.address }]
   const batch: Batch = { title: 'Review calldata', created: Date.now(), labels: {}, src: null, signing: 'link', txs }
   const p = await chrome.page()
   const requests = await fakeSourcify(p, (chainId, address, fields) => {
@@ -409,8 +446,9 @@ test.skipIf(!enabled)('owner calls use the common verified ABI review and group 
     if (address === implementation) return { body: { ...base, abi, compilation: { name: 'Safe' } } }
     throw new Error('Unexpected Sourcify target ' + address)
   })
-  // Nobody connects a wallet or clicks anything: the review looks its contracts up by itself.
+  // With permission, the private review looks up its contracts without a wallet.
   await p.go(`${app}#${await encodeBatch(batch)}`)
+  await p.click('Decode with Sourcify')
   await p.until("document.querySelectorAll('.change .verified').length === 4 && document.querySelector('.change .undecoded')", 'each distinct interpretation and one unknown call')
   expect(await p.js(`return !!${p.button('Connect wallet')}`)).toBe(true)
   await expectNoReviewWideLookupUi(p)
@@ -420,8 +458,10 @@ test.skipIf(!enabled)('owner calls use the common verified ABI review and group 
   expect(marks.map(s => s.undecoded)).toEqual([false, false, true, false, false])
   expect(marks.map(s => s.verified)).toEqual([1, 1, 0, 1, 1])
   expect(groups[0]).toContain('swapOwner(prevOwner')
-  expect(groups[0]).toContain(short(A0.address))
-  expect(groups[1]).toContain(short(A4.address))
+  expect(groups[0]).toContain('nonce 0')
+  expect(groups[1]).toContain('nonce 1')
+  expect(groups[0]).toContain(A0.address)
+  expect(groups[1]).toContain(A4.address)
   for (const group of groups.slice(0, 2)) {
     expect(group).toContain('oldOwner'); expect(group).toContain('newOwner')
     expect(group).toContain('this Safe'); expect(group).not.toContain('Outgoing')
@@ -430,7 +470,7 @@ test.skipIf(!enabled)('owner calls use the common verified ABI review and group 
   expect(groups[2]).not.toContain('swapOwner')
   expect(groups.join(' ')).not.toContain('Decoding')
   expect(groups[3]).toContain('prevOwner this Safe')
-  expect(groups[4]).toContain('prevOwner ' + short(A0.address))
+  expect(groups[4]).toContain('prevOwner ' + A0.address)
   expect(groups[4]).not.toContain('this Safe')
   // Two contracts on ONE, plus its proxy resolution; one missing contract on TWO. Five Safes, still one request each.
   expect(requests.map(askedFor).sort()).toEqual([`${ONE} ${safe} abi,compilation.name`, `${ONE} ${safe} proxyResolution`, `${ONE} ${implementation} abi,compilation.name`, `${TWO} ${safe} abi,compilation.name`].sort())
@@ -468,6 +508,9 @@ test.skipIf(!enabled)('a full v1 ABI cache is scanned once, kept usable and evic
   const asked = await fakeSourcify(p, (chainId, address) => ({ body: { chainId, address, abi, runtimeMatch: 'exact_match' } }))
   const url = app + '#' + await encodeBatch({ title: 'Cache', created: Date.now(), labels: {}, src: null, signing: 'link', txs })
   await p.go(url)
+  await p.until("document.querySelector('.calls .verified') && document.querySelector('.calls .undecoded')", 'a local ABI and two cache misses')
+  expect(asked).toEqual([])
+  await p.click('Decode with Sourcify')
   await p.until("document.querySelector('.calls .verified') && !document.querySelector('.calls .busy')", 'the cached and new ABIs')
   expect(asked.map(a => a.url.pathname.split('/')[4]).sort()).toEqual([String(TWO), String(THREE)].sort())
   expect(await p.js('return window.scans')).toBe(1)
@@ -481,7 +524,8 @@ test.skipIf(!enabled)('a full v1 ABI cache is scanned once, kept usable and evic
   expect(keys[0]).toEqual(keys[1])
   expect(keys[0]).toEqual([...txs.map(t => key(t.chainId)), ...Array.from({ length: 297 }, (_, i) => 'old' + (i + 2))].sort())
   await p.go(url)
-  await p.until("document.querySelector('.calls .verified') && !document.querySelector('.calls .busy')", 'the persisted ABIs')
+  await p.until("document.querySelector('.calls .verified') && !document.querySelector('.calls .undecoded, .calls .busy')", 'all persisted ABIs decoded locally')
+  expect(await p.js(`return !!${p.button('Decode with Sourcify')}`)).toBe(false)
   expect(asked).toHaveLength(2)
   expect(await p.js('return window.scans')).toBe(0)
   await leave(p)
@@ -509,6 +553,7 @@ test.skipIf(!enabled)('a slow Sourcify: each call reads Decoding… with no warn
   const throttled = new Promise<void>(r => (release = r))
   const asked = await fakeSourcify(p, async (chainId, address) => { await throttled; return answer(chainId, address) })
   await p.go(`${app}#${fragment}`)
+  await p.click('Decode with Sourcify')
   // Held: every call reads as being decoded, neutrally, a delegatecall as one. Nothing is flagged unknown yet, no
   // lookup has failed, and nothing asks to be clicked.
   await p.until(`document.querySelectorAll('.change').length === 3 && [...document.querySelectorAll('.change')].map(c => c.innerText).join(' ').split('Decoding').length - 1 === 8`, 'eight calls decoding')
@@ -528,13 +573,13 @@ test.skipIf(!enabled)('a slow Sourcify: each call reads Decoding… with no warn
   const done = await summaries(p)
   expect(done.map(s => [s.undecoded, s.retry, s.verified])).toEqual([[false, 0, 1], [true, 0, 0], [false, 0, 6]])
   // One call: its contract above it. Six calls on six contracts: numbered, each with its contract beneath it.
-  const call = (to: Address, limit: number | bigint) => `configureReserve(reserve ${short(to)}, limit ${limit})`
-  expect(done[0].text).toContain(`1 call on ${short(VAULT)}`)
+  const call = (to: Address, limit: number | bigint) => `configureReserve(reserve ${to}, limit ${limit})`
+  expect(done[0].text).toContain(`1 call on ${VAULT}`)
   expect(done[0].text).toContain(`${call(VAULT, 11n)}✓`)
-  expect(done[1].text).toContain(`1 call on ${short(UNKNOWN)}`)
+  expect(done[1].text).toContain(`1 call on ${UNKNOWN}`)
   expect(done[1].text).toContain('Unknown delegatecall selector 0x12345678, 4 bytes')
   expect(done[2].text).toContain('6 calls')
-  for (const [i, to] of MANY.entries()) expect(done[2].text).toContain(`${i + 1} ${call(to, i)}✓ on ${short(to)}`)
+  for (const [i, to] of MANY.entries()) expect(done[2].text).toContain(`${i + 1} ${call(to, i)}✓ on ${to}`)
   await expectNoReviewWideLookupUi(p)
   // Each contract once, however often the review drew itself while waiting.
   expect(asked.map(askedFor).sort()).toEqual(all)
@@ -579,8 +624,9 @@ test.skipIf(!enabled)("before any wallet: calls decoded by their contracts' veri
   })
   const link = `${app}#${await encodeBatch({ title: 'Reserves', created: Date.now(), txs, labels: {}, src: null, signing: 'link' })}`
   const main = async () => (await p.js(`return document.querySelector('main section').innerText`)).replace(/\s+/g, ' ') as string
-  // A link batch, opened without a wallet: nobody clicks anything, and its calls are looked up by themselves.
+  // A private link batch, after opting into lookups without a wallet.
   await p.go(link)
+  await p.click('Decode with Sourcify')
   const settled = `document.querySelectorAll('.change').length === 4 && document.querySelectorAll('.change .verified').length === 4 && document.querySelector('.change .undecoded')
     && [...document.querySelectorAll('.change button')].some(b => b.textContent.trim() === 'Retry lookup') && !/Decoding/.test(document.querySelector('main section').innerText)`
   await p.until(settled, 'the verified calls, one unknown and one lookup failed')
@@ -593,17 +639,17 @@ test.skipIf(!enabled)("before any wallet: calls decoded by their contracts' veri
   expect(text).toContain('configureReserve(reserve')
   expect(text.replace(/,/g, '')).toContain('limit 372819')
   expect(text.replace(/,/g, '')).toContain('limit 372821')
-  expect(text).toMatch(/setRoutes\(routes \[\(target 0x\w+…\w+, weight 3\), \(target this Safe, weight 9223372036854775808\)\], tag 0x/)
+  expect(text).toMatch(/setRoutes\(routes \[\(target 0x\w{40}, weight 3\), \(target this Safe, weight 9223372036854775808\)\], tag 0x/)
   expect(text).toContain(`rebalance(amounts [1, ${big}], to this Safe)`)
-  expect(text).toContain(`1 call on ${short(PROXY)}`)
+  expect(text).toContain(`1 call on ${PROXY}`)
   // A contract Sourcify doesn't have stays unknown, marked on its own summary with its selector, target and bytes. One it
   // couldn't be asked about offers one Retry lookup, on that summary; nothing is said review-wide.
   const UNVERIFIED_AT = 'Unknown call selector 0x12345678, 6 bytes'
   let marks = await summaries(p)
   expect(marks.map(s => [s.undecoded, s.retry, s.verified])).toEqual([[false, 0, 3], [false, 0, 1], [true, 0, 0], [false, 1, 0]])
   expect(marks[2].text).toContain(UNVERIFIED_AT)
-  expect(marks[2].text).toContain(`1 call on ${short(UNVERIFIED)}`)
-  expect(marks[3].text).toContain(short(OFFLINE))
+  expect(marks[2].text).toContain(`1 call on ${UNVERIFIED}`)
+  expect(marks[3].text).toContain(OFFLINE)
   expect(marks[3].text).not.toContain('configureReserve(')
   await expectNoReviewWideLookupUi(p)
   expect(await p.js(`return !!${p.button('Try again')}`)).toBe(false)
@@ -627,8 +673,8 @@ test.skipIf(!enabled)("before any wallet: calls decoded by their contracts' veri
   expect(await p.js(`return [...document.querySelectorAll('.change .verified')].map(e => e.dataset.tip).filter(t => !t.startsWith('Decoded with the verified ABI of ') || /match/.test(t))`)).toEqual([])
   marks = await summaries(p)
   expect(marks.map(s => [s.undecoded, s.retry, s.verified])).toEqual([[false, 0, 3], [false, 0, 1], [true, 0, 0], [false, 0, 1]])
-  expect(marks[3].text).toContain(`1 call on ${short(OFFLINE)}`)
-  expect(marks[3].text).toContain(`configureReserve(reserve ${short(VAULT)}, limit 5)✓`)
+  expect(marks[3].text).toContain(`1 call on ${OFFLINE}`)
+  expect(marks[3].text).toContain(`configureReserve(reserve ${VAULT}, limit 5)✓`)
   // Asked again once for the contract that failed, nothing else.
   expect(asked.filter(a => askedFor(a) === `8453 ${OFFLINE} abi,compilation.name`)).toHaveLength(2)
   expect(asked).toHaveLength(7)
@@ -656,6 +702,7 @@ test.skipIf(!enabled)("before any wallet: calls decoded by their contracts' veri
   await p.until(`new Promise(r => { const q = indexedDB.open('safesync-verified'); q.onsuccess = () => { const c = q.result.transaction('abi').objectStore('abi').count(); c.onsuccess = () => r(c.result >= 4) } })`, 'the cache written')
   const before = asked.length
   await p.go(link)
+  await p.click('Decode with Sourcify')
   await p.until(`document.querySelectorAll('.change .verified').length === 5 && document.querySelector('.change .undecoded') && !/Decoding/.test(document.querySelector('main section').innerText)`, 'the cached calls')
   const again = asked.slice(before).map(askedFor)
   expect(again.filter(w => ![`10 ${PROXY} proxyResolution`, `42161 ${UNVERIFIED} abi,compilation.name`].includes(w))).toEqual([])
@@ -676,7 +723,7 @@ test.skipIf(!enabled)("before any wallet: calls decoded by their contracts' veri
   await leave(q) // it reads the Safe service, as an ordinary batch does: the tests after this one count none
 }, 90_000)
 
-test.skipIf(!enabled)("composing: Review decodes the draft's calls by itself however it's signed, each contract asked once, the Safe service only when chosen", async () => {
+test.skipIf(!enabled)("composing: private ABI lookup waits for permission, each contract asked once, the Safe service only when chosen", async () => {
   sb.service.requests.length = 0
   const MULTISEND = '0x40A2aCCbd92BCA938b02010E17A5b8929b49130D', abi = parseAbi(['function multiSend(bytes transactions) payable'])
   const data = encodeFunctionData({ abi, functionName: 'multiSend', args: ['0x'] })
@@ -712,7 +759,7 @@ test.skipIf(!enabled)("composing: Review decodes the draft's calls by itself how
   await p.type(field, source)
   await p.until(`/from a Transaction Builder file/.test(document.body.innerText)`, 'the source read')
   await p.click('Review 3 Safes')
-  // The draft shares by link (the sandbox's draft): decoded with no click, no wallet, and the Safe service asked nothing.
+  // The private draft asks before looking up contracts. No wallet or Safe service is needed.
   const decoded = (mode: string) => p.until(`document.querySelector('.review-method b')?.textContent.trim() === ${JSON.stringify(mode)} && !document.querySelector('.signing .seg') && /3 ready to/.test(document.body.innerText)
     && document.querySelectorAll('.change').length === 1 && document.querySelectorAll('.change .verified').length === 1 && !/Decoding/.test(document.querySelector('main section').innerText)`, `the call decoded, the same on every Safe (${mode})`)
   const changeMethod = async (mode: string) => {
@@ -722,6 +769,9 @@ test.skipIf(!enabled)("composing: Review decodes the draft's calls by itself how
     await p.click('Review 3 Safes')
     await decoded(mode)
   }
+  await p.until(p.button('Decode with Sourcify'), 'the private lookup choice')
+  expect(asked).toEqual([])
+  await p.click('Decode with Sourcify')
   await decoded('Private via URL')
   const once = SIMPLE_CHAIN_IDS.map(id => `${id} ${MULTISEND} abi,compilation.name`).sort()
   expect(asked.map(askedFor).sort()).toEqual(once)
@@ -808,9 +858,10 @@ test.skipIf(!enabled)('Manage proposers is Action for the selected Safes, and le
 
 test.skipIf(!enabled)('a late source lookup cannot clear the review of a different action', async () => {
   const p = await chrome.page(), hash = '0x' + 'ef'.repeat(32)
-  await p.go(app)
+  // Start without discovery so its private draft cannot overwrite the service fixture while we seed it.
+  await p.go(app + '#private/fixture')
   const source = `https://app.safe.global/transactions/tx?safe=eth:${sb.team}&id=multisig_${sb.team}_${hash}`
-  await p.js(`const draft = JSON.parse(localStorage.getItem('safesync:draft'))
+  await p.js(`const draft = window.__SANDBOX__.draft
     localStorage.setItem('safesync:draft', JSON.stringify({ ...draft, mode: 'replicate', signing: 'service', source: ${JSON.stringify(source)} }))`)
   await p.cdp('Page.addScriptToEvaluateOnNewDocument', { source: `const originalFetch = window.fetch.bind(window)
     window.fetch = (url, init) => String(url).endsWith('/${hash}/')
@@ -848,6 +899,9 @@ test.skipIf(!enabled)('opening a draft that failed preflight still decodes its c
   await p.click('Review 3 Safes')
   await p.until(`/3 need attention/.test(document.body.innerText)`, 'all simulations failed')
   await p.js(`document.querySelector('button[aria-label^="Details for"]').click()`)
+  await p.until(p.button('Decode with Sourcify'), 'the private lookup choice for a failed draft')
+  expect(asked).toEqual([])
+  await p.click('Decode with Sourcify')
   await p.until(`document.querySelector('tr.details')?.innerText.includes('Retry lookup')`, 'the expanded call tried its lookup')
   expect(asked).toHaveLength(1)
   offline = false
@@ -875,7 +929,7 @@ async function copyLinkOf(p: Page) {
 
 test.skipIf(!enabled)('equal participants: each address bar holds every signature known there, any page merges any link, tabs share theirs, and devices converge on one link', async () => {
   // On the second chain the Safe is 2-of-4 (A0, A1 and the two added); on the third, 3-of-3 (A0, A1, A4).
-  const link = `${app}#${await encodeBatch({ title: 'Peers', created: Date.now(), txs: [await noop(TWO), await noop(THREE)], labels: {}, src: null, signing: 'link' })}`
+  const link = `${app}#${await encodeBatch({ title: '', created: Date.now(), txs: [await noop(TWO), await noop(THREE)], labels: {}, src: null, signing: 'link' })}`
   const sign = async (p: Page, a: Account, n: number) => {
     await connect(p, a)
     const before = await here(p)
@@ -897,6 +951,7 @@ test.skipIf(!enabled)('equal participants: each address bar holds every signatur
   const withCarol = await copyLinkOf(tab)
   await alice.until(`location.href === ${JSON.stringify(withCarol)}`, "the other tab's signature in the first")
   await counts(alice, ['1/2', '2/3'])
+  expect(await signerCounts(alice)).toBe('1/2 · 2/3')
 
   // A slow chain must not delay carrying its proof or signing the healthy chain.
   const slow = await chrome.page()
@@ -904,6 +959,7 @@ test.skipIf(!enabled)('equal participants: each address bar holds every signatur
   try {
     await slow.go(aliceLink)
     await counts(slow, ['1/2', 'owner check pending'])
+    expect(await signerCounts(slow)).toBe('1/2 · –/–')
     await connect(slow, A1)
     await slow.click('Sign 1')
     await slow.until('location.href !== ' + JSON.stringify(aliceLink), 'the new signature in the address bar', 5000)
@@ -911,6 +967,7 @@ test.skipIf(!enabled)('equal participants: each address bar holds every signatur
     const combined = await copyLinkOf(slow)
     await delayed.release()
     await counts(slow, ['2/2', '1/3'])
+    expect(await signerCounts(slow)).toBe('2/2 · 1/3')
     await slow.until(slow.button('Execute'), 'the ready row\'s Execute')
     expect(await here(slow)).toBe(combined)
   } finally { await slow.cdp('Fetch.disable') }
@@ -946,6 +1003,7 @@ test.skipIf(!enabled)('equal participants: each address bar holds every signatur
   await reading.release()
   // Every Safe at its threshold: each keeps its count, and the card's steps are Connect and Execute, the link a tool beside them.
   await counts(clean, ['2/2', '3/3'])
+  expect(await signerCounts(clean)).toBe('2/2 · 3/3')
   expect(await here(clean)).toBe(all)
   const steps = `[...document.querySelectorAll('.card.sticky .flow-step')].map(s => s.querySelector('.step-n').textContent + ' ' + s.className.split(' ').pop() + ' ' + s.querySelector('.step-label').textContent)`
   const acts = `[...document.querySelectorAll('.card.sticky .flow-act button, .card.sticky .flow-tools button')].map(b => (b.textContent.trim() || b.getAttribute('aria-label')) + (b.disabled ? ' (off)' : '') + (b.classList.contains('glint') ? ' (lit)' : ''))`
@@ -994,7 +1052,7 @@ test.skipIf(!enabled)('equal participants: each address bar holds every signatur
 
 test.skipIf(!enabled)('opening overlapping links updates the address bar and Copy link in both tabs', async () => {
   const tx = await noop(THREE), hash = safeTxHash(tx)
-  const batch: Batch = { title: 'Overlapping links', created: Date.now(), txs: [tx], labels: {}, src: null, signing: 'link' }
+  const batch: Batch = { title: '', created: Date.now(), txs: [tx], labels: {}, src: null, signing: 'link' }
   const base = `${app}#${await encodeBatch(batch)}.`
   const proofs = await Promise.all([A0, A1, A4].map(async a => ({ i: 0, owner: a.address, sig: await a.sign({ hash }) })))
   const first = base + encodeSigs(batch, proofs.slice(0, 2)), second = base + encodeSigs(batch, proofs.slice(1))
@@ -1084,18 +1142,20 @@ test.skipIf(!enabled)('paste waits for owner reads without blocking a peer link 
 const dropFile = (p: Page, name: string, text: string, over = false) => p.js(`const dataTransfer = new DataTransfer(); dataTransfer.items.add(new File([${JSON.stringify(text)}], ${JSON.stringify(name)}, { type: 'text/plain' }))
   for (const type of ${JSON.stringify(over ? ['dragenter', 'dragover'] : ['dragenter', 'dragover', 'drop'])}) window.dispatchEvent(new DragEvent(type, { dataTransfer, bubbles: true, cancelable: true }))`)
 
+// Keep what Save as file writes for the test to read, in place of a download.
+const captureFile = (p: Page) => p.cdp('Page.addScriptToEvaluateOnNewDocument', { source: `URL.createObjectURL = blob => { blob.text().then(t => { window.__saved = t }); return 'about:blank#saved' }
+  HTMLAnchorElement.prototype.click = function () { window.__savedAs = this.download }` })
+
 test.skipIf(!enabled)('a batch too long to paste travels as a file: saved from its icon, opened by dropping it, and its signatures added by dropping it on the same batch', async () => {
   // Calldata no link can shorten: random bytes, sent to an account. Far more than one chat message, or this address bar, holds.
   const data = `0x${Array.from(crypto.getRandomValues(new Uint8Array(60_000)), b => b.toString(16).padStart(2, '0')).join('')}` as Hex
-  const batch: Batch = { title: 'Long', created: Date.now(), txs: [{ ...(await noop(TWO, A0.address)), data }], labels: {}, src: { mode: 'replicate' }, signing: 'link' }
+  const batch: Batch = { title: '', created: Date.now(), txs: [{ ...(await noop(TWO, A0.address)), data }], labels: {}, src: null, signing: 'link' }
   const url = `${app}#${await encodeBatch(batch)}`
   expect(url.length).toBeGreaterThan(65_536)
   const fresh = async (noSignatureStorage = false) => {
     const p = await chrome.page()
     await fakeSourcify(p, () => ({ status: 404 }))
-    // What Save as file writes is kept for the test to read, in place of a download.
-    await p.cdp('Page.addScriptToEvaluateOnNewDocument', { source: `URL.createObjectURL = blob => { blob.text().then(t => { window.__saved = t }); return 'about:blank#saved' }
-      HTMLAnchorElement.prototype.click = function () { window.__savedAs = this.download }` })
+    await captureFile(p)
     if (noSignatureStorage) await p.cdp('Page.addScriptToEvaluateOnNewDocument', { source: NO_SIG_STORE + `
       for (const key of ['replaceState', 'pushState']) {
         const original = history[key].bind(history)
@@ -1115,8 +1175,8 @@ test.skipIf(!enabled)('a batch too long to paste travels as a file: saved from i
   expect(await signer.js(`return document.querySelectorAll('input[type=file]').length`)).toBe(0)
   await dropFile(signer, 'by-hand.txt', `Please sign:\n${url}\n`)
   await opened(signer, '0/2')
-  expect(await here(signer)).toBe(app) // too long for this address bar: Copy link says so, and still copies it whole
-  expect(await signer.js(`return document.querySelector('button[aria-label="Copy link"]').dataset.tip`)).toContain("address bar can't hold")
+  expect(await here(signer)).toBe(app) // too long for this address bar, still saved in full
+  expect(await signer.js(`return !!document.querySelector('button[aria-label="Copy link"]')`)).toBe(false)
   await connect(signer, A0)
   await signer.click('Sign 1')
   await signer.until(`/Signed all 1/.test(document.body.innerText)`, 'signed')
@@ -1124,13 +1184,11 @@ test.skipIf(!enabled)('a batch too long to paste travels as a file: saved from i
   await signer.js(`document.querySelector('button[aria-label="Settings"]').click()`)
   await signer.js(`document.querySelector('button[aria-label="Close settings"]').click()`)
   await opened(signer, '1/2')
-  await signer.click('Copy link')
-  const full = await signer.copied()
-  expect(full.startsWith(`${url}.`)).toBe(true)
-  // Too long for a chat message, so a second icon saves it as a file, named by its fingerprint. Its tooltip says why.
-  expect(await signer.js(`return document.querySelector('button[aria-label="Save as file"]').dataset.tip`)).toContain('too long for one chat message')
+  expect(await signer.js(`return document.querySelector('button[aria-label="Save as file"]').dataset.tip`)).toContain('4,096')
   await signer.click('Save as file')
   const signedFile = await saved(signer)
+  const full = signedFile.text.split('\n')[1]
+  expect(full.startsWith(`${url}.`)).toBe(true)
   expect(signedFile).toEqual({ name: `safe-sync-${batchId(batch)}.txt`, text: fileText(full) })
   await signer.click('Copy signature')
   const raw = await signer.copied()
@@ -1167,7 +1225,7 @@ test.skipIf(!enabled)('a link from before the short format is passed on short, a
   // Transaction Builder file it came from.
   const data = encodeFunctionData({ abi: parseAbi(['function getThreshold() view returns (uint256)']) }) // on the Safe itself: it changes nothing
   const txs = await Promise.all([ONE, TWO, THREE].map(async chainId => ({ ...(await noop(chainId)), data })))
-  const batch: Batch = { title: 'Call getThreshold on 3 Safes', created: Date.now(), txs, labels: {}, src: { mode: 'replicate' }, signing: 'link' }
+  const batch: Batch = { title: '', created: Date.now(), txs, labels: {}, src: null, signing: 'link' }
   const source = JSON.stringify({ version: '1.0', chainId: String(ONE), meta: { name: 'Transfer', description: Array.from(crypto.getRandomValues(new Uint8Array(2000)), b => b.toString(16).padStart(2, '0')).join(''), createdFromSafeAddress: sb.team }, transactions: [{ to: sb.team, value: '0', data }] })
   const draft = { safes: [sb.team], mode: 'replicate', owners: [], threshold: null, startedFrom: '', excluded: [], source, nonces: {}, signing: 'link' }
   const old = `${app}#${await pack(JSON.stringify({ v: 2, m: 'link', title: batch.title, created: batch.created, labels: {}, src: draft,
@@ -1195,28 +1253,31 @@ test.skipIf(!enabled)('a link from before the short format is passed on short, a
   await editor.click('Review 3 Safes')
   await editor.until(`/3 ready to sign/.test(document.body.innerText) && !document.querySelector('main .spin')`, 'the review again')
   await editor.click('Copy signing link')
-  const again = await decodeBatch((await editor.copied()).split('#')[1])
+  const oneClick = await editor.copied()
+  expect(oneClick).not.toContain('#private/')
+  expect(await editor.text()).not.toContain('Copy access code')
+  const again = await decodeBatch(oneClick.split('#')[1])
   expect(again.txs).toEqual(batch.txs)
   expect(batchId(again)).toBe(batchId(batch))
-  expect(again.src).toEqual({ mode: 'replicate' })
+  expect(again.src).toBeNull()
   expect(sb.service.requests).toEqual([])
 }, 120_000)
 
-test.skipIf(!enabled)('a long list of calls shows its first five with the rest one click away, and each call as its bytes on request', async () => {
+test.skipIf(!enabled)('a signing link shows every call by default, and the full bytes on request', async () => {
   const VAULT = getAddress(`0x${'c0de'.repeat(10)}`), configure = (limit: bigint) => encodeFunctionData({ abi: parseAbi(['function configureReserve(address reserve, uint256 limit)']), args: [VAULT, limit] })
   const calls = Array.from({ length: 12 }, (_, i) => ({ to: VAULT, value: 0n, data: configure(BigInt(i)) }))
   const tx: Tx = { ...(await noop(ONE)), to: '0x40A2aCCbd92BCA938b02010E17A5b8929b49130D', data: packMultiSend(calls), operation: 1 }
   const p = await chrome.page()
   await fakeSourcify(p, (chainId, address) => ({ body: { chainId: String(chainId), address, match: 'exact_match', runtimeMatch: 'exact_match', abi: parseAbi(['function configureReserve(address reserve, uint256 limit)']), compilation: { name: 'ReserveVault' } } }))
   await p.go(`${app}#${await encodeBatch({ title: 'Reserves', created: Date.now(), txs: [tx], labels: {}, src: null, signing: 'link' })}`)
+  await p.click('Decode with Sourcify')
   const rows = `[...document.querySelectorAll('.calls > li')].map(li => li.innerText.replace(/\\s+/g, ' '))`
-  await p.until(`document.querySelectorAll('.calls .verified').length === 5`, 'the first five calls, decoded')
+  await p.until(`document.querySelectorAll('.calls .verified').length === 12`, 'all twelve calls, decoded')
   // The contract every call is made on is said once, above them; each line is its number and its call.
-  expect(await p.js(`return document.querySelector('.calls-head .grow').innerText.replace(/\\s+/g, ' ')`)).toBe(`12 calls on ${short(VAULT)}`)
-  expect(await p.js(`return ${rows}`)).toEqual([0, 1, 2, 3, 4].map(i => `${i + 1} configureReserve(reserve ${short(VAULT)}, limit ${i})✓`))
+  expect(await p.js(`return document.querySelector('.calls-head .grow').innerText.replace(/\\s+/g, ' ')`)).toBe(`12 calls on ${VAULT}`)
+  expect(await p.js(`return ${rows}`)).toEqual(calls.map((_, i) => `${i + 1} configureReserve(reserve ${VAULT}, limit ${i})✓`))
   const more = `document.querySelector('.more-calls')`
-  expect(await p.js(`return [${more}.innerText.trim(), ${more}.getAttribute('aria-expanded'), !!${more}.querySelector('svg')]`)).toEqual(['Show 7 more calls', 'false', true])
-  await p.click('Show 7 more calls')
+  expect(await p.js(`return [${more}.innerText.trim(), ${more}.getAttribute('aria-expanded'), !!${more}.querySelector('svg')]`)).toEqual(['Show fewer', 'true', true])
   await p.until(`document.querySelectorAll('.calls > li').length === 12 && document.querySelectorAll('.calls .verified').length === 12`, 'every call')
   // As bytes: what each call sends, in full, to check against another source.
   await p.click('Raw')
@@ -1224,7 +1285,254 @@ test.skipIf(!enabled)('a long list of calls shows its first five with the rest o
   await p.click('Decoded')
   await p.click('Show fewer')
   await p.until(`document.querySelectorAll('.calls > li').length === 5`, 'the list folded again')
+  await p.click('Show 7 more calls')
+  await p.until(`document.querySelectorAll('.calls > li').length === 12`, 'all twelve calls again')
   // An address in a call is copied by clicking it.
   await p.js(`document.querySelector('.calls .tap').click()`)
   expect(await p.copied()).toBe(VAULT)
 }, 60_000)
+
+/** Watch the sandbox's own requests. Its local test wallet signs via eth_signTypedData_v4 on the local chain. */
+async function observeRequests(p: Page) {
+  const out: { url: string; body: string; method: string; params: any[] }[] = []
+  p.on('Network.requestWillBeSent', ({ type, request }) => {
+    if (!['Fetch', 'XHR', 'Ping'].includes(type)) return
+    let rpc
+    try { rpc = JSON.parse(request.postData) } catch {}
+    out.push({ url: request.url, body: request.postData ?? '', method: rpc?.method, params: rpc?.params ?? [] })
+  })
+  await p.cdp('Network.enable', { maxPostDataSize: 1024 * 1024 })
+  return out
+}
+const signingFixture = (tx: Tx): Batch => ({ title: '', created: Date.now(), txs: [tx], labels: {}, src: null, signing: 'link' })
+const ownerProof = async (tx: Tx, a: Account) => {
+  const data = JSON.parse(walletTypedData(tx)); delete data.types.EIP712Domain
+  return { i: 0, owner: a.address, sig: normalizeSig(await a.signTypedData(data)) }
+}
+const checkNoOverflow = async (p: Page, widths = [320, 390, 720, 1260]) => {
+  for (const width of widths) {
+    await p.cdp('Emulation.setDeviceMetricsOverride', { width, height: 780, deviceScaleFactor: 1, mobile: false })
+    const over = await p.js(`await document.fonts.ready
+      return [...document.querySelectorAll('html, .verify-batch, .code-fallback, .review-method, .share-review, .review-card .footer, .review-calls, .batch-meta, .change, .call, .unknown-bytes, .review-calls .tap')]
+        .filter(el => el.scrollWidth > el.clientWidth + 1 && el.clientWidth > 0).map(el => [el.className || el.tagName, el.scrollWidth, el.clientWidth])`)
+    expect({ width, over }).toEqual({ width, over: [] })
+  }
+}
+
+test.skipIf(!enabled)('a full Telegram message fits all 42 approvals, one more character switches to a file', async () => {
+  const tx = await noop(THREE)
+  const b = { ...signingFixture(tx), txs: Array.from({ length: 14 }, (_, i) => ({ ...tx, nonce: tx.nonce + i })) }
+  const encoded = await encodeBatch(b)
+  const proofs = await Promise.all(b.txs.flatMap((t, i) => [A0, A1, A4].map(async a => ({ ...await ownerProof(t, a), i }))))
+  const indexed = encodeSigs(b, proofs), compact = encodeSigs(b, proofs, 35 + 65 * proofs.length)
+  expect(indexed.length - compact.length).toBe(112)
+  // Vary the hosting path to hit the exact limit, including the origin, hash and separator.
+  const size = app.length + 1 + encoded.length + 1 + compact.length
+  const url = (n: number) => app + 'x'.repeat(n - size) + '#' + encoded + '.' + indexed
+  const sender = await chrome.page(), receiver = await chrome.page()
+  await sender.go(url(MAX_MESSAGE))
+  const text = await copyLinkOf(sender)
+  expect(text).toHaveLength(4096)
+  expect(text.endsWith('.' + compact)).toBe(true)
+  expect(await signaturesFor(b, readFile(fileText(text)))).toEqual(await signaturesFor(b, { sigs: indexed }))
+  await receiver.go(text)
+  await receiver.until("document.querySelector('.signature-counts')?.textContent === '3/3'", 'all approvals recovered')
+  await sender.go(url(MAX_MESSAGE + 1))
+  await sender.until(`document.querySelector('button[aria-label="Save as file"]:not(:disabled)')`, 'the oversized file')
+  expect(await sender.js(`return !!document.querySelector('button[aria-label="Copy link"]')`)).toBe(false)
+  expect(await here(sender)).toBe(url(MAX_MESSAGE + 1))
+  await leave(sender)
+  await leave(receiver)
+}, 45_000)
+
+test.skipIf(!enabled)('one click ignores supplied labels and drafts, and the wallet gets exactly the displayed transfer', async () => {
+  const tx = { ...await noop(ONE, A1.address), value: '9007199254740993', data: '0x11223344556677889900aabbccdd' as Hex }
+  const source = { ...signingFixture(tx), title: 'Misleading title', labels: { [tx.to.toLowerCase()]: 'Untrusted recipient' },
+    src: { mode: 'replicate', source: 'Different action', loaded: { source: 'Different action', lines: 'threshold 1', note: 'Untrusted note' } } }
+  const p = await chrome.page(), seen = await observeRequests(p)
+  await p.go(`${app}?tracking=ignore#${await encodeBatch(source)}`)
+  await p.until("document.querySelector('.batch .fingerprint') && document.querySelector('.count')", 'directly on the signing page')
+  const contents = await p.js("return document.querySelector('.batch').innerText")
+  expect(contents).toContain(tx.to)
+  expect(contents).toContain(tx.data)
+  expect(contents).toContain(tx.value + ' wei')
+  expect(contents).not.toMatch(/Misleading|Untrusted|Different action/)
+  expect(await p.js("return !!document.querySelector('#batch-credential')")).toBe(false)
+  await checkNoOverflow(p)
+  await p.js("document.querySelector('button.fingerprint').click()")
+  expect(await p.copied()).toBe(batchKey(source))
+  await connect(p, A0)
+  await p.click('Sign 1')
+  await p.until('/Signed all 1/.test(document.body.innerText)', 'one signature')
+  const request = seen.filter(r => r.method === 'eth_signTypedData_v4')
+  expect(request).toHaveLength(1)
+  expect(JSON.parse(request[0].params[1])).toEqual(JSON.parse(walletTypedData(tx)))
+  const shared = await copyLinkOf(p)
+  expect(shared.startsWith(app + '#')).toBe(true)
+  const clean = await decodeBatch(shared.split('#')[1].split('.')[0])
+  expect(clean).toEqual({ ...source, title: '', labels: {}, src: null })
+  expect(seen.every(r => r.url.startsWith(sb.rpc[ONE]))).toBe(true)
+  await p.click('Edit')
+  await p.until("document.querySelector('textarea[aria-label=\"Transaction to copy\"]')?.value.includes('0x11223344')", 'Edit from the signed bytes')
+  expect(await p.text()).not.toContain('Untrusted note')
+  await leave(p)
+}, 45_000)
+
+test.skipIf(!enabled)('encrypted files and URLs reveal no batch or requests before a valid code, including after navigation', async () => {
+  const data = `0x${Array.from(crypto.getRandomValues(new Uint8Array(5000)), b => b.toString(16).padStart(2, '0')).join('')}` as Hex
+  const tx = { ...await noop(ONE, A1.address), data }
+  const b = signingFixture(tx), encoded = await encodeBatch(b)
+  const access = await createAccess(encoded), wrong = await createAccess(encoded)
+  const proof = await ownerProof(tx, A0), sigs = encodeSigs(b, [proof])
+  const url = `${app}#${await sealLink(access, encoded, sigs)}`
+  const p = await chrome.page(), requests = await observeRequests(p)
+  await captureFile(p)
+  await p.go(url)
+  const locked = `document.querySelector('#batch-credential') && !document.querySelector('.batch, .transactions, .wallet')`
+  await p.until(locked, 'locked batch with no wallet actions')
+  await checkNoOverflow(p)
+  expect(await p.text()).not.toContain(tx.to)
+  expect(await p.text()).not.toContain(tx.data)
+  expect(requests).toEqual([])
+  await p.type('#batch-credential', wrong.code)
+  await p.click('Unlock batch')
+  await p.until(`${locked} && document.querySelector('.verify-batch .errors')`, 'wrong code refused')
+  expect(requests).toEqual([])
+  expect(await p.js("return document.querySelector('#batch-credential').value")).toBe('')
+  await unlock(p, access.code)
+  await p.until("document.querySelector('.signers .signer')", 'one verified signer')
+  await p.js("navigator.clipboard.writeText = async () => { throw new Error('Clipboard unavailable') }")
+  await p.click('Copy access code')
+  await p.until("document.querySelector('.code-fallback input')", 'manual code copy')
+  expect(await p.js("return document.querySelector('.code-fallback input').value")).toBe(access.code)
+  await checkNoOverflow(p)
+  await p.click('Hide code')
+  expect(await p.text()).not.toContain(access.code)
+  expect(await p.js("return !!document.querySelector('button[aria-label^=\"Copy signature\"]')")).toBe(false)
+  const secretData = [access.code, wrong.code, tx.data, encoded, sigs, proof.sig, safeTxHash(tx)]
+  await p.until("Object.keys(localStorage).some(k => k.startsWith('safesync:private:'))", 'an encrypted recovery record')
+  const retained = await p.js('return JSON.stringify([location.href, history.state, localStorage, sessionStorage])')
+  for (const sensitive of secretData) expect(retained).not.toContain(sensitive)
+  expect(requests.length).toBeGreaterThan(0)
+  expect(requests.every(r => r.url.startsWith(sb.rpc[ONE]))).toBe(true)
+  expect(requests.some(r => r.body.includes(tx.data.slice(2)))).toBe(true)
+  expect(requests.some(r => r.body.includes(access.code) || r.body.includes(proof.sig.slice(2)))).toBe(false)
+  const next = await sealLink(wrong, encoded)
+  await p.js(`location.hash = ${JSON.stringify(next)}`)
+  await p.until(locked, 'a different encrypted URL locks again')
+  expect(await p.text()).not.toContain(tx.to)
+  const before = requests.length
+  await p.type('#batch-credential', access.code)
+  await p.click('Unlock batch')
+  await p.until(`${locked} && document.querySelector('.errors')`, 'the last code rejected for the new link')
+  expect(requests.length).toBe(before)
+  await dropFile(p, 'protected.txt', fileText(url))
+  await p.until(`${locked} && !document.querySelector('.errors')`, 'locked batch file')
+  await unlock(p, access.code)
+  await p.until("document.querySelector('.signers .signer')", 'the file with a valid signature')
+  const second = await ownerProof(tx, A1)
+  await dropFile(p, 'another.txt', fileText(`${app}#${await sealLink(access, encoded, encodeSigs(b, [second]))}`))
+  await p.until("document.querySelectorAll('.signers .signer').length === 2", 'the other file merged')
+  await p.until("document.querySelector('button[aria-label=\"Save as file\"]:not(:disabled)')", 'the complete encrypted file')
+  expect(await p.js(`return !!document.querySelector('button[aria-label="Copy link"]')`)).toBe(false)
+  const joined = await here(p)
+  expect((await openLink(access, joined.split('#')[1])).sigs).toBe(encodeSigs(b, [proof, second]))
+  await p.click('Save as file')
+  await p.until('!!window.__saved', 'the encrypted download')
+  expect(await p.js('return window.__savedAs')).toBe('safe-sync-private.txt')
+  const file = await p.js('return window.__saved')
+  expect(file).toBe(fileText(joined))
+  for (const sensitive of secretData) expect(file).not.toContain(sensitive)
+  expect(requests.some(r => r.body.includes(proof.sig.slice(2)) || r.body.includes(second.sig.slice(2)))).toBe(false)
+  await leave(p)
+}, 45_000)
+
+test.skipIf(!enabled)('a forwarded link counts only signatures over these exact bytes from current Safe owners', async () => {
+  const tx = await noop(ONE, A0.address), b = signingFixture(tx), encoded = await encodeBatch(b)
+  const other = { ...b, txs: [{ ...tx, value: '1' }] }
+  const different = await ownerProof(other.txs[0], A0), correct = await ownerProof(tx, A1)
+  const p = await chrome.page(), seen = await observeRequests(p)
+  await p.go(`${app}#${encoded}.${encodeSigs(other, [different])}`)
+  await p.until("document.querySelector('.invalid-batch')", 'a mismatched bundle rejected')
+  expect(await p.text()).toContain('different batch')
+  expect(seen).toEqual([])
+  const signed = `${app}#${encoded}.${encodeSigs(b, [different, correct])}`
+  await p.go(signed)
+  await p.until("document.querySelector('.batch [role=alert]') && document.querySelector('.signer')", 'an invalid proof explained')
+  expect(await p.text()).toContain('Excluded signatures')
+  expect(await p.js("return [...document.querySelectorAll('.signer .tap')].map(x => x.dataset.tip)")).toEqual([A1.address])
+  expect(await copyLinkOf(p)).toBe(`${app}#${encoded}.${encodeSigs(b, [correct])}`)
+  await leave(p)
+}, 45_000)
+
+test.skipIf(!enabled)('a fresh on-chain hash mismatch stops signing before the wallet is asked', async () => {
+  const tx = await noop(ONE), b = signingFixture(tx), p = await chrome.page(), requests = await observeRequests(p)
+  await p.go(`${app}#${await encodeBatch(b)}`)
+  await connect(p, A0)
+  await p.until(p.button('Sign 1'), 'a checked row')
+  // An inconsistent RPC fixture answers the next getTransactionHash differently from the initial read.
+  const selector = encodeFunctionData({ abi: parseAbi(['function getTransactionHash(address,uint256,bytes,uint8,uint256,uint256,uint256,address,address,uint256)']),
+    functionName: 'getTransactionHash', args: [tx.to, 0n, '0x', 0, 0n, 0n, 0n, tx.safe, tx.safe, 0n] }).slice(0, 10)
+  let checked = 0
+  p.on('Fetch.requestPaused', async ({ requestId, request }) => {
+    if (!request.postData?.includes(selector)) return p.cdp('Fetch.continueRequest', { requestId })
+    const { id } = JSON.parse(request.postData)
+    checked++
+    await p.cdp('Fetch.fulfillRequest', { requestId, responseCode: 200,
+      responseHeaders: [{ name: 'Content-Type', value: 'application/json' }, { name: 'Access-Control-Allow-Origin', value: '*' }],
+      body: Buffer.from(JSON.stringify({ jsonrpc: '2.0', id, result: '0x' + '99'.repeat(32) })).toString('base64') })
+  })
+  await p.cdp('Fetch.enable', { patterns: [{ urlPattern: `${sb.rpc[ONE]}*` }] })
+  await p.click('Sign 1')
+  await p.until(`/Verification failed|Hash mismatch/.test(document.body.innerText) && !${p.button('Sign 1')}`, 'the verification error')
+  expect(checked).toBeGreaterThan(0)
+  expect(requests.some(r => r.method === 'eth_signTypedData_v4' || r.method === 'eth_sendTransaction')).toBe(false)
+  expect(await p.js("return !!document.querySelector('.signer')")).toBe(false)
+  await leave(p)
+}, 45_000)
+
+test.skipIf(!enabled)('a long proposer list travels as one file and opens locally without a wallet approval', async () => {
+  const p = await chrome.page()
+  await captureFile(p)
+  const delegates = Array.from({ length: 50 }, (_, i) => getAddress('0x' + (1000 + i).toString(16).padStart(40, '0')))
+  const adds = delegates.map(d => `/+${d}:${'a'.repeat(44)}`).join('')
+  await p.go(`${app}#proposers/${ONE}:${sb.team}${adds}`)
+  await p.click('Save as file')
+  await p.until('!!window.__saved', 'a proposer file')
+  const file = await p.js('return window.__saved')
+  expect(file.length).toBeGreaterThan(MAX_MESSAGE)
+  expect(await p.js('return window.__savedAs')).toBe('safe-sync-proposers.txt')
+  expect(file.endsWith(adds)).toBe(true)
+  await p.go(app)
+  await p.until("document.querySelector('.card')", 'ready to import')
+  await dropFile(p, 'safe-sync-proposers.txt', file.replace(app, 'https://other.example/'))
+  await p.until("document.querySelectorAll('.delegate-address').length >= 50", 'all the proposed additions')
+  expect(await p.js("return [...document.querySelectorAll('.delegate-address')].map(el => el.textContent)")).toEqual(delegates)
+  expect(await here(p)).toBe(file)
+  await leave(p)
+}, 45_000)
+
+test.skipIf(!enabled)('proposer links show exact addresses, reject conflicting changes and require fresh approval', async () => {
+  const p = await chrome.page(), requests = await observeRequests(p)
+  const delegate = EXECUTOR.address, path = `proposers/${ONE}:${sb.team}`
+  const add = `${path}/+${delegate}:Operator`, remove = `${path}/-${delegate}`
+  await p.go(`${app}#${add}/-${delegate}`)
+  await p.until(`/More than one change/.test(document.body.innerText)`, 'the conflicting proposer changes rejected')
+  expect(await p.js("return !!document.querySelector('.roster')")).toBe(false)
+  expect(requests).toEqual([])
+  await p.go(`${app}#${add}`)
+  await p.until("document.querySelector('.delegate-address')", 'the address of the proposed delegate')
+  expect(await p.js("return document.querySelector('.delegate-address').textContent")).toBe(delegate)
+  expect(await p.js("return document.querySelector('.p-safes').innerText")).toContain(sb.team)
+  await checkNoOverflow(p)
+  await connect(p, A0)
+  await p.click('Add 1 proposer')
+  await p.until("!location.hash.includes('+') && /Added ✓/.test(document.body.innerText)", 'an approved addition')
+  expect(sb.service.delegates.some(d => d.delegate === delegate && d.chainId === ONE)).toBe(true)
+  await p.js(`location.hash = ${JSON.stringify(remove)}`)
+  await p.click('Remove 1 proposer')
+  await p.until("/Removed ✓/.test(document.body.innerText)", 'a separately approved removal')
+  expect(sb.service.delegates.some(d => d.delegate === delegate && d.chainId === ONE)).toBe(false)
+  expect(requests.filter(r => r.method === 'eth_signTypedData_v4')).toHaveLength(2)
+  await leave(p)
+}, 45_000)

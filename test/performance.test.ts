@@ -2,7 +2,7 @@
 import { afterEach, expect, test } from 'bun:test'
 import { decodeFunctionData, encodeFunctionResult, getAddress, toHex, type Hex } from 'viem'
 import { CHAINS } from '../src/chains'
-import { config, findSafe, packMultiSend, prepareTarget, readSafe, SAFE_ABI, safeTxHash, type Call, type Tx } from '../src/safe'
+import { checkedSafe, client, config, findSafe, packMultiSend, prepareTarget, readSafe, SAFE_ABI, safeTxHash, type Call, type Tx } from '../src/safe'
 import * as svc from '../src/service'
 
 const safe = getAddress('0x1234567890abcdef1234567890abcdef12345678')
@@ -85,15 +85,39 @@ test('known Safes read the head, code and state together, with a fresh set for e
   expect(methods).toHaveLength(12)
 })
 
+test('the final safety check requires the expected chain and deployed MultiSendCallOnly code on every read', async () => {
+  config.rpc[chainId] = 'https://rpc.invalid'
+  expect(client(chainId).ccipRead).toBe(false)
+  const to = '0x40A2aCCbd92BCA938b02010E17A5b8929b49130D'
+  const tx: Tx = { chainId, safe, nonce: 7, to, value: '0', operation: 1, data: packMultiSend([{ to: target, value: 0n, data: '0xab' }]) }
+  const hash = safeTxHash(tx), contracts = await Bun.file(new URL('fixtures/safe-contracts.json', import.meta.url)).json()
+  let servedChain = chainId, code = contracts[to]
+  intercept((_, init) => {
+    const { id, method, params } = JSON.parse(String(init.body))
+    if (method === 'eth_chainId') return Response.json({ jsonrpc: '2.0', id, result: toHex(servedChain) })
+    return rpc(init, method === 'eth_getCode' && getAddress(params[0]) === to ? code : '0x60', hash)
+  })
+  expect(await checkedSafe(tx, hash)).toEqual(state)
+  servedChain = chainId + 1
+  await expect(checkedSafe(tx, hash)).rejects.toThrow('different chain')
+  servedChain = chainId
+  code = '0x60'
+  await expect(checkedSafe(tx, hash)).rejects.toThrow('runtime code')
+  code = '0x'
+  await expect(checkedSafe(tx, hash)).rejects.toThrow('runtime code')
+})
+
 test('100 calls to one destination use one code probe, but every call is still in the simulation and hash check', async () => {
   config.rpc[chainId] = 'https://rpc.invalid'
   const calls: Call[] = Array.from({ length: 100 }, (_, i) => ({ to: target, value: 0n, data: toHex(i, { size: 4 }) }))
   const tx: Tx = { chainId, safe, nonce: 7, to: '0x40A2aCCbd92BCA938b02010E17A5b8929b49130D', value: '0', operation: 1, data: packMultiSend(calls) }
+  const contracts = await Bun.file(new URL('fixtures/safe-contracts.json', import.meta.url)).json()
   const actions = calls.map(c => ({ ...c, kind: 'call' as const }))
   let probes = 0, missing = false
   const checks: string[] = []
   intercept((_, init) => {
     const { method, params } = JSON.parse(String(init.body))
+    if (method === 'eth_getCode' && getAddress(params[0]) === tx.to) return rpc(init, contracts[tx.to])
     if (method === 'eth_getCode' && getAddress(params[0]) === target) {
       probes++
       if (missing) return rpc(init, '0x')
@@ -114,17 +138,39 @@ test('100 calls to one destination use one code probe, but every call is still i
   expect(checks).toHaveLength(2)
 })
 
+test('a queued upload is cancelled when leaving the batch, including between proposal and confirmation', async () => {
+  svc.config.gapMs = 0
+  svc.config.service[chainId] = 'https://community.invalid'
+  let here = true
+  const tx: Tx = { chainId, safe, nonce: 7, to: target, value: '0', operation: 0, data: '0x' }
+  const hash = safeTxHash(tx), sent: string[] = []
+  intercept((url, init) => {
+    sent.push(url.pathname)
+    expect(init.redirect).toBe('error')
+    expect(init.credentials).toBe('omit')
+    expect(init.referrerPolicy).toBe('no-referrer')
+    here = false
+    return new Response(null, { status: 409 })
+  })
+  await expect(svc.submit(tx, hash, safe, '0x', false, () => here)).rejects.toThrow('active page')
+  await expect(svc.propose(tx, hash, safe, '0x', () => here)).rejects.toThrow('active page')
+  expect(sent).toEqual([`/api/v2/safes/${safe}/multisig-transactions/`])
+})
+
 test('a single hosted nonce listing finds our unsigned proposal or its absence, without promoting anyone else’s', async () => {
   svc.config.gapMs = 0
-  const hash = toHex(1, { size: 32 }), ours: svc.ServiceTx = { safe, to: target, value: '0', data: null, operation: 0, nonce: '7',
+  const id = (chainId: number, value = '0') => safeTxHash({ chainId, safe, nonce: 7, to: target, value, operation: 0, data: '0x' })
+  const hash = id(130), ours: svc.ServiceTx = { safe, to: target, value: '0', data: null, operation: 0, nonce: '7',
     safeTxHash: hash, trusted: false, isExecuted: false, confirmations: [], proposedByDelegate: null }
-  const signed = { ...ours, safeTxHash: toHex(2, { size: 32 }), trusted: true }
-  const noise = { ...ours, safeTxHash: toHex(3, { size: 32 }) }
+  const signed = { ...ours, value: '1', safeTxHash: id(130, '1'), trusted: true }
+  const noise = { ...ours, value: '2', safeTxHash: id(130, '2') }
+  const local = { ...ours, safeTxHash: id(chainId) }, localSigned = { ...signed, safeTxHash: id(chainId, '1') }
   const seen: URL[] = []
   let results = [ours, noise, signed], next: string | null = null
   intercept((url, init) => {
     seen.push(url)
     expect(new Headers(init.headers).has('content-type')).toBe(false)
+    if (url.host === 'community.invalid') return Response.json(url.pathname.endsWith('/' + local.safeTxHash + '/') ? local : { results: [localSigned], next: null })
     if (url.pathname.endsWith('/' + hash + '/')) return Response.json(ours)
     return Response.json(url.searchParams.has('trusted') ? { results, next } : { results: [signed], next: null })
   })
@@ -143,7 +189,7 @@ test('a single hosted nonce listing finds our unsigned proposal or its absence, 
   expect(seen[5].searchParams.has('trusted')).toBe(false)
 
   svc.config.service[chainId] = 'https://community.invalid/api/'
-  expect(await svc.atNonce(chainId, safe, 7, hash)).toEqual([signed, ours])
+  expect(await svc.atNonce(chainId, safe, 7, local.safeTxHash)).toEqual([localSigned, local])
   expect(seen.slice(6).map(u => [u.host, u.searchParams.has('trusted')])).toEqual([
     ['community.invalid', false], ['community.invalid', false],
   ])

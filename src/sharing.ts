@@ -2,46 +2,57 @@
 //   link:    each signer's EIP-712 signature travels after the link's #, and anyone merges the links they get.
 //   onchain: each owner calls approveHash on the Safe, and the Safe's own approvedHashes is the count.
 import { bytesToHex, concat, encodeFunctionData, hexToBytes, pad, parseAbi, type Address, type Hex } from 'viem'
-import { base64Bytes, base64url, batchId, batchKey, client, decodeBatch, MAX_LINK, safeTxHash, sigOwner, unpack, type Batch } from './safe'
+import { base64url, batchId, batchKey, client, decodeBatch, MAX_LINK, safeTxHash, sigOwner, unbase64url, unpack, type Batch } from './safe'
 
 // ---------------------------------------------------------------- signatures in links
 
 /** At most this many signatures in one link, and this many links in one paste: far more than any real batch has. */
 export const MAX_SIGS = 2000, MAX_ITEMS = 100
+/** Telegram's plain message limit includes the origin, path and fragment. Signing URLs are ASCII. */
+export const MAX_MESSAGE = 4096
 
 // A signed link is the batch's own part of the link, a dot, then the signatures, in bytes as base64url (no padding):
 //   0xa1, a 2-byte count, the batch's 32-byte identity, then per signature its 2-byte row and its 65 bytes,
 // ordered by row and then by the address it recovers to. The same batch and the same signatures always make the same
 // link, whatever order they came in and in any browser; a link cut short or padded doesn't read.
-const MAGIC = 0xa1, HEAD = 35, ENTRY = 67
+// 0xa2 keeps the same count, full batch key and exact 65-byte signatures. When every row has the same
+// number of signatures, row order is enough. Use this only when it saves sending a file instead of a link.
+const MAGIC = 0xa1, UNIFORM = 0xa2, HEAD = 35, ENTRY = 67
 export const MAX_SIG_PART = Math.ceil(((HEAD + ENTRY * MAX_SIGS) * 4) / 3)
 /** One owner's signature on one row: `owner` is who it recovers to over that row's safeTxHash. */
 export type Proof = { i: number; owner: Address; sig: Hex }
 
-function unb64(s: string): Uint8Array {
-  if (!/^[A-Za-z0-9_-]*$/.test(s)) throw new Error('Not readable')
-  const bytes = base64Bytes(s)
-  if (base64url(bytes) !== s) throw new Error('Not readable') // only the one spelling each byte string has
-  return bytes
-}
-
-export function encodeSigs(b: Batch, proofs: Proof[]): string {
+export function encodeSigs(b: Batch, proofs: Proof[], maxBytes = Infinity): string {
   const sorted = [...proofs].sort((x, y) => x.i - y.i || (x.owner.toLowerCase() < y.owner.toLowerCase() ? -1 : x.owner.toLowerCase() > y.owner.toLowerCase() ? 1 : 0))
   if (sorted.length > MAX_SIGS) throw new Error(`More than ${MAX_SIGS} signatures`)
-  const out = new Uint8Array(HEAD + ENTRY * sorted.length)
-  out[0] = MAGIC; out[1] = sorted.length >> 8; out[2] = sorted.length & 0xff
+  const perRow = sorted.length / b.txs.length
+  const uniform = HEAD + ENTRY * sorted.length > maxBytes && HEAD + 65 * sorted.length <= maxBytes
+    && perRow > 0 && Number.isInteger(perRow) && sorted.every((p, n) => p.i === Math.floor(n / perRow))
+  const width = uniform ? 65 : ENTRY
+  const out = new Uint8Array(HEAD + width * sorted.length)
+  out[0] = uniform ? UNIFORM : MAGIC; out[1] = sorted.length >> 8; out[2] = sorted.length & 0xff
   out.set(hexToBytes(batchKey(b)), 3)
-  sorted.forEach((p, n) => { const at = HEAD + ENTRY * n; out[at] = p.i >> 8; out[at + 1] = p.i & 0xff; out.set(hexToBytes(p.sig), at + 2) })
+  sorted.forEach((p, n) => {
+    const at = HEAD + width * n
+    if (!uniform) { out[at] = p.i >> 8; out[at + 1] = p.i & 0xff }
+    out.set(hexToBytes(p.sig), at + width - 65)
+  })
   return base64url(out)
 }
 
-async function decodeSigs(s: string): Promise<{ k: Hex; s: [number, Hex][] }> {
+async function decodeSigs(s: string, rows: number): Promise<{ k: Hex; s: [number, Hex][] }> {
   if (s.length > MAX_SIG_PART) throw new Error('Not readable')
-  const bytes = unb64(s)
-  if (bytes[0] !== MAGIC) return decodeOldSigs(s)
-  const n = (bytes[1] << 8) | bytes[2]
-  if (bytes.length < HEAD || n > MAX_SIGS || bytes.length !== HEAD + ENTRY * n) throw new Error('Not readable')
-  const sigs = Array.from({ length: n }, (_, j): [number, Hex] => { const at = HEAD + ENTRY * j; return [(bytes[at] << 8) | bytes[at + 1], bytesToHex(bytes.subarray(at + 2, at + ENTRY))] })
+  const bytes = unbase64url(s, MAX_SIG_PART)
+  const uniform = bytes[0] === UNIFORM
+  if (bytes[0] !== MAGIC && !uniform) return decodeOldSigs(s)
+  const n = (bytes[1] << 8) | bytes[2], width = uniform ? 65 : ENTRY
+  if (bytes.length < HEAD || n > MAX_SIGS || bytes.length !== HEAD + width * n) throw new Error('Not readable')
+  if (uniform && (!n || !rows || n % rows !== 0)) throw new Error('Not readable')
+  const sigs = Array.from({ length: n }, (_, j): [number, Hex] => {
+    const at = HEAD + width * j
+    const row = uniform ? Math.floor(j / (n / rows)) : (bytes[at] << 8) | bytes[at + 1]
+    return [row, bytesToHex(bytes.subarray(at + width - 65, at + width))]
+  })
   return { k: bytesToHex(bytes.subarray(3, HEAD)), s: sigs }
 }
 /** Signed links made before the format above: compressed JSON. Still read, never written. */
@@ -67,8 +78,8 @@ async function decodeOldSigs(s: string): Promise<{ k: Hex; s: [number, Hex][] }>
 export type RawSig = { sig: Hex; hash?: Hex; line: number }
 /** At most this many recoveries to match raw signatures without their safeTxHash: bare signatures × transactions. */
 export const MAX_MATCH = 2000
-/** An unsigned link's batch is at least this long (the shortest Safe Sync makes is over 100): `#readme`, `#2` and a diff's anchor aren't links. */
-const MIN_BATCH = 80
+// Current unsigned batches omit titles and drafts. One compact transfer can be much shorter than an older link.
+const MIN_BATCH = 16
 const HEX = /^0x[0-9a-fA-F]*$/, SIG_DIGITS = 130, HASH_DIGITS = 64
 const USE_LINK = 'Ask the signer to use Copy link'
 const short = (s: string) => (s.length > 14 ? `${s.slice(0, 6)}…${s.slice(-4)}` : s)
@@ -84,7 +95,7 @@ function vProblem(sig: string): string | undefined {
 // After a link, chat and markdown may close it (`(…#x).`, `<…#x>`, `"…#x",`): closing marks, then one punctuation
 // mark; or one punctuation mark other than a period, which would read as an empty signatures part.
 const WRAP = /^(?:[)\]}>"'`*]+[.,;:!?]?|[,;:!?])?$/
-const FRAGMENT = /^#([A-Za-z0-9_-]+)(\.[A-Za-z0-9_-]*)?(.*)$/
+const FRAGMENT = /^#((?:private\/)?[A-Za-z0-9_-]+)(\.[A-Za-z0-9_-]*)?(.*)$/
 type Found = { item: SignedItem } | { cut: true } | { extra: string }
 /**
  * The Safe Sync link in one word, if it has one: a signed or unsigned link (from its #) or a signatures bundle. What
@@ -102,6 +113,7 @@ function linkIn(w: string): Found | undefined {
   const m = hash < 0 ? null : FRAGMENT.exec(w.slice(hash))
   if (!m) return undefined
   const [, batch, dot, tail] = m
+  if (batch.startsWith('private/') && dot !== undefined) return { extra: dot }
   const sigs = dot?.slice(1)
   if (batch.length < MIN_BATCH && !sigs) return undefined // an anchor or a number: `#readme`, `#2.`
   if (sigs === '') return { cut: true }
@@ -292,7 +304,7 @@ export async function signaturesFor(b: Batch, item: SignedItem, owners?: readonl
     if (batchKey(other) !== batchKey(b)) throw new Error(differs(b, other))
   }
   if (item.sigs === undefined) return [] // a batch file not signed yet
-  const s = await decodeSigs(item.sigs).catch(() => { throw new Error('Those signatures are not readable: was the link cut off?') })
+  const s = await decodeSigs(item.sigs, b.txs.length).catch(() => { throw new Error('Those signatures are not readable: was the link cut off?') })
   if (s.k !== batchKey(b)) throw new Error('Those signatures are for a different batch')
   return s.s
 }

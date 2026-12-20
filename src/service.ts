@@ -2,7 +2,7 @@
 // confirmations land where Safe{Wallet} also sees them. Calls go straight from the browser
 // (CORS is open; no key needed) through one throttled queue that stays under the rate limit.
 import type { Address, Hex } from 'viem'
-import { chainOf, ZERO, type Queued, type Tx } from './safe'
+import { chainOf, checkServiceTx, sigOwner, ZERO, type Queued, type Tx } from './safe'
 
 // allowed: asked before every request. The app answers no while a batch that keeps its signatures off the service is open.
 export const config = { service: {} as Record<number, string>, apiKey: '', gapMs: 1000, allowed: () => true }
@@ -29,20 +29,22 @@ function slot(host: string, gap: number): Promise<void> {
   return next
 }
 
-async function api(chainId: number, path: string, body?: unknown, method = body ? 'POST' : 'GET'): Promise<Response> {
+async function api(chainId: number, path: string, body?: unknown, method = body ? 'POST' : 'GET', current?: () => boolean): Promise<Response> {
   const base = serviceUrl(chainId)
   if (!base) throw new Error('No Safe Transaction Service for this chain')
-  const host = new URL(base).host, keyed = !!config.apiKey && host === 'api.safe.global'
+  const url = new URL(base), host = url.host, keyed = !!config.apiKey && url.origin === 'https://api.safe.global'
   for (let attempt = 0; ; attempt++) {
     if (!config.allowed()) throw new Error('The Safe service is off for this batch')
     await slot(host, keyed ? config.gapMs * 0.4 : config.gapMs)
     // Asked again on every attempt, after the wait: a retry never goes out once the page has moved to such a batch.
     if (!config.allowed()) throw new Error('The Safe service is off for this batch')
+    if ((current && !current()) || serviceUrl(chainId) !== base) throw new Error('The request no longer matches the active page or settings')
     // A JSON content type on a bodyless GET needlessly turns a public read into a CORS preflight too.
     const headers: Record<string, string> = {}
     if (body) headers['content-type'] = 'application/json'
     if (keyed) headers.authorization = `Bearer ${config.apiKey}`
-    const res = await fetch(`${base}/api${path}`, { method, headers, body: body ? JSON.stringify(body) : undefined })
+    const res = await fetch(`${base}/api${path}`, { method, headers, body: body ? JSON.stringify(body) : undefined,
+      credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error', cache: 'no-store' })
     if ((res.status === 429 || res.status >= 500) && attempt < 4) {
       if ((await res.clone().text()).includes('Monthly quota')) return res
       await sleep(Number(res.headers.get('retry-after')) * 1000 || 1000 * 2 ** attempt)
@@ -77,15 +79,38 @@ async function list<T>(chainId: number, path: string): Promise<T[]> {
 
 export type ServiceTx = { safe: Address; to: Address; value: string; data: Hex | null; operation: number; nonce: string; safeTxHash: Hex; isExecuted: boolean; isSuccessful?: boolean | null; transactionHash?: Hex | null; trusted: boolean; proposedByDelegate: Address | null; confirmations: { owner: Address; signature: Hex }[] }
 
+/** Check the signature itself before using a confirmation, even in a preview of the queue. The caller
+ * intersects these unique signers with the Safe's current owners. */
+export async function verifiedConfirmations(t: ServiceTx) {
+  const confirmed = new Map<string, { owner: Address; sig: Hex }>()
+  for (const c of t.confirmations ?? []) {
+    if (typeof c?.owner !== 'string') continue
+    const key = c.owner.toLowerCase()
+    if (confirmed.has(key)) continue
+    const owner = await sigOwner(t.safeTxHash, c.signature).catch(() => undefined)
+    if (owner && owner.toLowerCase() === key) confirmed.set(key, { owner, sig: c.signature })
+  }
+  return confirmed
+}
+
 export async function getTx(chainId: number, hash: Hex): Promise<ServiceTx | null> {
   const res = await api(chainId, `/v2/multisig-transactions/${hash}/`)
   if (res.status === 404) return null
   if (!res.ok) await fail(res)
-  return res.json()
+  const t: ServiceTx = await res.json()
+  checkServiceTx(chainId, hash, t)
+  return t
 }
 
 /** Trusted transactions at this nonce, plus our exact proposal if requested, even if unsigned. */
 export async function atNonce(chainId: number, safe: Address, nonce: number, include?: Hex): Promise<ServiceTx[]> {
+  const verify = (rows: ServiceTx[]) => {
+    for (const t of rows) {
+      if (t.safe.toLowerCase() !== safe.toLowerCase() || Number(t.nonce) !== nonce) throw new Error('Safe API returned another Safe or nonce')
+      checkServiceTx(chainId, t.safeTxHash, t)
+    }
+    return rows
+  }
   const path = `/v2/safes/${safe}/multisig-transactions/?nonce=${nonce}&limit=20`
   const base = serviceUrl(chainId), hash = include?.toLowerCase()
   const ours = (t: ServiceTx) => t.safeTxHash.toLowerCase() === hash
@@ -94,7 +119,7 @@ export async function atNonce(chainId: number, safe: Address, nonce: number, inc
   if (include && base && new URL(base).host === 'api.safe.global') {
     const page = await readPage<ServiceTx>(chainId, `${path}&trusted=false`, 0)
     if (page.next === null && page.results.every(t => typeof t.trusted === 'boolean')) {
-      return page.results.filter(t => t.trusted || t.isExecuted || ours(t))
+      return verify(page.results.filter(t => t.trusted || t.isExecuted || ours(t)))
     }
   }
   // Community services can differ in their filters. Keep the trusted listing and direct lookup there.
@@ -103,7 +128,7 @@ export async function atNonce(chainId: number, safe: Address, nonce: number, inc
     const tx = await getTx(chainId, include)
     if (tx && ours(tx)) trusted.push(tx)
   }
-  return trusted
+  return verify(trusted)
 }
 
 /**
@@ -112,20 +137,25 @@ export async function atNonce(chainId: number, safe: Address, nonce: number, inc
  * one does and who signed it before choosing to replace it.
  */
 export async function queued(chainId: number, safe: Address, nonce: number): Promise<Queued[]> {
-  return (await list<ServiceTx>(chainId, `/v2/safes/${safe}/multisig-transactions/?executed=false&nonce__gte=${nonce}&limit=50`))
-    .map(t => ({ nonce: Number(t.nonce), safeTxHash: t.safeTxHash, to: t.to, value: t.value, data: t.data ?? '0x', operation: t.operation, signers: (t.confirmations ?? []).map(c => c.owner) }))
+  const rows = await list<ServiceTx>(chainId, `/v2/safes/${safe}/multisig-transactions/?executed=false&nonce__gte=${nonce}&limit=50`)
+  return Promise.all(rows.map(async t => {
+    if (t.safe.toLowerCase() !== safe.toLowerCase() || Number(t.nonce) < nonce) throw new Error('Safe API returned another Safe or nonce')
+    checkServiceTx(chainId, t.safeTxHash, t)
+    const signers = [...(await verifiedConfirmations(t)).values()].map(c => c.owner)
+    return { nonce: Number(t.nonce), safeTxHash: t.safeTxHash, to: t.to, value: t.value, data: t.data ?? '0x', operation: t.operation, signers }
+  }))
 }
 
-const proposal = (tx: Tx, hash: Hex, sender: Address, signature: Hex) => api(tx.chainId, `/v2/safes/${tx.safe}/multisig-transactions/`, {
+const proposal = (tx: Tx, hash: Hex, sender: Address, signature: Hex, current?: () => boolean) => api(tx.chainId, `/v2/safes/${tx.safe}/multisig-transactions/`, {
   to: tx.to, value: tx.value, data: tx.data === '0x' ? null : tx.data, operation: tx.operation,
   safeTxGas: '0', baseGas: '0', gasPrice: '0', gasToken: ZERO, refundReceiver: ZERO, nonce: String(tx.nonce),
   contractTransactionHash: hash, sender, signature, origin: JSON.stringify({ name: 'Safe Sync' }),
-})
+}, 'POST', current)
 
 /** Posts one signature: proposes the transaction if nobody has yet, otherwise adds a confirmation. */
-export async function submit(tx: Tx, hash: Hex, owner: Address, signature: Hex, proposed: boolean): Promise<void> {
-  const confirm = () => api(tx.chainId, `/v1/multisig-transactions/${hash}/confirmations/`, { signature })
-  const propose = () => proposal(tx, hash, owner, signature)
+export async function submit(tx: Tx, hash: Hex, owner: Address, signature: Hex, proposed: boolean, current?: () => boolean): Promise<void> {
+  const confirm = () => api(tx.chainId, `/v1/multisig-transactions/${hash}/confirmations/`, { signature }, 'POST', current)
+  const propose = () => proposal(tx, hash, owner, signature, current)
   let res = await (proposed ? confirm() : propose())
   // Someone else proposed (or the proposal vanished) in the meantime: try the other route once.
   if (!res.ok && res.status < 500) res = await (proposed ? propose() : confirm())
@@ -133,8 +163,8 @@ export async function submit(tx: Tx, hash: Hex, owner: Address, signature: Hex, 
 }
 
 /** Proposes as a proposer (a Safe{Wallet} delegate): its signature makes the proposal trusted, but isn't a confirmation. */
-export async function propose(tx: Tx, hash: Hex, delegate: Address, signature: Hex): Promise<void> {
-  const res = await proposal(tx, hash, delegate, signature)
+export async function propose(tx: Tx, hash: Hex, delegate: Address, signature: Hex, current?: () => boolean): Promise<void> {
+  const res = await proposal(tx, hash, delegate, signature, current)
   if (!res.ok) await fail(res)
 }
 
@@ -152,13 +182,13 @@ export async function proposers(chainId: number, safe: Address): Promise<Delegat
 }
 
 /** `delegator`, an owner, names `delegate` a proposer of `safe` (again with the same delegator: just a new label). */
-export async function addProposer(chainId: number, p: { safe: Address; delegate: Address; delegator: Address; label: string; signature: Hex }): Promise<void> {
-  const res = await api(chainId, '/v2/delegates/', p)
+export async function addProposer(chainId: number, p: { safe: Address; delegate: Address; delegator: Address; label: string; signature: Hex }, current?: () => boolean): Promise<void> {
+  const res = await api(chainId, '/v2/delegates/', p, 'POST', current)
   if (!res.ok) await fail(res)
 }
 
 /** Ends what `delegator` named: signed by that delegator or by the proposer itself. One already gone is fine. */
-export async function removeProposer(chainId: number, p: { safe: Address; delegate: Address; delegator: Address; signature: Hex }): Promise<void> {
-  const res = await api(chainId, `/v2/delegates/${p.delegate}/`, { safe: p.safe, delegator: p.delegator, signature: p.signature }, 'DELETE')
+export async function removeProposer(chainId: number, p: { safe: Address; delegate: Address; delegator: Address; signature: Hex }, current?: () => boolean): Promise<void> {
+  const res = await api(chainId, `/v2/delegates/${p.delegate}/`, { safe: p.safe, delegator: p.delegator, signature: p.signature }, 'DELETE', current)
   if (!res.ok && res.status !== 404) await fail(res)
 }

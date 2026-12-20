@@ -69,9 +69,12 @@ test('a proposers link carries each Safe with its chains and the changes, and re
   const path = proposersPath(targets, changes)
   expect(path).toBe(`proposers/eth,base,arb1:${ORIGINAL}/eth:${other}/+${bot}:Keeper%20%2F%20bot%3A%20v2/-${other}`)
   expect(parseProposersPath(path)).toEqual({ targets, changes, errors: [] })
-  // Lowercase addresses, chain ids and repeats are fine; a proposer is changed once, the first way it's named.
+  // Repeated Safes are fine. Conflicting instructions for the same delegate must stop the whole request.
   const read = parseProposersPath(`proposers/1,eth,8453:${ORIGINAL.toLowerCase()}/+${bot.toLowerCase()}/-${bot}`)
   expect(read.targets).toEqual(targets.slice(0, 2))
+  expect(read.errors).toEqual([`More than one change for ${bot}`])
+  for (const label of ['%00','%E2%80%AE','%ZZ', 'x'.repeat(51)])
+    expect(parseProposersPath(`proposers/eth:${ORIGINAL}/+${bot}:${label}`).errors).toEqual(['Invalid proposer label'])
   expect(read.changes).toEqual({ add: [{ delegate: bot, label: '' }], remove: [] })
   // What can't be read is said.
   expect(parseProposersPath(`proposers/nochain:${ORIGINAL}/eth:0x12/+0x12`).errors).toEqual(['Unknown chain "nochain"', 'Expected "chain,chain:0xSafe", not "eth:0x12"', 'Expected "chain,chain:0xSafe", not "+0x12"'])

@@ -55,8 +55,8 @@ test('a link is packed bytes with its signing mode in its header; the JSON links
   expect(await decodeBatch(plain)).toEqual(base)
   expect(await decodeLink(plain)).toEqual({ batch: base, legacy: false })
   expect('signing' in (await decodeBatch(plain))).toBe(false)
-  // The fingerprint an ordinary link has always had.
-  expect(batchId(base)).toBe(keccak256(toHex(base.txs.map(safeTxHash).join(''))).slice(2, 10).replace(/(.{4})/, '$1-'))
+  // The original batch key with a longer reference on screen.
+  expect(batchId(base)).toBe(keccak256(toHex(base.txs.map(safeTxHash).join(''))).slice(2, 34).match(/.{8}/g)!.join('-'))
   const ids = [batchId(base)]
   for (const [m, signing] of [[1, 'link'], [2, 'onchain']] as const) {
     const b = { ...base, signing }, s = await encodeBatch(b)
@@ -136,10 +136,10 @@ test('the same batch and signatures make the same link in any order; a signer wh
   const b: Batch = { ...base, signing: 'link' }, hashes = b.txs.map(safeTxHash), owners = [[A0.address, A1.address], [A0.address, A1.address]]
   const proof = async (i: number, who: Account, how = sign): Promise<[number, Hex]> => [i, await how(b.txs[i], who)]
   const all = [await proof(0, A0), await proof(0, A1), await proof(1, A1), await proof(1, A0), await proof(1, A0, ethSign)]
-  const linkOf = async (order: [number, Hex][]) => {
+  const linkOf = async (order: [number, Hex][], budget?: number) => {
     const held: Held[] = b.txs.map(() => new Map())
     for (const x of order) await mergeSigs(hashes, owners, held, [x]) // one at a time, as they arrive
-    return encodeSigs(b, held.flatMap((h, i) => [...h.values()].map(x => ({ i, ...x }))))
+    return encodeSigs(b, held.flatMap((h, i) => [...h.values()].map(x => ({ i, ...x }))), budget)
   }
   const one = await linkOf(all)
   expect(await linkOf([...all].reverse())).toBe(one)
@@ -152,6 +152,17 @@ test('the same batch and signatures make the same link in any order; a signer wh
   // Cut short by a signature or a character, a byte more or less, too many: not read.
   const bytes = Uint8Array.from(atob(one.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0))
   const spell = (u: Uint8Array) => btoa(String.fromCharCode(...u)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+  // Only drop row indices when every row has the same count and it makes the difference between a link and a file.
+  const budget = 35 + 4 * 65, compact = await linkOf(all, budget)
+  expect(await linkOf(all, bytes.length)).toBe(one)
+  expect(await linkOf(all, budget - 1)).toBe(one)
+  expect(await linkOf(all.slice(0, 2), 35 + 2 * 65)).toBe(await linkOf(all.slice(0, 2)))
+  expect(compact.length).toBeLessThan(one.length)
+  expect(await signaturesFor(b, { sigs: compact })).toEqual(await signaturesFor(b, { sigs: one }))
+  const uneven = Uint8Array.from(atob(compact.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0)).slice(0, -65)
+  uneven[2] = 3
+  for (const bad of [spell(uneven), compact.slice(0, -1)])
+    await expect(signaturesFor(b, { sigs: bad })).rejects.toThrow('not readable')
   for (const bad of [spell(bytes.slice(0, -67)), spell(bytes.slice(0, -1)), spell(new Uint8Array([...bytes, 0])), one.slice(0, -1)]) {
     await expect(signaturesFor(b, { sigs: bad })).rejects.toThrow('not readable')
   }
@@ -312,10 +323,10 @@ test('text that only looks like a raw signature is refused, saying where; nothin
     expect(await signaturesFor(rawBatch, items[0])).toEqual([])
   }
   const unrelated = await encodeBatch({ ...rawBatch, txs: [tx(1, 9)] })
-  await expect(signaturesFor(rawBatch, findSigned(`https://app.example/#${unrelated}`)[0])).rejects.toThrow(/^That link is for a different batch \([0-9a-f]{4}-[0-9a-f]{4}\)$/)
+  await expect(signaturesFor(rawBatch, findSigned(`https://app.example/#${unrelated}`)[0])).rejects.toThrow(/^That link is for a different batch \([0-9a-f]{8}(?:-[0-9a-f]{8}){3}\)$/)
   // Another transaction for a Safe and nonce this batch uses (a replacement) is named as that.
   const replacement = await encodeBatch({ ...rawBatch, txs: [{ ...tx(1, 1), data: '0x01' }] })
-  await expect(signaturesFor(rawBatch, findSigned(`https://app.example/#${replacement}`)[0])).rejects.toThrow(/different batch \([0-9a-f]{4}-[0-9a-f]{4}\): another transaction at nonce 1$/)
+  await expect(signaturesFor(rawBatch, findSigned(`https://app.example/#${replacement}`)[0])).rejects.toThrow(/different batch \([0-9a-f]{8}(?:-[0-9a-f]{8}){3}\): another transaction at nonce 1$/)
   const replacements = await encodeBatch({ ...rawBatch, txs: [{ ...tx(1), data: '0x01' }, { ...tx(1, 1), data: '0x01' }] })
   await expect(signaturesFor(rawBatch, findSigned(`https://app.example/#${replacements}`)[0])).rejects.toThrow('other transactions at the same nonces')
   await expect(signaturesFor(rawBatch, findSigned(`https://app.example/#${batch.slice(0, -20)}`)[0])).rejects.toThrow('not a valid batch')

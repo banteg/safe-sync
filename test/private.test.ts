@@ -1,0 +1,61 @@
+import { expect, test } from 'bun:test'
+import { type Hex } from 'viem'
+import { base64url, decodeBatch, encodeBatch, unbase64url, type Batch } from '../src/safe'
+import { encodeSigs, findSigned, fileText, readFile, signaturesFor } from '../src/sharing'
+import { createAccess, openLink, openProof, PRIVATE, privateProofBudget, proofSlot, readAccess, sealLink, sealProof } from '../src/private'
+
+const safe = '0x6d447e544D01a59cb0774763bf15526574CffFeD'
+const b: Batch = { title: 'Private', created: 1, labels: {}, src: null, signing: 'link',
+  txs: [{ chainId: 1, safe, nonce: 2, to: safe, value: '0', operation: 0, data: '0x12345678' }] }
+const batch = await encodeBatch(b), sig = `0x${'11'.repeat(64)}1b` as Hex, sigs = encodeSigs(b, [{ i: 0, owner: safe, sig }])
+const change = (s: string, i: number) => s.slice(0, i) + (s[i] === 'A' ? 'B' : 'A') + s.slice(i + 1)
+
+test('private links and files carry only authenticated ciphertext, including every signature', async () => {
+  const lock = await createAccess(batch), receiver = await readAccess(` ${lock.code}\n`)
+  const first = await sealLink(lock, batch), signed = await sealLink(receiver, batch, sigs)
+  const bytes = Math.floor(sigs.length * 3 / 4)
+  expect(privateProofBudget(signed.length, batch)).toBe(bytes)
+  expect(privateProofBudget(signed.length - 1, batch)).toBeLessThan(bytes)
+  expect(first.startsWith(PRIVATE)).toBe(true)
+  expect(first).not.toBe(await sealLink(lock, batch))
+  expect(await openLink(receiver, first)).toEqual({ batch })
+  expect(signed).not.toContain(lock.code)
+  expect(signed).not.toContain(batch)
+  expect(signed).not.toContain(sigs)
+  const link = `https://example.com/#${signed}`
+  expect(findSigned(link)).toEqual([{ batch: signed }])
+  expect(readFile(fileText(link))).toEqual({ batch: signed })
+  expect(() => readFile(fileText(`${link}.${sigs}`))).toThrow()
+  const opened = await openLink(lock, readFile(fileText(link)).batch)
+  expect(opened).toEqual({ batch, sigs })
+  expect(await decodeBatch(opened.batch)).toEqual(b)
+  expect(await signaturesFor(b, opened)).toEqual([[0, sig]])
+})
+
+test('a wrong code, damaged link, altered batch, or truncated signature never gives a partial result', async () => {
+  const lock = await createAccess(batch), link = await sealLink(lock, batch, sigs)
+  for (const altered of [change(link, 9), change(link, 40), change(link, link.length - 3), link.slice(0, -2), link + 'A', link + '.']) {
+    await expect(openLink(lock, altered)).rejects.toThrow('access code')
+  }
+  for (const other of [await createAccess(batch), await readAccess(change(lock.code, 6)), await readAccess(change(lock.code, 75))])
+    await expect(openLink(other, link)).rejects.toThrow('access code')
+  await expect(readAccess('')).rejects.toThrow('full access code')
+  await expect(readAccess(link)).rejects.toThrow('full access code')
+  await expect(sealLink(lock, await encodeBatch({ ...b, signing: 'onchain' }))).rejects.toThrow('batch changed')
+  await expect(sealLink(lock, await encodeBatch({ ...b, txs: [{ ...b.txs[0], value: '1' }] }))).rejects.toThrow('batch changed')
+})
+
+test('local recovery slots are isolated by code, row and owner. Local proofs and links are separate', async () => {
+  const lock = await createAccess(batch), other = await createAccess(batch)
+  const slot = proofSlot(lock, 0, safe), proof = await sealProof(lock, 0, sig)
+  expect(slot).not.toContain(safe.toLowerCase())
+  expect(slot).not.toContain(lock.code)
+  expect(slot).not.toBe(proofSlot(other, 0, safe))
+  expect(slot).not.toBe(proofSlot(lock, 1, safe))
+  expect(await openProof(lock, proof)).toEqual([0, sig])
+  await expect(openProof(other, proof)).rejects.toThrow()
+  await expect(openProof(lock, change(proof, 40))).rejects.toThrow()
+  await expect(openLink(lock, PRIVATE + proof)).rejects.toThrow()
+  const short = base64url(new Uint8Array([0]))
+  expect(() => unbase64url(short.slice(0, 1) + 'B', 2)).toThrow()
+})

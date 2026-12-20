@@ -6,7 +6,7 @@ import {
   parseAbi, parseAbiItem, parseEther, recoverAddress, size, slice, toHex,
   type AbiFunction, type AbiParameter, type Address, type Hex, type PublicActions, type Transport,
 } from 'viem'
-import { call, estimateGas, getBalance, getBlock, getBlockNumber, getCode, getEnsAddress, getGasPrice, getTransaction, readContract, waitForTransactionReceipt } from 'viem/actions'
+import { call, estimateGas, getBalance, getBlock, getBlockNumber, getCode, getEnsAddress, getGasPrice, getTransaction, getTransactionReceipt, getChainId, readContract, waitForTransactionReceipt } from 'viem/actions'
 import { mainnet } from 'viem/chains'
 import { normalize } from 'viem/ens'
 import { CHAINS, type Chain } from './chains'
@@ -50,10 +50,17 @@ const MULTISEND_ABI = parseAbi(['function multiSend(bytes transactions) payable'
 const ACCESSOR_ABI = parseAbi(['function simulate(address to, uint256 value, bytes data, uint8 operation) returns (uint256 estimate, bool success, bytes returnData)'])
 // Canonical, eip155 and zkSync deployments (1.3.0, 1.4.1, 1.5.0). Any version works with any Safe >= 1.3.0;
 // the first one deployed on the chain is used. 1.3.0 canonical first, as Safe{Wallet}'s Transaction Builder does.
-const MULTISEND_CALL_ONLY = [
-  '0x40A2aCCbd92BCA938b02010E17A5b8929b49130D', '0xA1dabEF33b3B82c7814B6D82A79e50F4AC44102B', '0x9641d764fc13c8B624c04430C7356C1C7C8102e2',
-  '0xA83c336B20401Af773B6219BA5027174338D1836', '0xf220D3b4DFb23C4ade8C88E526C1353AbAcbC38F', '0x0408EF011960d02349d50286D20531229BCef773',
-] as Address[]
+// Runtime code hashes from safe-global/safe-deployments, src/assets/v{1.3.0,1.4.1,1.5.0}/multi_send_call_only.json
+// at 908626e65ba37ef518a37a9dcd73c8f3dc3624da. An address alone doesn't establish what a DELEGATECALL will run.
+const CALL_ONLY_CODE: Record<Address, Hex> = {
+  '0x40A2aCCbd92BCA938b02010E17A5b8929b49130D': '0xa9865ac2d9c7a1591619b188c4d88167b50df6cc0c5327fcbd1c8c75f7c066ad',
+  '0xA1dabEF33b3B82c7814B6D82A79e50F4AC44102B': '0xa9865ac2d9c7a1591619b188c4d88167b50df6cc0c5327fcbd1c8c75f7c066ad',
+  '0x9641d764fc13c8B624c04430C7356C1C7C8102e2': '0xecd5bd14a08c5d2122379900b2f272bdf107a7e92423c10dd5fe3254386c9939',
+  '0xA83c336B20401Af773B6219BA5027174338D1836': '0xcdbdcec38d2f1c7d961b0029ff8416b7e86e9974d6f0e9c9580c7d17fcfb6663',
+  '0xf220D3b4DFb23C4ade8C88E526C1353AbAcbC38F': '0x064ddbf252714bcd4cb79f679e8c12df96d998ce07bbb13b3118c1dbf4a31942',
+  '0x0408EF011960d02349d50286D20531229BCef773': '0x44c70b30fed5c3a07358a52c2fb028f651031010ef99e4d8c3b45c208e88a264',
+}
+const MULTISEND_CALL_ONLY = Object.keys(CALL_ONLY_CODE) as Address[]
 const SIMULATE_TX_ACCESSOR = [
   '0x59AD6735bCd8152B84860Cb256dD9e96b85F69Da', '0x727a77a074D1E6c4530e814F89E618a3298FC044', '0x3d4BA2E0884aa488718476ca2FB8Efc291A46199',
   '0x07EfA797c55B5DdE3698d876b277aBb6B893654C', '0x4191E2e12E8BC5002424CE0c51f9947b02675a44', '0xdd35026932273768A3e31F4efF7313B5B7A7199d',
@@ -93,23 +100,28 @@ export const chainName = (id: number) => chainOf(id)?.name ?? `Chain ${id}`
 
 // Include only the actions Safe Sync uses in the single-file browser build.
 type Reads = Pick<PublicActions, 'call' | 'estimateGas' | 'getBalance' | 'getBlock' | 'getBlockNumber' | 'getCode' |
-  'getEnsAddress' | 'getGasPrice' | 'getTransaction' | 'readContract' | 'waitForTransactionReceipt'>
+  'getEnsAddress' | 'getGasPrice' | 'getTransaction' | 'getTransactionReceipt' | 'getChainId' | 'readContract' | 'waitForTransactionReceipt'>
 function rpcClient(chainId: number, transport: Transport) {
-  return createClient({ chain: chainId === 1 ? mainnet : undefined, transport }).extend((c): Reads => ({
+  // Reading a linked Safe or simulating its calldata must not dispatch requests to off-chain gateways.
+  return createClient({ chain: chainId === 1 ? mainnet : undefined, transport, ccipRead: false }).extend((c): Reads => ({
     call: args => call(c, args),
     estimateGas: args => estimateGas(c, args),
     getBalance: args => getBalance(c, args),
     getBlock: args => getBlock(c, args),
     getBlockNumber: args => getBlockNumber(c, args),
     getCode: args => getCode(c, args),
-    getEnsAddress: args => getEnsAddress(c, args),
+    // Explicitly entered ENS names can use their resolver when composing. Signing links contain only addresses.
+    getEnsAddress: args => getEnsAddress({ ...c, ccipRead: undefined }, args),
     getGasPrice: () => getGasPrice(c),
     getTransaction: args => getTransaction(c, args),
+    getTransactionReceipt: args => getTransactionReceipt(c, args),
+    getChainId: () => getChainId(c),
     readContract: args => readContract(c, args),
     waitForTransactionReceipt: args => waitForTransactionReceipt(c, args),
   }))
 }
 type RpcClient = ReturnType<typeof rpcClient>
+const rpcFetch = { credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error', cache: 'no-store' } as const
 const clients = new Map<number, { urls: string; client: RpcClient }>()
 export function client(chainId: number): RpcClient {
   const c = chainOf(chainId)
@@ -118,7 +130,7 @@ export function client(chainId: number): RpcClient {
   if (cached?.urls === urls) return cached.client
   // No JSON-RPC batching: free RPCs cap or mangle batches, and HTTP/2 makes single calls cheap.
   // Retry the set once. Retrying each transport as well multiplies waits before the fallback can help.
-  const transports = c.rpcs.map(u => http(u, { retryCount: 0, timeout: 15_000 }))
+  const transports = c.rpcs.map(u => http(u, { retryCount: 0, timeout: 15_000, fetchOptions: rpcFetch }))
   const rpc = rpcClient(chainId, fallback(transports, { retryCount: 1 }))
   clients.set(chainId, { urls, client: rpc })
   return rpc
@@ -154,6 +166,7 @@ export function parseTargets(text: string): { targets: Target[]; errors: string[
 
 /** Proposers to make every Safe's (with the label each gets), and ones to take off every Safe. */
 export type ProposerChanges = { add: { delegate: Address; label: string }[]; remove: Address[] }
+export const validProposerLabel = (s: string) => s.length <= 50 && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(s)
 
 /**
  * A proposers link's path, after the #: each Safe with the chains it's on, then the changes to make,
@@ -170,23 +183,30 @@ export function proposersPath(targets: Target[], changes: ProposerChanges = { ad
 }
 export function parseProposersPath(path: string): { targets: Target[]; changes: ProposerChanges; errors: string[] } {
   const targets: Target[] = [], changes: ProposerChanges = { add: [], remove: [] }, errors: string[] = []
-  const decode = (s: string) => { try { return decodeURIComponent(s) } catch { return s } }
-  for (const part of path.replace(/^proposers\/?/, '').split('/').filter(Boolean)) {
+  if (!path.startsWith('proposers/') || path.length > 65_536) return { targets, changes, errors: ['Invalid proposer link'] }
+  const delegates = new Set<string>()
+  for (const part of path.slice('proposers/'.length).split('/').filter(Boolean)) {
     const c = part.match(/^([+-])(0x[0-9a-fA-F]{40})(?::(.*))?$/)
     if (c) {
       const delegate = getAddress(c[2].toLowerCase())
-      if ([...changes.add.map(a => a.delegate), ...changes.remove].includes(delegate)) continue
-      if (c[1] === '+') changes.add.push({ delegate, label: decode(c[3] ?? '').trim().slice(0, 50) })
+      if (delegates.has(delegate)) { errors.push(`More than one change for ${delegate}`); continue }
+      delegates.add(delegate)
+      if (delegates.size > MAX_TXS) { errors.push('Too many proposer changes'); break }
+      let label
+      try { label = decodeURIComponent(c[3] ?? '') } catch { errors.push('Invalid proposer label'); continue }
+      if (!validProposerLabel(label) || (c[1] === '-' && c[3] !== undefined)) { errors.push('Invalid proposer label'); continue }
+      if (c[1] === '+') changes.add.push({ delegate, label: label.trim() })
       else changes.remove.push(delegate)
       continue
     }
     const m = part.match(/^([a-z0-9,-]+):(0x[0-9a-fA-F]{40})$/i)
     if (!m) { errors.push(`Expected "chain,chain:0xSafe", not "${part}"`); continue }
     const safe = getAddress(m[2].toLowerCase())
-    for (const name of m[1].split(',').filter(Boolean)) {
+    for (const name of m[1].split(',')) {
       const c = chainOf(name)
       if (!c) errors.push(`Unknown chain "${name}"`)
       else if (!targets.some(t => t.chainId === c.id && t.safe === safe)) targets.push({ chainId: c.id, safe })
+      if (targets.length > MAX_TXS) return { targets: [], changes, errors: ['Too many Safes in this link'] }
     }
   }
   if (!targets.length && !errors.length) errors.push('No Safes in this link')
@@ -263,24 +283,28 @@ export function parseActions(text: string): { actions: Action[]; errors: string[
 
 /** Transaction Builder JSON → action lines, through the same conversion as a queued Safe transaction. */
 export function linesFromTxBuilder(j: any): string {
-  if (!Array.isArray(j.transactions)) throw new Error('missing transactions[]')
+  if (!Array.isArray(j.transactions) || !j.transactions.length) throw new Error('missing transactions[]')
   const src: string | undefined = j.meta?.createdFromSafeAddress
+  if (src != null && (typeof src !== 'string' || !isAddress(src, { strict: false }))) throw new Error('Bad source Safe address')
   return j.transactions.map((t: any, n: number) => {
+    if (t.operation != null && t.operation !== 0 && t.operation !== '0') throw new Error(`Call ${n + 1} must be a CALL`)
+    if (typeof t.to !== 'string' || !isAddress(t.to, { strict: false })) throw new Error(`Bad target in call ${n + 1}`)
+    const value = t.value ?? '0'
+    if (!validValue(value) && !(typeof value === 'number' && Number.isSafeInteger(value) && value >= 0)) throw new Error(`Bad value in call ${n + 1}`)
+    if (t.data != null && (typeof t.data !== 'string' || !validData(t.data))) throw new Error(`Bad calldata in call ${n + 1}`)
     let data: string = t.data && t.data !== '0x' ? t.data : '0x'
     if (t.contractMethod) {
       const fn = { type: 'function', name: t.contractMethod.name, inputs: t.contractMethod.inputs, outputs: [], stateMutability: 'nonpayable' } as AbiFunction
       const encode = () => encodeFunctionData({ abi: [fn], args: fn.inputs.map(i => coerce(i.type, t.contractInputsValues?.[i.name!] ?? '', getAddress)) })
       if (data === '0x') data = encode()
-      // The method and its values are what someone reading the file sees, and data is what's signed: with both, they
-      // must be the same call. A method this can't encode leaves the data as it is, which Review decodes.
+      // When the file supplies two descriptions, we must be able to check that they agree.
       else if (t.contractInputsValues || !fn.inputs?.length) {
-        let named: string | undefined
-        try { named = encode() } catch { /* the data stands */ }
-        if (named && named.toLowerCase() !== data.toLowerCase())
+        const named = encode()
+        if (named.toLowerCase() !== data.toLowerCase())
           throw new Error(`Call ${n + 1}'s data isn't ${fn.name} with its contractInputsValues: the file doesn't say what it does`)
       }
     }
-    return replicateLine({ to: t.to, value: String(t.value || 0), data, operation: 0 }, src)
+    return replicateLine({ to: t.to, value: String(value), data, operation: 0 }, src)
   }).join('\n')
 }
 
@@ -296,7 +320,7 @@ function replicateLine(c: { to: string; value: bigint | string; data: string; op
   if (c.operation !== 0) throw new Error('Source contains a DELEGATECALL; it cannot be replicated safely, so build it manually')
   if (source && same(c.to, source) && !BigInt(c.value) && c.data && c.data !== '0x') {
     try {
-      const { functionName, args } = decodeFunctionData({ abi: SAFE_ABI, data: c.data as Hex }) as { functionName: string; args: readonly any[] }
+      const { functionName, args } = decodeExact(SAFE_ABI, c.data as Hex) as { functionName: string; args: readonly any[] }
       if (functionName === 'swapOwner') return `swap ${args[1]} ${args[2]}`
       if (functionName === 'addOwnerWithThreshold') return `add ${args[0]}\nthreshold ${args[1]}`
       if (functionName === 'removeOwner') return `remove ${args[1]}\nthreshold ${args[2]}`
@@ -448,7 +472,7 @@ async function discover(chainId: number, safe: Address, timeoutMs: number, signa
     const remaining = chain.rpcs.length - i
     const timer = setTimeout(abort, Math.max(0, (end - performance.now()) / remaining))
     try {
-      const c = rpcClient(chainId, http(url, { retryCount: 0, timeout: 0, fetchOptions: { signal: controller.signal } }))
+      const c = rpcClient(chainId, http(url, { retryCount: 0, timeout: 0, fetchOptions: { ...rpcFetch, signal: controller.signal } }))
       await checkCode(c, safe)
       return await readState(c, safe)
     } catch (e) {
@@ -545,8 +569,14 @@ function coerce(type: string, v: any, addr: (s: string) => Address): any {
   }
   const s = typeof v === 'string' ? v.replace(/^"|"$/g, '') : String(v)
   if (type === 'address') return addr(s)
-  if (/^u?int/.test(type)) return BigInt(s)
-  if (type === 'bool') return s === 'true'
+  if (/^u?int/.test(type)) {
+    if (!s || (typeof v === 'number' && !Number.isSafeInteger(v))) throw new Error('Use an exact integer string')
+    return BigInt(s)
+  }
+  if (type === 'bool') {
+    if (s !== 'true' && s !== 'false') throw new Error('Expected true or false')
+    return s === 'true'
+  }
   return s
 }
 
@@ -559,9 +589,17 @@ export function packMultiSend(calls: Call[]): Hex {
 export function unpackMultiSend(data: Hex): (Call & { operation: number })[] {
   // Use the link codec's strict reader. It checks the selector, offset, length and zero padding
   // as well as every inner operation and boundary, without re-encoding the whole outer call.
-  const calls = data.length % 2 === 0 && data.startsWith('0x') && splitMultiSend(hexToBytes(data))
+  const calls = validData(data) && splitMultiSend(hexToBytes(data))
   if (!calls) throw new Error('Malformed multiSend')
+  if (!calls.length) throw new Error('Empty multiSend')
   return calls.map(c => ({ operation: c.op, to: getAddress(hex(c.to)), value: c.value, data: hex(c.data) }))
+}
+
+/** Decodes calldata only if it is exactly what the ABI encodes for those arguments: no extra, short or odd bytes. */
+function decodeExact<const A extends readonly AbiFunction[]>(abi: A, data: Hex) {
+  const d = decodeFunctionData({ abi: abi as readonly AbiFunction[], data })
+  if (encodeFunctionData({ abi: abi as readonly AbiFunction[], functionName: d.functionName, args: d.args } as any).toLowerCase() !== data.toLowerCase()) throw new Error('Not canonical calldata')
+  return d
 }
 
 const deployed = new WeakMap<RpcClient, Map<Address, Promise<Address>>>()
@@ -573,7 +611,7 @@ function firstDeployed(c: RpcClient, candidates: Address[]): Promise<Address> {
   if (!libraries.has(key)) libraries.set(key, (async () => {
     for (const a of candidates) {
       const code = await c.getCode({ address: a })
-      if (code && code !== '0x') return a
+      if (code && code !== '0x' && (!CALL_ONLY_CODE[a] || keccak256(code) === CALL_ONLY_CODE[a])) return a
     }
     throw new Error('No canonical Safe library deployed on this chain')
   })().catch(e => { libraries.delete(key); throw e }))
@@ -619,6 +657,7 @@ export async function prepareTarget(t: Target, actions: Action[], names: Record<
     ])
     const payload = multi ? { to: multi, value: 0n, data: packMultiSend(b.calls) } : b.calls[0]
     const tx: Tx = { chainId: t.chainId, safe: t.safe, nonce: state.nonce, to: payload.to, value: payload.value.toString(), data: payload.data, operation: multi ? 1 : 0 }
+    checkOperation(tx)
     if (nonceFor) tx.nonce = await nonceFor(tx)
     const [onchain, sim] = await Promise.all([onchainHash(tx), typeof accessor === 'string' ? simulateWith(c, tx, accessor) : accessor])
     p.tx = tx; p.hash = safeTxHash(tx); p.sim = sim
@@ -630,6 +669,41 @@ export async function prepareTarget(t: Target, actions: Action[], names: Record<
 
 export async function onchainHash(tx: Tx): Promise<Hex> {
   return client(tx.chainId).readContract({ address: tx.safe, abi: SAFE_ABI, functionName: 'getTransactionHash', args: [tx.to, BigInt(tx.value), tx.data, tx.operation, 0n, 0n, 0n, ZERO, ZERO, BigInt(tx.nonce)] })
+}
+
+/** A failed integrity check is distinct from a temporarily unavailable RPC or service. */
+export class UnsafeTransaction extends Error {}
+
+/** Safe Sync authors only ordinary CALLs and exact MultiSendCallOnly envelopes. Other delegation is out of scope. */
+export function checkOperation(tx: Tx) {
+  if (tx.operation === 0) return
+  if (tx.operation !== 1 || !CALL_ONLY_CODE[getAddress(tx.to)] || tx.value !== '0')
+    throw new UnsafeTransaction('Only a zero-value MultiSendCallOnly DELEGATECALL is supported')
+  let calls
+  try { calls = unpackMultiSend(tx.data) } catch { throw new UnsafeTransaction('Invalid MultiSendCallOnly calldata') }
+  if (calls.some(c => c.operation !== 0)) throw new UnsafeTransaction('MultiSendCallOnly must contain only CALLs')
+  // v1.5.0 substitutes the Safe itself for a zero recipient. Earlier releases use the supplied address.
+  if (calls.some(c => same(c.to, ZERO))) throw new UnsafeTransaction('Specify the exact recipient instead of zero in a MultiSend')
+}
+
+/** Repeat at the wallet boundary. The hash commits to the chain, Safe, nonce, operation, value, target and all bytes. */
+export async function checkedSafe(tx: Tx, expected: Hex): Promise<SafeState> {
+  checkOperation(tx)
+  if (safeTxHash(tx) !== expected) throw new UnsafeTransaction('The transaction changed after review')
+  const c = client(tx.chainId)
+  const [st, id, hash, code] = await Promise.all([
+    readSafe(tx.chainId, tx.safe), c.getChainId(), onchainHash(tx),
+    tx.operation === 1 ? c.getCode({ address: tx.to }) : undefined,
+  ])
+  if (id !== tx.chainId) throw new UnsafeTransaction('The RPC is on a different chain')
+  if (!VERSIONS.includes(st.version)) throw new UnsafeTransaction('Unsupported Safe version')
+  if (hash !== expected) throw new UnsafeTransaction(`Hash mismatch: the Safe computes ${hash}`)
+  if (tx.operation === 1 && (!code || keccak256(code) !== CALL_ONLY_CODE[getAddress(tx.to)]))
+    throw new UnsafeTransaction('The MultiSendCallOnly runtime code does not match the Safe deployment')
+  if (!Number.isSafeInteger(st.nonce) || st.nonce < 0 || !(st.threshold >= 1 && st.threshold <= st.owners.length)
+    || new Set(st.owners.map(a => a.toLowerCase())).size !== st.owners.length || st.owners.some(a => same(a, ZERO) || same(a, SENTINEL)))
+    throw new UnsafeTransaction('Invalid Safe owners, threshold or nonce')
+  return st
 }
 
 const unavailable = (e: unknown): Sim => ({ ok: false, error: `Could not simulate (${short(msg(e), 80)})`, definite: false })
@@ -690,6 +764,27 @@ export function safeTxHash(tx: Tx): Hex {
   if (Object.isFrozen(tx)) hashes.set(tx, hash)
   return hash
 }
+
+/** Check a source transaction against the requested Safe hash before interpreting or copying it. Transactions
+ * authored elsewhere can specify gas and refunds. Include them in this check, never in the new transaction. */
+export function checkServiceTx(chainId: number, expected: Hex, t: {
+  safeTxHash: Hex; safe: Address; nonce: string | number; to: Address; value: string; data: Hex | null; operation: number
+  gasToken?: Address | null; refundReceiver?: Address | null
+  safeTxGas?: string | number; baseGas?: string | number; gasPrice?: string | number
+}) {
+  const integer = (v: number | string) => {
+    if (typeof v === 'number' ? !index(v) : !validValue(v)) throw new Error('Invalid transaction number from Safe API')
+    return BigInt(v)
+  }
+  if (t.operation !== 0 && t.operation !== 1) throw new Error('Invalid operation from Safe API')
+  const tx: Tx = { chainId, safe: t.safe, nonce: Number(integer(t.nonce)), to: t.to, data: t.data ?? '0x', value: t.value, operation: t.operation }
+  validateBatch({ txs: [tx], created: 0, labels: {}, title: '', src: null })
+  const computed = hashTypedData({ domain: domain(tx), types: SAFE_TX_TYPES, primaryType: 'SafeTx',
+    message: { ...message(tx), safeTxGas: integer(t.safeTxGas ?? 0), baseGas: integer(t.baseGas ?? 0), gasPrice: integer(t.gasPrice ?? 0),
+      gasToken: t.gasToken ?? ZERO, refundReceiver: t.refundReceiver ?? ZERO } })
+  if (computed !== expected.toLowerCase() || computed !== t.safeTxHash?.toLowerCase())
+    throw new UnsafeTransaction('Safe API transaction does not match the requested hash')
+}
 /** What a Ledger shows when it cannot clear-sign: compare these with the device screen. */
 export const domainHash = (tx: Tx): Hex => hashDomain({ domain: domain(tx), types: { EIP712Domain: [{ name: 'chainId', type: 'uint256' }, { name: 'verifyingContract', type: 'address' }] } })
 export const messageHash = (tx: Tx): Hex => hashStruct({ data: message(tx), primaryType: 'SafeTx', types: SAFE_TX_TYPES })
@@ -718,16 +813,21 @@ export const delegateTypedData = (delegate: Address, totp: number): string => JS
 
 /** Some wallets/hardware return v as 0/1; Safe needs 27/28 for ECDSA signatures. */
 export function normalizeSig(sig: Hex): Hex {
-  if (size(sig) !== 65) throw new Error(`Unexpected signature length ${size(sig)}`)
+  if (!isSignature(sig)) throw new Error('Expected a 65-byte signature from the wallet')
   const v = parseInt(sig.slice(-2), 16)
-  return v < 27 ? (sig.slice(0, -2) + (v + 27).toString(16)) as Hex : sig
+  if (v === 0 || v === 1) return (sig.slice(0, -2) + (v + 27).toString(16)) as Hex
+  if (v !== 27 && v !== 28) throw new Error('Unexpected recovery id from the wallet')
+  return sig
 }
+
+const isSignature = (sig: unknown) => typeof sig === 'string' && /^0x[0-9a-fA-F]{130}$/.test(sig)
 
 /**
  * Recovers who produced a Safe signature: ECDSA (v 27/28) or eth_sign (v 31/32).
  * Pre-approved hashes (v 1) and contract signatures (v 0) prove nothing by themselves, so they don't count.
  */
 export async function sigOwner(hash: Hex, sig: Hex): Promise<Address | undefined> {
+  if (!isSignature(sig)) return undefined
   const v = parseInt(sig.slice(-2), 16)
   if (v === 27 || v === 28) return recoverAddress({ hash, signature: sig })
   if (v === 31 || v === 32) return recoverAddress({ hash: hashMessage({ raw: hash }), signature: (sig.slice(0, -2) + (v - 4).toString(16)) as Hex })
@@ -757,6 +857,47 @@ type Packed = { v: 1 | 2; m?: Batch['signing']; title: string; created: number; 
 export const MAX_LINK = 1 << 20
 /** The most calldata a link's payloads, and then its transactions, may come to once their padding is back. */
 const MAX_DATA = 4 << 20
+const MAX_TXS = 256, MAX_CALLS = 4096
+const index = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0
+const validValue = (v: unknown): v is string => typeof v === 'string' && /^(0|[1-9]\d{0,77})$/.test(v) && BigInt(v) < 1n << 256n
+const validData = (d: unknown): d is Hex => typeof d === 'string' && d.length % 2 === 0 && /^0x[0-9a-fA-F]*$/.test(d)
+function checkCount(n: number) {
+  if (!n || n > MAX_TXS) throw new Error(`A batch needs 1 to ${MAX_TXS} transactions`)
+}
+
+/** Apply the same bounds to old links, new links and batches being shared. */
+function validateBatch(b: Batch): Batch {
+  checkCount(b.txs.length)
+  if (!SIGNINGS.includes(signingOf(b))) throw new Error('Unsupported signing mode')
+  if (!index(b.created)) throw new Error('Bad creation time')
+  let bytes = 0
+  for (const t of b.txs) {
+    if (!index(t.chainId) || !t.chainId || !index(t.nonce) || !validValue(t.value)) throw new Error('Bad transaction number')
+    if (!isAddress(t.safe, { strict: false }) || same(t.safe, ZERO) || !isAddress(t.to, { strict: false })) throw new Error('Bad transaction address')
+    if (t.operation !== 0 && t.operation !== 1) throw new Error('Bad operation')
+    if (!validData(t.data)) throw new Error('Bad calldata')
+    if ((bytes += (t.data.length - 2) / 2) > MAX_DATA) throw new Error('Too long')
+  }
+  return b
+}
+
+/** Check a signing page as a whole before rendering, doing network reads or considering any of its signatures. */
+export function reviewBatch(b: Batch): Batch {
+  validateBatch(b)
+  const slots = new Set<string>()
+  let calls = 0
+  for (const tx of b.txs) {
+    const slot = `${tx.chainId}:${tx.safe.toLowerCase()}:${tx.nonce}`
+    if (slots.has(slot)) throw new Error('Two transactions use the same Safe and nonce on one chain')
+    slots.add(slot)
+    calls += tx.operation === 1 && MULTISEND_SET.has(tx.to.toLowerCase()) ? unpackMultiSend(tx.data).length : 1
+    if (calls > MAX_CALLS) throw new Error('Too many calls in this batch')
+    Object.freeze(tx)
+  }
+  Object.freeze(b.txs)
+  // Display and Edit are derived solely from the transaction fields. Discard all untrusted presentation and draft data.
+  return Object.freeze({ ...b, title: '', labels: {}, src: null })
+}
 
 /** Bytes → deflate → base64url: what goes after a link's #. */
 async function deflate(bytes: Uint8Array): Promise<string> {
@@ -771,18 +912,20 @@ export function base64url(bytes: Uint8Array & { toBase64?: (options: { alphabet:
   for (const b of bytes) bin += String.fromCharCode(b)
   return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
 }
-/** For already alphabet-checked input. Avoid an intermediate array of one-character strings. */
-export function base64Bytes(s: string): Uint8Array {
+/** Accept just the canonical, unpadded spelling. Check lengths before decoding. */
+export function unbase64url(s: string, max: number): Uint8Array<ArrayBuffer> {
+  if (!s.length || s.length > max || s.length % 4 === 1 || !/^[A-Za-z0-9_-]+$/.test(s)) throw new Error('Not a Safe Sync link')
   const bin = atob(s.replace(/-/g, '+').replace(/_/g, '/')), bytes = new Uint8Array(bin.length)
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+  if (base64url(bytes) !== s) throw new Error('Not a Safe Sync link')
   return bytes
 }
 /** The reverse of pack. */
 export const unpack = async (s: string): Promise<string> => new TextDecoder().decode(await inflate(s))
 /** The reverse of deflate, refusing to inflate past MAX_LINK. */
 async function inflate(s: string): Promise<Uint8Array> {
-  if (s.length > MAX_LINK || !/^[A-Za-z0-9_-]*$/.test(s)) throw new Error('Not a Safe Sync link')
-  const reader = new Blob([base64Bytes(s) as BlobPart]).stream().pipeThrough(new DecompressionStream('deflate-raw')).getReader()
+  const bin = unbase64url(s, MAX_LINK)
+  const reader = new Blob([bin]).stream().pipeThrough(new DecompressionStream('deflate-raw')).getReader()
   const parts: Uint8Array[] = []
   let total = 0
   for (;;) {
@@ -839,12 +982,12 @@ function reader(b: Uint8Array) {
       for (let v = 0, unit = 1, i = 0; i < 8; i++, unit *= 128) {
         const x = take(1)[0]
         v += (x & 127) * unit
-        if (x < 128) { if (!Number.isSafeInteger(v)) break; return v }
+        if (x < 128) { if (!Number.isSafeInteger(v) || (i && !x)) break; return v }
       }
       throw new Error('Bad number')
     },
     text: () => new TextDecoder('utf-8', { fatal: true }).decode(take(r.int())),
-    num: () => { const n = take(1)[0]; if (n > 32) throw new Error('Bad number'); return big(take(n)) },
+    num: () => { const n = take(1)[0]; if (n > 32 || (n && !b[at])) throw new Error('Bad number'); return big(take(n)) },
     end: () => at === b.length,
   }
   return r
@@ -894,6 +1037,7 @@ function splitMultiSend(d: Uint8Array): Inner[] | undefined {
   const n = Number(len), packed = d.subarray(68, 68 + n), calls: Inner[] = []
   if (d.length !== 68 + Math.ceil(n / 32) * 32 || d.subarray(68 + n).some(x => x)) return
   for (let i = 0; i < n;) {
+    if (calls.length >= MAX_CALLS) throw new Error('Too many calls in this batch')
     if (n - i < 85) return
     const size = big(packed.subarray(i + 53, i + 85))
     if (packed[i] > 1 || size > BigInt(n - i - 85)) return
@@ -932,6 +1076,7 @@ function getPayload(r: Reader, room: Room): Payload {
   if (flags & 4) {
     const calls: Inner[] = []
     for (let n = r.int(); n > 0; n--) {
+      if (n > MAX_CALLS) throw new Error('Too many calls in this batch')
       const op = r.u8()
       if (op > 1) throw new Error('Bad operation')
       calls.push({ op, to: r.take(20), value: r.num(), data: getData(r, room) })
@@ -941,7 +1086,8 @@ function getPayload(r: Reader, room: Room): Payload {
   } else data = getData(r, room)
   const at: number[] = []
   for (let n = r.int(), o = 0; n > 0; n--) {
-    if ((o += r.int()) > data.length - 20) throw new Error('Bad payload')
+    const delta = r.int()
+    if ((at.length && delta < 20) || (o += delta) > data.length - 20 || data.subarray(o, o + 20).some(Boolean)) throw new Error('Bad payload')
     at.push(o)
   }
   return { self, to, value, op: (flags & 1) as 0 | 1, data, at }
@@ -959,6 +1105,7 @@ function payloadBytes(p: Payload): Uint8Array {
 }
 
 export async function encodeBatch(b: Batch): Promise<string> {
+  validateBatch(b)
   const w = writer(), payloads: Uint8Array[] = [], keys = new Map<string, number>()
   w.u8(3); w.u8(SIGNINGS.indexOf(signingOf(b)))
   w.text(b.title); w.int(b.created)
@@ -993,7 +1140,11 @@ export async function encodeBatch(b: Batch): Promise<string> {
   w.int(payloads.length); payloads.forEach(w.bytes)
   w.int(rows.length)
   for (const { tx, safe, i } of rows) { w.int(tx.chainId); w.bytes(safe); w.int(tx.nonce); w.int(i) }
-  return deflate(w.done())
+  const bytes = w.done()
+  if (bytes.length > MAX_LINK) throw new Error('Too long')
+  const packed = await deflate(bytes)
+  if (packed.length > MAX_LINK) throw new Error('Too long')
+  return packed
 }
 
 function readBatch(bytes: Uint8Array): Batch {
@@ -1006,8 +1157,12 @@ function readBatch(bytes: Uint8Array): Batch {
   for (let n = r.int(); n > 0; n--) { const a = bytesToHex(r.take(20)); labels[a] = r.text() }
   const src = r.text(), payloads: Payload[] = [], txs: Tx[] = []
   const room = { left: MAX_DATA }, rebuilt = { left: MAX_DATA }, restored = new Map<string, Hex>()
-  for (let n = r.int(); n > 0; n--) payloads.push(getPayload(r, room))
-  for (let n = r.int(); n > 0; n--) {
+  const np = r.int()
+  checkCount(np)
+  for (let n = np; n > 0; n--) payloads.push(getPayload(r, room))
+  const count = r.int()
+  checkCount(count)
+  for (let n = count; n > 0; n--) {
     const chainId = r.int(), own = r.take(20), nonce = r.int(), index = r.int(), p = payloads[index]
     if (!p) throw new Error('Bad payload')
     // Charge every row its full length even if its immutable calldata can be shared.
@@ -1032,21 +1187,27 @@ export async function decodeBatch(s: string): Promise<Batch> {
 /** Only links from the old JSON formats need repacking before sharing. */
 export async function decodeLink(s: string): Promise<{ batch: Batch; legacy: boolean }> {
   const bytes = await inflate(s)
-  if (bytes[0] === 3) return { batch: readBatch(bytes), legacy: false }
+  if (bytes[0] === 3) return { batch: validateBatch(readBatch(bytes)), legacy: false }
   if (bytes[0] !== 0x7b) throw new Error('Unsupported batch version') // versions 1 and 2 are JSON: {
-  const j: Packed = JSON.parse(new TextDecoder().decode(bytes))
+  const j: Packed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))
   if (j.v !== 1 && j.v !== 2) throw new Error('Unsupported batch version')
   // Unknown modes fail closed: never fall back to the Safe service for a batch meant to stay off it.
-  if (j.v === 2 && j.m !== 'link' && j.m !== 'onchain') throw new Error('Unsupported signing mode')
-  const txs = j.t.map(([chainId, safe, nonce, i]): Tx => {
+  if (j.v === 1 ? j.m !== undefined : j.m !== 'link' && j.m !== 'onchain') throw new Error('Unsupported signing mode')
+  if (!Array.isArray(j.p) || !Array.isArray(j.t)) throw new Error('Bad payload')
+  checkCount(j.p.length); checkCount(j.t.length)
+  const room = { left: MAX_DATA }
+  const txs = j.t.map((row): Tx => {
+    if (!Array.isArray(row) || row.length !== 4) throw new Error('Bad transaction')
+    const [chainId, safe, nonce, i] = row
+    if (!index(i) || !Array.isArray(j.p[i]) || j.p[i].length !== 4 || typeof safe !== 'string') throw new Error('Bad payload')
     const [to, value, data, operation] = j.p[i], sa = getAddress(safe)
     if (operation !== 0 && operation !== 1) throw new Error('Bad operation')
-    if (!/^\d+$/.test(value) || !Number.isSafeInteger(nonce) || !Number.isSafeInteger(chainId)) throw new Error('Bad number')
+    if (typeof to !== 'string' || typeof data !== 'string' || !validValue(value)) throw new Error('Bad payload')
+    spend(room, Math.max(0, (data.length - 2) / 2) + 17 * (data.split('{self}').length - 1))
     const d = data.replaceAll('{self}', sa.slice(2).toLowerCase())
-    if (!/^0x([0-9a-f]{2})*$/i.test(d)) throw new Error('Bad calldata')
     return { chainId, safe: sa, nonce, to: to === 'self' ? sa : getAddress(to), value, data: d as Hex, operation }
   })
-  const batch = { title: String(j.title ?? ''), created: Number(j.created), labels: j.labels ?? {}, src: j.src ?? null, txs, ...(j.v === 2 ? { signing: j.m } : {}) }
+  const batch = validateBatch({ title: String(j.title ?? ''), created: j.created, labels: j.labels ?? {}, src: j.src ?? null, txs, ...(j.v === 2 ? { signing: j.m } : {}) })
   return { batch, legacy: true }
 }
 
@@ -1055,8 +1216,8 @@ export async function decodeLink(s: string): Promise<{ batch: Batch; legacy: boo
  * only into the same identity. An ordinary link's is unchanged, so its fingerprint is too.
  */
 export const batchKey = (b: Batch): Hex => keccak256(toHex(`${b.signing ? `${b.signing}:` : ''}${b.txs.map(safeTxHash).join('')}`))
-/** Short fingerprint of exactly what will be signed, and how — compare it out of band. */
-export const batchId = (b: Batch) => batchKey(b).slice(2, 10).replace(/(.{4})/, '$1-')
+/** A readable reference for the page and file names. Only the full batchKey is accepted for verification. */
+export const batchId = (b: Batch) => batchKey(b).slice(2, 34).match(/.{8}/g)!.join('-')
 
 // ---------------------------------------------------------------- review
 

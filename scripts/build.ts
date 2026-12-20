@@ -10,6 +10,10 @@ export async function build(): Promise<string> {
   const out = await Bun.build({ entrypoints: [`${root}src/app.ts`], minify: true, target: 'browser' })
   if (!out.success) throw new AggregateError(out.logs, 'build failed')
   const js = (await out.outputs[0].text()).replaceAll('</script', '<\\/script')
+    // Bun emits literal tabs and line breaks in Lit's whitespace sets. Keep the same characters escaped
+    // so trimming trailing whitespace during checkout cannot change the script's CSP digest.
+    .replace(/(`\[\^? )\t\n(?=\\f\\r)/g, '$1\\t\\n')
+  const hash = createHash('sha256').update(js.replace(/\r\n?/g, '\n')).digest('base64')
   // Keep typography and the app mark in the same verifiable file. No runtime font or CDN requests.
   const src = (name: string) => Bun.file(`${root}src/${name}`)
   const font = async (name: string) => {
@@ -21,7 +25,7 @@ export async function build(): Promise<string> {
   const styles = await Promise.all(['style', 'compose', 'review', 'settings'].map(name => src(`${name}.css`).text()))
   const css = `/* ${sans.license}\n${mono.license} */\n` + styles.join('\n').replace('/*FONT*/', sans.woff).replace('/*MONO*/', mono.woff)
   const mark = Buffer.from(await src('mark.svg').bytes()).toString('base64')
-  return (await src('index.html').text()).replace('/*MARK*/', mark).replace('/*CSS*/', () => css).replace('/*JS*/', () => js)
+  return (await src('index.html').text()).replace('/*HASH*/', hash).replace('/*MARK*/', mark).replace('/*CSS*/', () => css).replace('/*JS*/', () => js)
 }
 
 if (import.meta.main) {

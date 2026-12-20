@@ -170,7 +170,10 @@ span.choice-label, .field-name { display: inline-flex; align-items: center; font
 .p-safes .chips { flex: 1 1 400px; }
 .proposer { display: grid; grid-template-columns: max-content minmax(0, 1fr) auto; grid-template-areas: 'addr who act' 'addr where act'; gap: 3px 14px; padding: 8px 0; }
 .proposer .who-addr { grid-area: addr; }
-.proposer .who { grid-area: who; font-weight: 570; }
+.proposer .who { grid-area: who; font-weight: 570; min-width: 0; overflow-wrap: anywhere; }
+.delegate-address { display: block; font-size: 12px; font-weight: 450; }
+.p-safes .person { min-width: 0; }
+.p-safes .tap { min-width: 0; white-space: normal; overflow-wrap: anywhere; text-align: left; }
 .proposer .actions { grid-area: act; }
 .where { grid-area: where; display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
 .where .icon { width: 14px; height: 14px; }

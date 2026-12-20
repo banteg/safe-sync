@@ -8,17 +8,18 @@ import { CHAINS } from './chains'
 import { LOGO } from './logos'
 import { icon, avatar } from './icons'
 import {
-  batchId, batchKey, chainName, chainOf, client, config, decodeBatch, decodeLink, delegateHash, delegateTypedData, describe, domainHash, encodeBatch, execData,
+  batchId, batchKey, chainName, chainOf, checkedSafe, client, config, decodeBatch, decodeLink, delegateHash, delegateTypedData, describe, domainHash, encodeBatch, execData,
   executedAt, executionOutcome, type Executed, findSafe, isStale, linesFromTx, linesFromTxBuilder, messageHash, msg, normalizeSig, onchainHash, parseActions, parseProposersPath, pickNonce, prepareTarget,
-  type ProposerChanges, proposersPath, readSafe, replacementNonce, resolveNames, revertData, revertReason, SAFE_ABI, safeTxHash, settingsFrom, short, sigOwner, SIGNINGS, signingOf, totpNow, txBuilderFrom,
-  walletTypedData, ZERO,
+  type ProposerChanges, proposersPath, readSafe, replacementNonce, resolveNames, revertData, revertReason, safeTxHash, settingsFrom, short, sigOwner, SIGNINGS, signingOf, totpNow, txBuilderFrom,
+  payloadKey, reviewBatch, UnsafeTransaction, validProposerLabel, walletTypedData, ZERO,
   type Action, type Batch, type Found, type NonceChoice, type Prepared, type Queued, type Signing, type Step, type Target, type Tx,
 } from './safe'
 import * as svc from './service'
 import {
-  approvals, approveData, approvedSig, encodeSigs, fileText, rawSignatureText, findSigned, keepOwners, MAX_FILE, MAX_SIGS, mergeSigs, readFile, signaturesFor, type Held, type Merge, type SignedItem,
+  approvals, approveData, approvedSig, encodeSigs, fileText, rawSignatureText, findSigned, keepOwners, MAX_FILE, MAX_MESSAGE, MAX_SIGS, mergeSigs, readFile, signaturesFor, type Held, type Merge, type SignedItem,
 } from './sharing'
 import * as verified from './verified'
+import { createAccess, openLink, openProof, PRIVATE, privateProofBudget, proofSlot, readAccess, sealLink, sealProof, type Access } from './private'
 
 // ---------------------------------------------------------------- state
 
@@ -26,6 +27,7 @@ type Sig = { owner: Address; sig: Hex; posted: boolean; uploading?: boolean }
 type Kind = 'loading' | 'collecting' | 'ready' | 'waiting' | 'executed' | 'blocked' | 'unknown'
 type Row = {
   tx: Tx; hash: Hex; sigs: Record<string, Sig>
+  privateRow?: { access: Access; index: number; saved: Map<string, Hex> }
   // How this row's approvals are collected, from the batch's link. 'onchain': sigs only ever holds what approvedHashes says.
   mode: Signing
   linkSigner?: string // reserve room for the signature currently being requested, even if a peer link arrives meanwhile
@@ -51,7 +53,7 @@ type MenuAt = 'header' | 'card' | 'footer'
 type DelegationLookup = { data?: svc.Delegation[]; promise: Promise<void> }
 /** Whether the connected wallet can pay to execute: unknown (empty) when the estimate fails, so execution says why. */
 type Gas = { checking?: boolean; low?: boolean; gas?: bigint; need?: bigint; have?: bigint }
-/** What the proposer entered. A link carries only the part its transactions don't say (linkDraft): Edit rebuilds the rest. */
+/** What the proposer entered. Edit never restores a draft supplied by a link. */
 /** One owner in the target: `from` is who it started as (none for an added owner), `to` who it becomes (null: removed). */
 type OwnerRow = { from?: string; to: string | null; at?: number } // at: when it was replaced, so replacements keep that order
 type Draft = {
@@ -61,6 +63,7 @@ type Draft = {
   excluded: string[] // "chainId:safe" of chains left out
   source: string
   nonces: Record<string, NonceChoice> // "chainId:safe" → the queued transaction to replace there; after the queue unless chosen
+  protect?: boolean // an explicit choice for a private batch, never part of the Safe transaction
   signing: Signing // chosen before Review, so preparing a link or on-chain batch never asks the Safe service what's queued
   // The calls a source was read as, kept with it: a reload or Edit rebuilds from them without looking the source up again
   // (a Safe{Wallet} link is looked up in the Safe service, which a link or on-chain batch never asks).
@@ -82,6 +85,8 @@ type Prep = Prepared & { queue?: Queued[]; same?: boolean; checking?: boolean }
 type Stage = 1 | 2 | 3 // Safe, Action, Review
 /** One Safe's proposers as its Safe service lists them; `list` stays shown while it's read again. */
 type ProposerRead = { list?: svc.Delegation[]; error?: string; reading?: boolean }
+type Pending = { fragment: string; from: 'link' | 'file'; error?: string }
+type PrivatePage = { access: Access; fragment: string; sigs?: string; revision: number; saving?: boolean; error?: boolean }
 
 let storageOk = true
 const store = {
@@ -122,14 +127,16 @@ const S = {
   walletError: '', connecting: false,
   lines: '', sourceNote: '', loadingSource: false,
   preparing: false, prepared: [] as Prep[], errors: [] as string[], names: {} as Record<string, Address>, link: '',
-  linkId: '', linkError: '', dropping: false,
+  linkId: '', linkError: '', dropping: false, linkAccess: undefined as Access | undefined, linkFingerprint: '',
+  pending: null as Pending | null, privatePage: undefined as PrivatePage | undefined, allowLookup: false, rejectedProofs: false,
+  showCode: false, codeCopied: false,
   // The field that takes signatures sent by someone else is open.
   adding: false,
   // A link batch was signed here and its link hasn't been copied since: the signature is only in this browser.
   // Kept across visits (toSend), so reopening the link says so again.
   toSend: false,
-  // The calls of a review: as raw calldata, and which long lists are shown whole (by group).
-  raw: false, allCalls: new Set<number>(),
+  // Toggle Raw or Decoded. Long lists start fully expanded for signers.
+  raw: false, toggledCalls: new Set<number>(),
   batch: null as Batch | null, encoded: '', id: '', rows: [] as Row[], loadError: '', pasted: '', // encoded: the batch's part of its link, as opened
   // A link batch: whether the address bar holds every signature here ('behind': too long for it), whether it's updated yet
   // (not before the signatures it was opened with are merged), merges under way, and what the last one did.
@@ -144,7 +151,6 @@ const S = {
   pSafes: [] as Found[], pErrors: [] as string[], proposers: {} as Record<string, ProposerRead>,
   // The changes made on it, kept in its link until they're done; the proposer being typed; the run that makes them.
   pChanges: { add: [], remove: [] } as ProposerChanges, newProposer: { address: '', label: '' }, proposerRun: '', proposersDone: '',
-  delegateSigs: {} as Record<string, { totp: number; sig: Hex }>, // keyed "account:delegate", lowercase: one signature per hour
   viewing: null as Viewing | null, // the verified source shown under one call
 }
 /** A verified contract's source, shown under the call `where` it was asked for from; its request is made once. */
@@ -255,7 +261,12 @@ document.addEventListener('pointerover', e => {
 document.addEventListener('pointerout', e => { if (!e.relatedTarget) showTip(null) })
 document.addEventListener('focusin', e => { if (!inTip(e.target)) showTip(tipTarget(e)) })
 document.addEventListener('focusout', e => { if (!inTip(e.relatedTarget)) showTip(null) }) // clicking its link keeps it
-addEventListener('scroll', e => { if (!inTip(e.target)) showTip(null) }, true)
+addEventListener('scroll', e => {
+  if (inTip(e.target)) return
+  // Focusing a field lower on the page can scroll it into view. Keep a keyboard user's guide link reachable.
+  const focused = document.activeElement
+  showTip(tipFor?.hasAttribute('data-tip-href') && (focused === tipFor || inTip(focused)) ? tipFor : null)
+}, true)
 addEventListener('resize', () => showTip(null))
 // Put the guide next in the tab order while its tooltip is visible, then resume at the trigger.
 document.addEventListener('keydown', e => {
@@ -293,8 +304,13 @@ if (sandbox?.fast) svc.config.gapMs = 0
 let run = 0
 function edited() {
   run++
-  S.prepared = []; clearLink(); S.preparing = false; S.viewing = null; S.allCalls.clear()
-  store.set('safesync:draft', S.d); update()
+  S.prepared = []; clearLink(); S.preparing = false; S.viewing = null; S.toggledCalls.clear()
+  S.allowLookup = false
+  saveDraft(); update()
+}
+// Private drafts stay in memory. Do not leave raw calldata in localStorage, including when switching from Safe API.
+function saveDraft() {
+  store.set('safesync:draft', S.d.signing === 'link' ? { signing: 'link' } : S.d)
 }
 
 // Keep its progress separate from the results. Partial responses must never choose the reference Safe.
@@ -488,13 +504,16 @@ async function loadSource() {
       S.lines = linesFromTxBuilder(j)
       S.sourceNote = `${plural(j.transactions.length, 'call')} from a Transaction Builder file`
     } else {
-      const hash = src.match(/0x[0-9a-fA-F]{64}/)?.[0] as Hex | undefined
+      const hashes = src.match(/0x[0-9a-fA-F]{64}(?![0-9a-fA-F])/g)
+      const hash = hashes?.length === 1 ? hashes[0] as Hex : undefined
       const chain = chainOf(src.match(/safe=([a-z0-9-]+):/i)?.[1] ?? src.match(/^([a-z0-9-]+):0x/i)?.[1] ?? '')
       if (!hash || !chain) throw new Error('Paste a Safe{Wallet} transaction link, or a Transaction Builder JSON file')
       if (S.d.signing !== 'service') throw new Error("A Safe{Wallet} link is looked up in the Safe service, which this batch doesn't use: paste Transaction Builder JSON instead")
       const t = await svc.getTx(chain.id, hash)
       if (!current()) return
       if (!t) throw new Error('That transaction isn\'t in the Safe Transaction Service')
+      const addresses = src.match(/0x[0-9a-fA-F]{40}(?![0-9a-fA-F])/g) ?? []
+      if (addresses.some(a => !eq(a, t.safe))) throw new Error('This link names a different Safe from the transaction')
       S.lines = linesFromTx(t)
       S.sourceNote = `From ${chain.name} ${short(t.safe)}, nonce ${t.nonce}`
     }
@@ -514,14 +533,16 @@ const eq = (a?: string | null, b?: string | null) => !!a && !!b && a.toLowerCase
 const owns = (f: Found, a?: Address | null) => !!f.state?.owners.some(o => eq(o, a))
 /** The page's Safes that are read and have a Safe service: the only ones that can have proposers. */
 const withService = () => S.pSafes.filter(f => f.state && svc.serviceUrl(f.chainId))
-const proposersLink = (targets: Target[], changes?: ProposerChanges) => `${location.href.split('#')[0]}#${proposersPath(targets, changes)}`
+const proposersLink = (targets: Target[], changes?: ProposerChanges) => `${base()}#${proposersPath(targets, changes)}`
 
 /** Opens a proposers link. Safes this page already found aren't read again. */
 function openProposers(path: string) {
   const { targets, changes, errors } = parseProposersPath(path)
   S.mode = 'proposers'; S.pErrors = errors; S.errors = []
-  S.pChanges = changes; S.newProposer = { address: '', label: '' }; S.proposersDone = ''
-  S.pSafes = targets.map(t => S.found.find(f => keyOf(f) === keyOf(t) && f.state) ?? { ...t })
+  // Never offer a partial set of changes from an invalid link.
+  S.pChanges = errors.length ? { add: [], remove: [] } : changes
+  S.newProposer = { address: '', label: '' }; S.proposersDone = S.proposerRun = ''
+  S.pSafes = errors.length ? [] : targets.map(t => S.found.find(f => keyOf(f) === keyOf(t) && f.state) ?? { ...t })
   for (const f of S.pSafes) if (!f.state) readOne(f)
   loadProposers(true)
   update(); scrollTo(0, 0)
@@ -564,7 +585,7 @@ function proposerRows(): ProposerRow[] {
 
 const typedProposer = () => { const a = S.newProposer.address.trim(); return isAddress(a) ? getAddress(a) : undefined }
 /** The typed proposer, once it can be added: a new address with its label. One that's listed is marked on its row instead. */
-const typedAdd = () => { const delegate = typedProposer(), label = S.newProposer.label.trim(); return delegate && label && !proposerRows().some(r => eq(r.delegate, delegate)) ? { delegate, label } : undefined }
+const typedAdd = () => { const delegate = typedProposer(), label = S.newProposer.label.trim(); return delegate && label && validProposerLabel(label) && !proposerRows().some(r => eq(r.delegate, delegate)) ? { delegate, label } : undefined }
 /** The changes, with the typed proposer among them: what the link carries and the button applies. */
 const changes = (): ProposerChanges => { const t = typedAdd(), add = S.pChanges.add; return { ...S.pChanges, add: t && !add.some(a => eq(a.delegate, t.delegate)) ? [...add, t] : add } }
 
@@ -614,13 +635,11 @@ function proposerPlan(rows: ProposerRow[]) {
   return { ops, left, adds: rows.filter(r => r.change === 'add'), removes: rows.filter(r => r.change === 'remove') }
 }
 
-/** The one signature that adds or removes `delegate` on every chain, kept for the hour it's made in. */
-async function delegateSig(account: Address, delegate: Address): Promise<Hex> {
-  const key = `${account}:${delegate}`.toLowerCase(), totp = totpNow(), kept = S.delegateSigs[key]
-  if (kept?.totp === totp) return kept.sig
-  const sig = normalizeSig(await ask(() => S.provider.request({ method: 'eth_signTypedData_v4', params: [account, delegateTypedData(delegate, totp)] })))
+/** Safe's delegate signature omits the Safe, chain and action. Use it only in the run the owner confirmed. */
+async function delegateSig(account: Address, delegate: Address, current: () => boolean): Promise<Hex> {
+  const totp = totpNow()
+  const sig = normalizeSig(await ask(() => S.provider.request({ method: 'eth_signTypedData_v4', params: [account, delegateTypedData(delegate, totp)] }), current))
   if (!eq(await sigOwner(delegateHash(delegate, totp), sig), account)) throw new Error('The wallet returned a signature for a different account or message')
-  S.delegateSigs[key] = { totp, sig }
   return sig
 }
 
@@ -630,35 +649,48 @@ async function delegateSig(account: Address, delegate: Address): Promise<Hex> {
  * what's left for another owner stays in it.
  */
 async function applyProposers() {
+  if (S.mode !== 'proposers' || S.pErrors.length || !S.account || S.waiting || S.proposerRun) return
   enterProposer(true)
   const account = S.account!, { ops } = proposerPlan(pageRows()), delegates = [...new Set(ops.map(o => o.delegate))], sigs: Record<string, Hex> = {}
+  const safes = S.pSafes, url = location.href, provider = S.provider, my = ++session
+  const current = () => S.mode === 'proposers' && !S.settingsOpen && S.pSafes === safes && location.href === url
+    && session === my && S.account === account && S.provider === provider
+  const finish = (errors: string[]) => {
+    if (S.pSafes === safes) {
+      S.proposerRun = ''
+      if (S.mode === 'proposers') S.errors = errors
+      update()
+    }
+  }
   const errors = new Set<string>()
   try {
     for (const [i, d] of delegates.entries()) {
       S.proposerRun = delegates.length > 1 ? `Confirm ${i + 1} of ${delegates.length} in your wallet` : 'Confirm in your wallet'; update()
-      sigs[d] = await delegateSig(account, d)
+      sigs[d] = await delegateSig(account, d, current)
+      if (!current()) throw new Stopped()
     }
-  } catch (e) { S.proposerRun = ''; S.errors = [rejected(e) ? 'The request was rejected in your wallet.' : msg(e)]; return update() }
+  } catch (e) { return finish([rejected(e) ? 'The request was rejected in your wallet.' : msg(e)]) }
   const verb = ops.every(o => o.label !== null) ? 'Adding' : ops.every(o => o.label === null) ? 'Removing' : 'Updating'
   let done = 0
-  const tick = () => { S.proposerRun = `${verb} ${done} of ${ops.length}…`; update() }
+  const tick = () => { if (current()) { S.proposerRun = `${verb} ${done} of ${ops.length}…`; update() } }
   tick()
   await Promise.all(ops.map(async ({ delegate, label, f }) => {
     const k = keyOf(f), signature = sigs[delegate]
     try {
       if (label !== null) {
-        await svc.addProposer(f.chainId, { safe: f.safe, delegate, delegator: account, label, signature })
+        await svc.addProposer(f.chainId, { safe: f.safe, delegate, delegator: account, label, signature }, current)
         const list = (S.proposers[k]?.list ?? []).filter(d => !(eq(d.delegate, delegate) && eq(d.delegator, account)))
         S.proposers[k] = { list: [...list, { safe: f.safe, delegate, delegator: account, label, expiryDate: null }] }; changedAt[k] = Date.now()
       } else {
         for (const d of proposersOf(f).filter(d => eq(d.delegate, delegate) && (eq(d.delegator, account) || eq(delegate, account)))) {
-          await svc.removeProposer(f.chainId, { safe: f.safe, delegate, delegator: d.delegator, signature })
+          await svc.removeProposer(f.chainId, { safe: f.safe, delegate, delegator: d.delegator, signature }, current)
           S.proposers[k] = { list: (S.proposers[k]?.list ?? []).filter(x => x !== d) }; changedAt[k] = Date.now()
         }
       }
     } catch (e) { errors.add(`${chainName(f.chainId)}: ${msg(e)}`) }
     done++; tick()
   }))
+  if (!current()) return finish(['The wallet or page changed. Refresh to check which proposer changes completed.'])
   const after = proposerRows()
   S.pChanges = {
     add: S.pChanges.add.filter(a => { const r = after.find(r => eq(r.delegate, a.delegate)); return !r || r.missing.length }),
@@ -731,7 +763,7 @@ const queuedAhead = (p: Prep) => !!p.tx && !p.error && !p.same && !!p.queue?.len
 async function chooseNonce(p: Prep, choice: NonceChoice) {
   if (!queuedAhead(p)) return
   if (choice === 'after') delete S.d.nonces[keyOf(p)]; else S.d.nonces[keyOf(p)] = choice
-  store.set('safesync:draft', S.d)
+  saveDraft()
   const nonce = replacementNonce(p.state!.nonce, p.queue!, choice)
   if (nonce === p.tx!.nonce) return update()
   const tx = { ...p.tx!, nonce }, hash = safeTxHash(tx)
@@ -745,18 +777,6 @@ async function chooseNonce(p: Prep, choice: NonceChoice) {
 
 const prepKind = (p: Prep) => (p.error ? 'attention' : p.skip ? 'synced' : p.tx && !p.checking ? 'ready' : 'loading')
 
-/**
- * What a link carries of the draft: only what its transactions don't say, which is an owners target or a queued
- * transaction chosen to replace. Its Safes, chains and calls are the transactions' own: Edit rebuilds them (draftOf).
- */
-function linkDraft(d: Draft) {
-  return {
-    mode: d.mode,
-    ...(d.mode === 'owners' ? { owners: d.owners, threshold: d.threshold, startedFrom: d.startedFrom } : {}),
-    ...(Object.keys(d.nonces).length ? { nonces: d.nonces } : {}),
-  }
-}
-/** The draft to edit a batch from: what its link carries (an earlier link, the whole draft), the rest from its transactions. */
 /** A draft's Safes for these Safes on these chains: every other chain a Safe is found on is left out. */
 function onlyOn(on: { chainId: number; safe: string }[]) {
   const safes = [...new Set(on.map(t => t.safe))], keys = new Set(on.map(keyOf))
@@ -764,33 +784,21 @@ function onlyOn(on: { chainId: number; safe: string }[]) {
   return { safes, excluded: safes.flatMap(safe => chains.map(chainId => keyOf({ chainId, safe })).filter(k => !keys.has(k))) }
 }
 function draftOf(b: Batch): Draft {
-  const src = (b.src && typeof b.src === 'object' ? b.src : {}) as Partial<Draft>
-  // The Safes are the ones the transactions are on.
-  const { safes, excluded } = onlyOn(b.txs)
-  const d = asDraft({ ...src, safes: src.safes ?? safes, excluded: src.excluded ?? excluded, mode: src.mode ?? 'replicate' })
-  d.signing = signingOf(b) // the link's header decides
-  // A repeated transaction's calls are in the batch itself: the first Safe's, as the Transaction Builder JSON it takes.
-  // Its own address there means "this Safe", unless another Safe's calls name that same address: then it's as written.
-  if (d.mode === 'replicate' && !d.source && b.txs.length) {
-    const first = b.txs[0].safe.slice(2).toLowerCase(), self = !b.txs.slice(1).some(tx => tx.data.toLowerCase().includes(first))
-    try { d.source = txBuilderFrom(b.txs[0], b.title, self) } catch { /* Not calls a draft can repeat: no source. */ }
-  }
+  // An original draft in this tab can preserve the owners editor. A received link cannot supply a second set of
+  // transactions, RPC settings, cached action lines or nonce choices through the Edit button.
+  if (S.linkFingerprint === batchKey(b)) return { ...structuredClone(S.d), protect: !!S.privatePage }
+  const d = asDraft({ ...onlyOn(b.txs), mode: 'replicate', signing: signingOf(b), protect: !!S.privatePage })
+  if (new Set(b.txs.map(payloadKey)).size !== 1) return d // no single source represents this batch
+  const first = b.txs[0].safe.slice(2).toLowerCase(), self = !b.txs.slice(1).some(tx => tx.data.toLowerCase().includes(first))
+  try { d.source = txBuilderFrom(b.txs[0], '', self) } catch { /* This draft needs a new source. */ }
   return d
 }
-/** A link in an earlier, longer format is passed on in today's: the same batch, the same fingerprint, without its draft. */
-async function shortest(b: Batch, encoded: string): Promise<string> {
-  try {
-    const now = await encodeBatch({ ...b, src: b.src && typeof b.src === 'object' ? linkDraft(draftOf(b)) : null })
-    return now.length < encoded.length ? now : encoded
-  } catch { return encoded }
-}
 
-/** Longer than this, a link doesn't fit one Telegram message (other chats allow more, or less): it's offered as a file too. */
-const MAX_MESSAGE = 4096
-const LONG_TIP = 'Save as file. The link is too long for one chat message; the file opens when dropped on Safe Sync.'
+const LONG_TIP = 'Exceeds Telegram’s 4,096 characters. Drop the complete file on Safe Sync to open it.'
 /** The link as a text file. A file is only a link too long to paste: dropping it on the page opens it like the link. */
 function saveFile(url: string, id: string) {
-  const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(new Blob([fileText(url)], { type: 'text/plain' })), download: `safe-sync-${id}.txt` })
+  const text = url.includes('#proposers/') ? url : fileText(url)
+  const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(new Blob([text], { type: 'text/plain' })), download: url.includes('#' + PRIVATE) ? 'safe-sync-private.txt' : `safe-sync-${id}.txt` })
   a.click()
   setTimeout(() => URL.revokeObjectURL(a.href), 60_000)
 }
@@ -798,24 +806,29 @@ function saveFile(url: string, id: string) {
 /** The batch Review has ready, as its link and fingerprint. */
 async function linkNow() {
   const txs = S.prepared.filter(p => prepKind(p) === 'ready').map(p => p.tx!)
-  const labels = Object.fromEntries(Object.entries(S.names).map(([n, a]) => [a.toLowerCase(), n]))
   const signing = S.d.signing === 'service' ? {} : { signing: S.d.signing } // in the link's header, which decides
-  const batch: Batch = { title: titleFor(txs), created: Date.now(), txs, labels, src: linkDraft(S.d), ...signing }
-  return { link: `${location.href.split('#')[0]}#${await encodeBatch(batch)}`, id: batchId(batch) }
+  const batch = reviewBatch({ title: '', created: Date.now(), txs, labels: {}, src: null, ...signing })
+  const protect = S.d.protect === true
+  const encoded = await encodeBatch(batch), fingerprint = batchKey(batch)
+  if (batchKey(await decodeBatch(encoded)) !== fingerprint) throw new Error('The link does not match the reviewed transactions')
+  const access = batch.signing === 'link' && protect ? await createAccess(encoded) : undefined
+  const fragment = access ? await sealLink(access, encoded) : encoded
+  return { link: `${base()}#${fragment}`, id: batchId(batch), access, fingerprint }
 }
 // Prepare one link for both sharing and opening. A change (including a nonce choice) supersedes an encode in flight.
 let linkRevision = 0
 function clearLink() {
   linkRevision++
   S.link = ''; S.linkId = ''; S.linkError = ''; S.copied = ''
+  S.linkAccess = undefined; S.linkFingerprint = ''; S.showCode = S.codeCopied = false
 }
 async function buildLink() {
   if (S.preparing || !S.prepared.some(p => prepKind(p) === 'ready') || S.prepared.some(p => prepKind(p) === 'loading')) return
   const revision = ++linkRevision
   try {
-    const { link, id } = await linkNow()
+    const { link, id, access, fingerprint } = await linkNow()
     if (revision !== linkRevision) return
-    S.link = link; S.linkId = id
+    S.link = link; S.linkId = id; S.linkAccess = access; S.linkFingerprint = fingerprint
   } catch (e) {
     if (revision !== linkRevision) return
     S.linkError = msg(e)
@@ -831,7 +844,7 @@ function shared(how: 'yes' | 'failed' | 'saved') {
 /** Copy during the user gesture. If the browser blocks it, leave the full link selected for manual copying. */
 async function copyLink() {
   const link = S.link
-  if (!link) return
+  if (!link || link.length > MAX_MESSAGE) return
   try {
     await navigator.clipboard.writeText(link)
     if (link === S.link) shared('yes')
@@ -843,6 +856,30 @@ async function copyLink() {
 }
 function saveLink() {
   if (S.link) { saveFile(S.link, S.linkId); shared('saved') }
+}
+
+/** The credential is deliberately separate from Copy link and Save as file. Only show the private code on request. */
+function accessTools(access: Access) {
+  const copyCode = async () => {
+    const current = () => (S.mode === 'batch' ? S.privatePage?.access : S.linkAccess) === access
+    try {
+      await navigator.clipboard.writeText(access.code)
+      if (!current()) return
+      S.codeCopied = true
+      setTimeout(() => { if (current()) { S.codeCopied = false; update() } }, 2000)
+    } catch {
+      if (!current()) return
+      S.showCode = true
+    }
+    update()
+    if (S.showCode) focusAfterRender('.code-fallback input')
+  }
+  return S.showCode ? html`<div class="row code-fallback">
+    <input readonly autocomplete="off" spellcheck="false" class="mono small" aria-label="Private access code" .value=${access.code} @focus=${(e: any) => e.target.select()}>
+    <button class="ghost" @click=${() => { S.showCode = false; update() }}>Hide code</button>
+  </div>` : html`<button class="ghost text-btn" data-tip="Keep this code to reopen the link. Share it separately." @click=${copyCode}>
+    ${icon(S.codeCopied ? 'check' : 'lock')}${S.codeCopied ? 'Code copied' : 'Copy access code'}
+  </button>`
 }
 
 // ---------------------------------------------------------------- batch
@@ -860,6 +897,19 @@ const oldProofKey = (h: Hex) => `safesync:link-sig:${h}` // where an earlier ver
 function saveSigs(r: Row) {
   if (r.mode === 'service') r.unsaved = !store.set(sigKey(r), Object.fromEntries(Object.entries(r.sigs).map(([k, s]) => [k, { owner: s.owner, sig: s.sig }])))
   if (r.mode !== 'link') return
+  // Encrypted batches never read or write a plaintext proof, even for the very same Safe transaction.
+  const local = r.privateRow
+  if (local) {
+    for (const [owner, { sig }] of Object.entries(r.sigs)) {
+      if (local.saved.get(owner) === sig) continue
+      local.saved.set(owner, sig)
+      const key = proofSlot(local.access, local.index, owner)
+      void sealProof(local.access, local.index, sig).then(ciphertext => {
+        if (local.saved.get(owner) === sig && !store.set(key, ciphertext)) throw new Error('Not saved')
+      }).catch(() => { local.saved.delete(owner); r.unsaved = true; update() })
+    }
+    return
+  }
   // Each signer's own key, written only if it holds nothing or a signature that sorts after this one (the one every
   // browser keeps): a tab that reads the other's change never writes it back, so tabs settle instead of echoing.
   let ok = true
@@ -870,7 +920,15 @@ function saveSigs(r: Row) {
   r.unsaved = !ok
 }
 /** Stored signatures these rows haven't already recovered, from any tab or an earlier visit. */
-function keptSigs(rows: Row[], changed?: Set<string>): [number, Hex][] {
+async function keptSigs(rows: Row[], changed?: Set<string>): Promise<[number, Hex][]> {
+  const lock = rows[0]?.privateRow?.access
+  if (lock) {
+    let keys: string[] = []
+    try { keys = changed ? [...changed] : Object.keys(localStorage) } catch {}
+    const saved = keys.filter(k => k.startsWith(lock.storage)).slice(0, MAX_SIGS)
+    const entries = await Promise.all(saved.map(k => openProof(lock, store.get(k, '')).catch(() => undefined)))
+    return entries.filter((x): x is [number, Hex] => !!x && x[0] < rows.length && !Object.values(rows[x[0]].sigs).some(s => s.sig === x[1]))
+  }
   // Index once, even when the same transaction is in several rows. A peer tab tells us which
   // keys changed, so only opening a batch or returning to the tab needs a full scan.
   const keys = new Map<string, string[]>(rows.map(r => [r.hash, []]))
@@ -914,43 +972,69 @@ function releaseApproval(r: Row, owner: string, tx: Hex) {
 // Each link opened gets an id: work begun for an earlier one (its decode, a merge, a wallet run) stops instead of landing
 // on this one. What a wallet already returned still goes to the row it was asked for. `shown`: the id of the batch on
 // screen, so nothing updates the address bar for it once another link is being opened.
-let opened = 0, shown = 0
+let opened = 0, shown = 0, shownUrl = ''
+const onPage = () => S.mode === 'batch' && !!S.batch && shown === opened && location.href === shownUrl
 // Browser history can refer back to a large file without putting its contents in the URL or in persistent storage.
 const filePages = new Map<string, string>()
 let activeFile: string | undefined
 
-/**
- * A batch's link: the batch after the #, and for a link batch a dot and its signatures. From a batch file, the address
- * bar gets the link if it can hold it; a reload then starts from there.
- */
-async function openBatch(fragment: string, from: 'link' | 'file' = 'link') {
-  const my = ++opened
+/** One-click batches open directly. Encrypted batches must authenticate before any transaction leaves this tab.
+ * The creator still has the code for the exact link built here. A different link never inherits that unlock. */
+async function openBatch(fragment: string, from: 'link' | 'file' = 'link', credential?: string) {
+  const my = ++opened, url = location.href, current = () => my === opened && location.href === url
   stop()
-  const dot = fragment.indexOf('.'), given = dot < 0 ? fragment : fragment.slice(0, dot), signed = dot < 0 ? undefined : fragment.slice(dot + 1)
+  const previous = document.querySelector<HTMLInputElement>('#batch-credential')
+  if (previous) previous.value = ''
+  S.mode = 'batch'; S.batch = null; S.rows = []; S.pending = null; S.privatePage = undefined; S.rejectedProofs = false
+  S.errors = []; S.loadError = ''; S.encoded = ''; S.id = ''; S.current = null; S.urlReady = false
+  S.viewing = null; S.pasted = ''; S.manualCopy = ''; S.allowLookup = S.showCode = S.codeCopied = false
+  const own = from === 'link' && S.link === `${base()}#${fragment}`
+  const encrypted = fragment.startsWith(PRIVATE)
+  const prompt = (error?: string) => {
+    if (!current()) return
+    S.pending = { fragment, from, error }
+    update()
+  }
+  if (encrypted && !credential && !own) return prompt()
   try {
-    const { batch, legacy } = await decodeLink(given), mode = signingOf(batch)
-    const encoded = legacy ? await shortest(batch, given) : given
-    if (my !== opened) return
-    batch.txs.forEach(Object.freeze)
+    if (fragment.length > MAX_FILE) throw new Error('Link too long')
+    const access = encrypted ? own && S.linkAccess ? S.linkAccess : await readAccess(credential ?? '') : undefined
+    const dot = fragment.indexOf('.')
+    const { batch: given, sigs: signed } = access ? await openLink(access, fragment)
+      : { batch: dot < 0 ? fragment : fragment.slice(0, dot), sigs: dot < 0 ? undefined : fragment.slice(dot + 1) }
+    const { batch: decoded, legacy } = await decodeLink(given), batch = reviewBatch(decoded), mode = signingOf(batch)
+    if (mode !== 'link' && (encrypted || signed !== undefined)) throw new Error('Wrong signature collection method')
+    if (signed !== undefined) {
+      const proofs = await signaturesFor(batch, { sigs: signed })
+      if (!proofs.length || proofs.some(([i]) => !batch.txs[i])) throw new Error('Invalid signature rows')
+    }
+    if (own && batchKey(batch) !== S.linkFingerprint) throw new Error('This link no longer matches your review')
+    // Re-sharing an unencrypted batch drops sender-supplied titles, labels and editor state.
+    const hasExtras = legacy || decoded.title || decoded.src !== null || Object.keys(decoded.labels).length
+    const encoded = access || !hasExtras ? given : await encodeBatch(batch)
+    if (encoded !== given && batchKey(await decodeBatch(encoded)) !== batchKey(batch)) throw new Error('Cannot reproduce this batch')
+    if (!current()) return
+    if (access) S.privatePage = { access, fragment, sigs: signed, revision: 0 }
     activeFile = from !== 'file' && !location.hash && typeof history.state?.file === 'string' ? history.state.file : undefined
     S.batch = batch; S.encoded = encoded; S.id = batchId(batch); S.mode = 'batch'; S.loadError = ''; S.notice = ''
-    S.bar = 'ok'; S.urlReady = false; S.mergeNote = ''; S.mergeError = false; S.mergeAdded = 0; S.pasted = ''; S.adding = false; S.toSend = store.get(unsentKey(), false); S.manualCopy = ''; S.shareCopied = ''; S.viewing = null; S.allCalls.clear(); shown = my; lastRead = Date.now()
+    S.bar = 'ok'; S.urlReady = false; S.mergeNote = ''; S.mergeError = false; S.mergeAdded = 0; S.pasted = ''; S.adding = false; S.toSend = store.get(unsentKey(), false); S.manualCopy = ''; S.shareCopied = ''; S.viewing = null; S.toggledCalls.clear(); shown = my; lastRead = Date.now()
     verified.beginReview()
-    S.rows = batch.txs.map(tx => {
+    S.rows = batch.txs.map((tx, index) => {
       const hash = safeTxHash(tx), r: Row = { tx, hash, mode, sigs: {}, svc: 'loading', proposed: false, readAt: 0, others: [] }
+      if (access) r.privateRow = { access, index, saved: new Map() }
       if (mode === 'onchain') r.approving = sentApprovals(hash)
-      if (mode === 'service') r.sigs = Object.fromEntries(Object.entries(store.get<Record<string, { owner: Address; sig: Hex }>>(sigKey(r), {})).map(([k, s]) => [k, { ...s, posted: false }]))
       return r
     })
     if (from === 'file') {
-      const url = `${base()}#${encoded}`
-      try { history.pushState(null, '', url) }
+      try { history.pushState(null, '', `${base()}#${fragment}`) }
       catch {
         activeFile = crypto.getRandomValues(new Uint32Array(4)).join('-')
         filePages.set(activeFile, fragment)
         history.pushState({ file: activeFile }, '', base()); S.bar = 'behind'
       }
     }
+    shownUrl = location.href
+    if (access) reconnect()
     S.rows.forEach(r => (r.loaded = loadRow(r)))
     if (mode === 'link') {
       // The link's signatures, then what this browser kept: one merge each, and then the address bar holds them all.
@@ -958,26 +1042,40 @@ async function openBatch(fragment: string, from: 'link' | 'file' = 'link') {
       addSigned(signed === undefined ? [] : [{ sigs: signed }], false)
         .then(() => S.rows === rows ? addKept() : undefined)
         .then(() => { if (S.rows === rows) { S.urlReady = true; syncUrl(); update() } })
-    } else if (signed !== undefined) S.notice = "This link carries signatures, but this batch doesn't take them from links: they were left out."
+    }
   } catch (e) {
     if (my !== opened) return
+    if (encrypted && !own) return prompt(msg(e))
     S.batch = null; S.rows = []; S.loadError = `This ${from === 'file' ? 'file' : 'link'} is not a valid batch: ${msg(e)}`; S.mode = 'batch'
   }
   update()
 }
 
+function failedCheck(r: Row, e: unknown) {
+  r.owners = r.threshold = r.chainNonce = undefined
+  if (e instanceof UnsafeTransaction) r.fatal = e.message
+  r.error = r.fatal ?? `Couldn't read the chain: ${msg(e)}`
+}
+
 async function loadRow(r: Row) {
   const seq = (r.reads = (r.reads ?? 0) + 1)
   try {
-    const [st, h] = await Promise.all([readSafe(r.tx.chainId, r.tx.safe), onchainHash(r.tx)])
+    if (r.mode === 'service' && seq === 1) {
+      const stored = store.get<Record<string, { owner: Address; sig: Hex }>>(sigKey(r), {})
+      for (const [k, s] of Object.entries(stored)) {
+        const owner = await sigOwner(r.hash, s?.sig).catch(() => undefined)
+        if (owner && owner.toLowerCase() === k && typeof s.owner === 'string' && eq(s.owner, owner))
+          r.sigs[k] = { owner, sig: s.sig, posted: false }
+      }
+    }
+    const st = await checkedSafe(r.tx, r.hash)
     if (seq !== r.reads) return // a newer read of this row answers instead
-    if (h !== r.hash) r.fatal = `Hash mismatch: the Safe computes ${h}`
+    r.fatal = undefined
     r.owners = st.owners; r.threshold = st.threshold; r.chainNonce = st.nonce; r.last = { owners: st.owners, threshold: st.threshold }
   } catch (e) {
     if (seq !== r.reads) return
-    r.error = `Couldn't read the chain: ${msg(e)}`
-    // Without the service there's nothing else to go on: what an earlier read said counts for nothing now.
-    if (r.mode !== 'service') r.owners = r.threshold = r.chainNonce = undefined
+    failedCheck(r, e)
+    if (r.fatal) { r.svc = 'off'; update(); return }
   }
   updateProgress()
   if (r.mode === 'onchain') {
@@ -992,12 +1090,15 @@ async function loadRow(r: Row) {
     // those from storage. The new information here is ownership. Check it again on every read.
     if (r.owners) {
       const held: Held = new Map(Object.entries(r.sigs).map(([k, x]) => [k, { owner: x.owner, sig: x.sig }]))
-      if (keepOwners(r.owners, held)) { for (const k of Object.keys(r.sigs)) if (!held.has(k)) delete r.sigs[k]; syncUrl() }
+      if (keepOwners(r.owners, held)) {
+        for (const k of Object.keys(r.sigs)) if (!held.has(k)) delete r.sigs[k]
+        if (onPage() && S.rows.includes(r)) { S.rejectedProofs = true; syncUrl() }
+      }
     }
     r.svc = 'off'
   }
   else if (svc.serviceUrl(r.tx.chainId)) await readService(r)
-  else { r.svc = 'none'; await verify(r) }
+  else r.svc = 'none'
   // The nonce is used and the service doesn't say by this transaction: the Safe's own events do (a service can lag).
   if (r.chainNonce !== undefined && r.chainNonce > r.tx.nonce && !r.svcExecuted && !r.execOk) {
     r.checkingExec = true; updateProgress()
@@ -1006,7 +1107,7 @@ async function loadRow(r: Row) {
   }
   saveSigs(r); updateProgress()
   // Outbox: anything signed here that the service doesn't have yet is (re)uploaded.
-  if (r.svc === 'ok' && needsWork(r)) for (const s of Object.values(r.sigs)) if (!s.posted) post(r, s)
+  if (r.svc === 'ok' && needsWork(r)) for (const s of validSigs(r)) if (!s.posted) post(r, s)
   findDelegations()
 }
 
@@ -1018,19 +1119,19 @@ async function readService(r: Row) {
     const t = all.find(x => x.safeTxHash.toLowerCase() === r.hash.toLowerCase())
     // Anyone can post an unsigned proposal, so only a trusted (or executed) competitor counts.
     r.others = all.filter(x => x !== t && (x.trusted || x.isExecuted)).map(x => ({ safeTxHash: x.safeTxHash, isExecuted: x.isExecuted }))
-    r.proposed = !!t; r.trusted = t?.trusted; r.svcExecuted = !!t?.isExecuted && t.isSuccessful !== false; r.svcExecTx = (r.svcExecuted && t?.transactionHash) || undefined; r.readAt = Date.now(); r.svc = 'ok'
+    // A service can point to a receipt. Only the Safe's event for this hash can prove execution.
+    const mined = t?.isExecuted && t.transactionHash && /^0x[\da-f]{64}$/i.test(t.transactionHash)
+      ? await client(r.tx.chainId).getTransactionReceipt({ hash: t.transactionHash }).catch(() => undefined) : undefined
+    r.svcExecuted = !!mined && executionOutcome(mined, r.tx.safe, r.hash) === 'success'
+    r.svcExecTx = r.svcExecuted ? mined?.transactionHash : undefined
+    r.proposed = !!t; r.trusted = t?.trusted; r.readAt = Date.now(); r.svc = 'ok'
     r.proposer = t?.proposedByDelegate ?? undefined
     // The service is the truth: a local signature counts as uploaded only if the service has it
     // (a proposal can be deleted in Safe{Wallet}; an upload can fail after the device signed).
-    for (const [k, s] of Object.entries(r.sigs)) s.posted = !!t?.confirmations.some(c => c.owner.toLowerCase() === k)
-    for (const c of t?.confirmations ?? []) r.sigs[c.owner.toLowerCase()] = { owner: c.owner, sig: c.signature, posted: true }
+    const confirmed = t ? await svc.verifiedConfirmations(t) : new Map()
+    for (const [k, s] of Object.entries(r.sigs)) s.posted = confirmed.has(k)
+    for (const [k, s] of confirmed) r.sigs[k] = { ...s, posted: true }
   } catch (e) { r.svc = 'error'; r.error = `Safe service: ${msg(e)}` }
-  await verify(r)
-}
-
-/** Keeps only signatures that recover to the owner they claim (drops corrupt, approved-hash and contract signatures). */
-async function verify(r: Row) {
-  for (const [k, s] of Object.entries(r.sigs)) if ((await sigOwner(r.hash, s.sig).catch(() => undefined))?.toLowerCase() !== k) delete r.sigs[k]
 }
 
 /**
@@ -1050,11 +1151,11 @@ async function readApprovals(r: Row) {
  */
 async function fresh(r: Row) {
   try {
-    const st = await readSafe(r.tx.chainId, r.tx.safe)
+    const st = await checkedSafe(r.tx, r.hash)
     r.owners = st.owners; r.threshold = st.threshold; r.chainNonce = st.nonce; r.last = { owners: st.owners, threshold: st.threshold }
     if (r.mode === 'onchain') await readApprovals(r)
   } catch (e) {
-    if (r.mode !== 'service') r.owners = r.threshold = r.chainNonce = undefined
+    failedCheck(r, e)
     throw e
   }
 }
@@ -1101,26 +1202,54 @@ function letGo(r: Row) {
 
 // ---- signed links (link batches)
 
-const base = () => location.href.split('#')[0]
+// Never forward query parameters (including any tracking values or secrets) in a signing link.
+const base = () => location.origin + location.pathname
 /** Every signature here, verified or waiting for its owner check, as the signatures part of a link. */
 const proofs = (rows: Row[]) => rows.flatMap((r, i) => Object.values(r.sigs).map(x => ({ i, owner: x.owner, sig: x.sig })))
 /** The link for what's here: the batch exactly as it was opened, and every signature, the same in any browser. */
 function signedUrl(): string {
-  const all = proofs(S.rows)
-  return `${base()}#${S.encoded}${all.length ? `.${encodeSigs(S.batch!, all)}` : ''}`
+  if (S.privatePage) return `${base()}#${S.privatePage.fragment}`
+  const all = proofs(S.rows), url = `${base()}#${S.encoded}`
+  // Reserve the whole page URL, fragment and dot before counting unpadded base64url bytes.
+  const budget = Math.floor((MAX_MESSAGE - url.length - 1) * 3 / 4)
+  return all.length ? `${url}.${encodeSigs(S.batch!, all, budget)}` : url
 }
+const shareReady = () => onPage() && S.urlReady && !S.merging && !S.privatePage?.saving && !S.privatePage?.error
 /**
  * Puts what's here in the address bar, in place of the link that was there (Back still leaves the page, and the page
  * stays where it is). Too long for it, the address bar keeps what it had, and the page says so.
  */
-function syncUrl() {
-  if (shown !== opened || S.mode !== 'batch' || !S.batch || signingOf(S.batch) !== 'link' || !S.urlReady) return
+async function syncUrl() {
+  if (!onPage() || S.batch?.signing !== 'link' || !S.urlReady) return
+  // Keep copy, download and manual fallback disabled until the latest signature set has been encrypted.
+  // Slow encryption for a previous snapshot must never overwrite a newer one or update another page.
+  const page = S.privatePage
+  if (page) {
+    const budget = privateProofBudget(MAX_MESSAGE - base().length - 1, S.encoded)
+    const all = proofs(S.rows), sigs = all.length ? encodeSigs(S.batch, all, budget) : undefined
+    const rev = ++page.revision
+    page.error = false
+    if (page.sigs !== sigs) {
+      page.saving = true; S.manualCopy = ''; S.shareCopied = ''; update()
+      try {
+        const fragment = await sealLink(page.access, S.encoded, sigs)
+        if (!onPage() || S.privatePage !== page || rev !== page.revision) return
+        page.fragment = fragment; page.sigs = sigs
+      } catch {
+        if (rev === page.revision) { page.saving = false; page.error = true; update() }
+        return
+      }
+    }
+    page.saving = false
+  }
   const url = signedUrl()
   S.urlLength = url.length
+  if (url.length > MAX_MESSAGE && S.manualCopy === 'link') S.manualCopy = ''
   if (activeFile) filePages.set(activeFile, url.slice(url.indexOf('#') + 1))
   if (location.href !== url) {
     try { history.replaceState(history.state, '', url) } catch { /* This browser cannot update the address bar. */ }
   }
+  shownUrl = location.href
   S.bar = location.href === url ? 'ok' : 'behind'
   update()
 }
@@ -1128,18 +1257,19 @@ function syncUrl() {
 /** Clipboard operations are explicit. Use the complete snapshot even when history.replaceState hit a browser limit. */
 async function copyShare(raw: boolean) {
   const batch = S.batch
-  if (!batch || !S.urlReady || S.merging) return
+  if (!batch || !shareReady() || (raw && S.privatePage)) return
   const text = raw ? rawSignatureText(batch, proofs(S.rows)) : signedUrl()
+  if (!raw && text.length > MAX_MESSAGE) return
   try {
     await navigator.clipboard.writeText(text)
-    if (batch !== S.batch) return
+    if (batch !== S.batch || !shareReady() || (!raw && text !== signedUrl())) return
     S.manualCopy = ''; sharedAs(raw ? 'signature' : 'link')
   } catch {
-    if (batch === S.batch) { S.manualCopy = raw ? 'signature' : 'link'; update() }
+    if (batch === S.batch && (raw || text === signedUrl())) { S.manualCopy = raw ? 'signature' : 'link'; update() }
   }
 }
 /** The button used answers for a moment: a check where its icon was. */
-const unsentKey = () => `safesync:unsent:${S.id}`
+const unsentKey = () => `safesync:unsent:${S.privatePage?.access.storage ?? S.id}`
 function toSend(on: boolean) { if (S.toSend !== on) { S.toSend = on; store.set(unsentKey(), on) } }
 /** A signature made here that nobody else has yet: its link hasn't been copied since, and there is still something to execute. */
 const owed = () => S.toSend && S.mode === 'batch' && !!S.batch && signingOf(S.batch) === 'link' && S.rows.some(r => status(r).kind !== 'executed')
@@ -1151,7 +1281,7 @@ function sharedAs(what: 'link' | 'signature' | 'file') {
 let copyShareTimer: ReturnType<typeof setTimeout>
 /** The same complete snapshot Copy link takes, as a file: for a link too long to paste. */
 function saveSigned() {
-  if (!S.batch || !S.urlReady || S.merging) return
+  if (!S.batch || !shareReady()) return
   saveFile(signedUrl(), S.id); sharedAs('file')
 }
 
@@ -1165,7 +1295,7 @@ function saveSigned() {
 let merging: Promise<unknown> = Promise.resolve()
 function mergeInto(collect: (b: Batch, rows: Row[]) => Promise<{ lists: [number, Hex][][]; problems: string[] }>, say: (m: Merge, rows: Row[], problems: string[]) => { added: number; note: string } | undefined, current = () => true): Promise<boolean> {
   const b = S.batch, rows = S.rows, at = opened
-  const here = () => at === opened && S.batch === b && S.rows === rows
+  const here = () => onPage() && at === opened && S.batch === b && S.rows === rows
   if (!b || signingOf(b) !== 'link') return Promise.resolve(false)
   S.merging++; update()
   const run = merging.then(async () => {
@@ -1208,10 +1338,20 @@ function mergeInto(collect: (b: Batch, rows: Row[]) => Promise<{ lists: [number,
 /** Signed links, bundles or a batch file's contents: for this very batch only, each checked. */
 const addSigned = (items: SignedItem[], say = true, current = () => true) => mergeInto(async (b, rows) => {
   const lists: [number, Hex][][] = [], problems = new Set<string>()
-  for (const item of items) { try { lists.push(await signaturesFor(b, item, rows.map(r => r.owners))) } catch (e) { problems.add(msg(e)) } }
+  const lock = rows[0]?.privateRow?.access
+  for (const item of items) {
+    try {
+      const encrypted = item.batch?.startsWith(PRIVATE)
+      if (encrypted && !lock) throw new Error('Open the private link with its access code.')
+      if (lock && item.batch && !encrypted) throw new Error('Use an encrypted link for this private batch.')
+      const proof = encrypted ? await openLink(lock!, item.batch!) : item
+      lists.push(await signaturesFor(b, proof, rows.map(r => r.owners)))
+    } catch (e) { problems.add(msg(e)) }
+  }
   return { lists, problems: [...problems] }
 }, (m, _rows, problems) => {
   const notes = [...problems]
+  if (!say && (m.invalid || m.notOwner || problems.length)) S.rejectedProofs = true
   if (m.invalid) notes.push('Invalid signature')
   // A bare signature says nothing of what it signs: one made for another transaction (a replacement at the same nonce,
   // say) recovers to an address that owns nothing here, exactly as a stranger's does.
@@ -1221,16 +1361,15 @@ const addSigned = (items: SignedItem[], say = true, current = () => true) => mer
   return added || notes.length ? { added, note: notes.join(' · ') } : undefined
 }, current)
 /** Start the merge as soon as a stored proof is seen, so Copy link waits for it too. */
-function addKept() {
-  if (S.mode !== 'batch' || S.batch?.signing !== 'link') return
-  const sigs = keptSigs(S.rows)
-  if (sigs.length) return mergeInto(async () => ({ lists: [sigs], problems: [] }), () => undefined)
+function addKept(changed?: Set<string>) {
+  if (!onPage() || S.batch?.signing !== 'link') return
+  return mergeInto(async (_, rows) => ({ lists: [await keptSigs(rows, changed)], problems: [] }), () => undefined)
 }
 const peerChanges = new WeakMap<Row[], Set<string>>()
 window.addEventListener('storage', ({ key }) => {
   if (!key || S.mode !== 'batch' || S.batch?.signing !== 'link') return
   const rows = S.rows
-  if (!rows.some(r => key.startsWith(proofKey(r.hash, '')) || key === oldProofKey(r.hash))) return
+  if (S.privatePage ? !key.startsWith(S.privatePage.access.storage) : !rows.some(r => key.startsWith(proofKey(r.hash, '')) || key === oldProofKey(r.hash))) return
   const pending = peerChanges.get(rows)
   if (pending) return void pending.add(key)
   const keys = new Set([key])
@@ -1239,7 +1378,7 @@ window.addEventListener('storage', ({ key }) => {
   void mergeInto(async () => {
     await new Promise(resolve => setTimeout(resolve, 0))
     peerChanges.delete(rows)
-    return { lists: [keptSigs(rows, keys)], problems: [] }
+    return { lists: [await keptSigs(rows, keys)], problems: [] }
   }, () => undefined)
 })
 document.addEventListener('visibilitychange', () => {
@@ -1304,13 +1443,27 @@ function receivePaste(e: ClipboardEvent) {
  * are added instead, as if its link were pasted.
  */
 async function openText(text: string) {
+  function leaveCurrent() {
+    if (S.signing || S.executing || S.waiting || S.proposerRun) throw new Error('Finish or pause this batch before opening another')
+    if (S.settingsOpen) settingsClosed(false)
+  }
+  // Proposer files contain a single URL. Only route the fragment locally, never navigate to a supplied host.
+  const proposer = /^https?:\/\/[^\s#]+#(proposers\/[^\s#]+)$/.exec(text)?.[1]
+  if (proposer) {
+    leaveCurrent()
+    history.pushState(null, '', `${base()}#${proposer}`)
+    return route()
+  }
   const { batch, sigs } = readFile(text), here = S.mode === 'batch' && !S.settingsOpen ? S.batch : null
+  if (here && S.privatePage && batch.startsWith(PRIVATE)) {
+    await addSigned([{ batch }])
+    return
+  }
   if (here && signingOf(here) === 'link' && (batch === S.encoded || await decodeBatch(batch).then(b => batchKey(b) === batchKey(here), () => false))) {
     if (S.batch === here) await addSigned([sigs === undefined ? { batch } : { batch, sigs }])
     return
   }
-  if (S.signing || S.executing || S.waiting) throw new Error('Finish or pause this batch before opening another')
-  if (S.settingsOpen) settingsClosed(false)
+  leaveCurrent()
   await openBatch(sigs ? `${batch}.${sigs}` : batch, 'file')
 }
 /** Where a file that didn't open says why: on the batch shown, or among Build's errors. */
@@ -1368,15 +1521,17 @@ window.addEventListener('drop', e => {
   const f = e.dataTransfer!.files[0]
   if (f) void handleFile(f, 'drop')
 })
+const currentServiceRow = (r: Row) => onPage() && r.mode === 'service' && !r.fatal && S.rows.includes(r)
 function post(r: Row, s: Sig) {
-  if (r.mode !== 'service') return
+  const current = () => currentServiceRow(r) && isOwner(r, s.owner)
+  if (!current()) return
   s.uploading = true
   r.posting = (r.posting ?? Promise.resolve()).then(async () => {
-    if (s.posted) return void (s.uploading = false)
+    if (s.posted || !current()) return void (s.uploading = false)
     try {
-      await svc.submit(r.tx, r.hash, s.owner, s.sig, r.proposed)
+      await svc.submit(r.tx, r.hash, s.owner, s.sig, r.proposed, current)
       // It counts as uploaded once the service lists it, not just because the upload was accepted.
-      await readService(r)
+      if (current()) await readService(r)
       if (r.svc !== 'ok') s.posted = true // accepted, though it couldn't be read back just now
       r.uploadError = s.posted ? undefined : "Signed, but the Safe service doesn't list it. It's saved in this browser: Retry upload."
     } catch (e) { r.uploadError = `Signed but not uploaded: ${msg(e)}. It's saved in this browser and uploads again on your next visit, or with Retry upload.` }
@@ -1389,12 +1544,13 @@ function post(r: Row, s: Sig) {
  * It counts once the service lists it as proposed by this proposer.
  */
 function postProposal(r: Row, from: Address, sig: Hex) {
-  if (r.mode !== 'service') return
+  const current = () => currentServiceRow(r) && S.account === from && isDelegate(r, from)
+  if (!current()) return
   r.proposing = true
   r.posting = (r.posting ?? Promise.resolve()).then(async () => {
     try {
-      await svc.propose(r.tx, r.hash, from, sig)
-      await readService(r)
+      await svc.propose(r.tx, r.hash, from, sig, current)
+      if (current()) await readService(r)
       if (r.svc !== 'ok') r.proposer = from // accepted, though it couldn't be read back just now
       r.uploadError = r.proposer?.toLowerCase() === from.toLowerCase() ? undefined : "Proposed, but the Safe service doesn't list it. Propose again to retry."
     } catch (e) { r.uploadError = `Not proposed: ${msg(e)}. Propose again to retry.` }
@@ -1428,7 +1584,7 @@ const isDelegate = (r: Row, a: Address) => !!S.delegations[`${a}:${r.tx.chainId}
 const isOwner = (r: Row, a?: Address | null) => !!a && !!r.owners?.some(o => o.toLowerCase() === a.toLowerCase())
 const validSigs = (r: Row) => Object.values(r.sigs).filter(s => isOwner(r, s.owner))
 function status(r: Row): { kind: Kind; text: string; detail?: string } {
-  if (r.fatal) return { kind: 'blocked', text: 'hash mismatch', detail: r.fatal }
+  if (r.fatal) return { kind: 'blocked', text: 'Verification failed', detail: r.fatal }
   if (r.chainNonce === undefined) {
     const held = Object.keys(r.sigs).length, last = r.last ? ` Last read: ${r.last.owners.filter(o => r.sigs[o.toLowerCase()]).length} of ${r.last.threshold}, not counted now.` : ''
     if (!r.error && !(r.mode === 'link' && held)) return { kind: 'loading', text: 'loading…' }
@@ -1464,12 +1620,21 @@ const proposedByMe = (r: Row) => !!S.account && !isOwner(r, S.account) && (!!r.p
 
 // ---------------------------------------------------------------- wallet
 
+function reconnect() {
+  if (S.account || S.connecting || (location.hash.startsWith('#' + PRIVATE) && !S.privatePage)) return
+  const w = S.wallets.find(w => w.info.rdns === store.get('safesync:wallet', ''))
+  if (!w) return
+  const url = location.href
+  w.provider.request({ method: 'eth_accounts' }).then((a: string[]) => {
+    if (a?.[0] && !S.account && !S.connecting && location.href === url && !S.pending) use(w.provider, a[0])
+  }, () => {})
+}
 window.addEventListener('eip6963:announceProvider', (e: any) => {
   const w: Wallet = e.detail
   if (S.wallets.some(x => x.info.rdns === w.info.rdns)) return
   S.wallets.push(w)
   // The wallet used last time reconnects quietly, if it still shares an account without asking.
-  if (!S.account && w.info.rdns === store.get('safesync:wallet', '')) w.provider.request({ method: 'eth_accounts' }).then((a: string[]) => { if (a?.[0] && !S.account) use(w.provider, a[0]) }, () => {})
+  if (w.info.rdns === store.get('safesync:wallet', '')) reconnect()
   update()
 })
 window.dispatchEvent(new Event('eip6963:requestProvider'))
@@ -1480,7 +1645,7 @@ function use(provider: any, account: string) {
   unlisten()
   const changed = (a: string[]) => {
     S.account = a[0] ? getAddress(a[0]) : null
-    if (S.signing || S.executing) stop('Wallet account changed, so I stopped.')
+    if (S.signing || S.executing || S.proposerRun) stop('Wallet account changed, so I stopped.')
     findDelegations(); update()
   }
   provider.on?.('accountsChanged', changed)
@@ -1509,7 +1674,7 @@ async function connect(w?: Wallet, at: MenuAt = 'header') {
 function disconnect() {
   const provider = S.provider
   stop(); unlisten(); unlisten = () => {}
-  S.account = S.provider = null; S.delegations = {}; S.delegateSigs = {}; S.walletMenu = false
+  S.account = S.provider = null; S.delegations = {}; S.walletMenu = false
   store.set('safesync:wallet', '')
   // Wallets that support it forget this site as well, so the next Connect asks again.
   provider?.request?.({ method: 'wallet_revokePermissions', params: [{ eth_accounts: {} }] }).catch(() => {})
@@ -1574,7 +1739,7 @@ class Stopped extends Error { constructor() { super('Stopped') } }
  */
 function startRun() {
   const my = ++session, account = S.account!, provider = S.provider, b = S.batch, at = opened
-  return { my, account, running: () => my === session && S.account === account && S.provider === provider && S.batch === b && at === opened }
+  return { my, account, running: () => onPage() && !S.settingsOpen && my === session && S.account === account && S.provider === provider && S.batch === b && at === opened }
 }
 /**
  * One wallet request at a time, made only if `ok` still holds; while it is pending the start buttons stay disabled, even
@@ -1607,14 +1772,15 @@ async function signAll() {
     try {
       // Fresh reads right before involving the wallet: skip anything executed, completed or proposed meanwhile.
       r.phase = 'checking'; update()
-      if (r.mode === 'service') {
-        const nonce = Number(await client(r.tx.chainId).readContract({ address: r.tx.safe, abi: SAFE_ABI, functionName: 'nonce' }))
-        if (nonce > r.tx.nonce) { r.chainNonce = nonce; continue }
-        if (r.svc !== 'none' && Date.now() - r.readAt > 30_000) await readService(r)
-      } else await fresh(r) // no service to say what changed: the owners and threshold as well as the nonce
+      if (r.mode === 'service' && r.svc !== 'none' && Date.now() - r.readAt > 30_000) await readService(r)
       if (stopped() || !todo(r)) continue
       r.phase = 'switching network'; update()
       await ask(() => ensureChain(r.tx.chainId, running), running)
+      if (stopped()) break
+      r.phase = 'checking'; update()
+      await fresh(r)
+      if (stopped() || !todo(r)) continue
+      await onChain(r.tx.chainId, running)
       if (r.mode === 'link') {
         if (!running()) break
         if (r.sigs[account.toLowerCase()]) continue
@@ -1632,7 +1798,7 @@ async function signAll() {
       if (r.mode === 'link' && previous && previous.sig <= sig.toLowerCase()) continue
       const s = (r.sigs[account.toLowerCase()] = { owner: account, sig: (r.mode === 'link' ? sig.toLowerCase() : sig) as Hex, posted: false })
       saveSigs(r)
-      if (r.mode === 'link') { toSend(true); syncUrl() }
+      if (r.mode === 'link' && onPage() && S.rows.includes(r)) { toSend(true); syncUrl() }
       if (r.mode === 'service' && svc.serviceUrl(r.tx.chainId)) post(r, s)
     } catch (e) {
       if (e instanceof Stopped) break
@@ -1751,17 +1917,22 @@ async function runExecutions() {
       // Only what the chain says now enables execution: the owners, threshold and nonce, and on-chain approvals.
       r.phase = 'checking'; update()
       await fresh(r)
-      if (status(r).kind !== 'ready') continue
+      if (stopped() || status(r).kind !== 'ready') continue
       const c = client(r.tx.chainId), data = execData(r.tx, validSigs(r), r.threshold!)
       r.phase = 'simulating'; update()
       try { await c.call({ account, to: r.tx.safe, data }) } catch (e) {
         const d = revertData(e); throw new Error(`Execution would fail: ${d ? revertReason(d) : msg(e)}`)
       }
       // Checked again: an earlier execution on this chain may have spent the gas. Short, it stays out (its row says so).
+      if (stopped()) break
       const g = (S.gas[`${account}:${r.hash}`.toLowerCase()] = await gasCheck(r, account))
       if (g.low) continue
       r.phase = 'switching network'; update()
       await ask(() => ensureChain(r.tx.chainId, running), running)
+      if (stopped()) break
+      await fresh(r)
+      if (stopped() || status(r).kind !== 'ready') continue
+      if (execData(r.tx, validSigs(r), r.threshold!) !== data) throw new Error('Approvals changed. Review and execute again.')
       r.phase = 'confirm in your wallet'; update()
       await onChain(r.tx.chainId, running)
       r.execHash = await ask(() => S.provider.request({ method: 'eth_sendTransaction', params: [{ from: account, to: r.tx.safe, data, gas: toHex((g.gas! * 13n) / 10n) }] }), running)
@@ -1789,12 +1960,17 @@ const unshared = (r: Row) => (r.svc === 'loading' || !needsWork(r) ? [] : Object
 const exportSigs = () => `safesync-sigs:${btoa(JSON.stringify(S.rows.flatMap(r => unshared(r).map(s => [r.hash, s.sig]))))}`
 
 async function importSigs() {
-  let added = 0
+  const rows = S.rows, current = () => onPage() && rows === S.rows && rows[0]?.mode === 'service'
+  if (!current()) return
+  let added = 0, count = 0
   try {
+    if (S.pasted.length > MAX_FILE) throw new Error('Signature bundle too long')
     for (const m of S.pasted.matchAll(/safesync-sigs:([A-Za-z0-9+/=]+)/g)) {
       for (const [hash, sig] of JSON.parse(atob(m[1])) as [Hex, Hex][]) {
-        const r = S.rows.find(r => r.hash === hash)
+        if (++count > MAX_SIGS) throw new Error('Too many signatures')
+        const r = rows.find(r => r.hash === hash)
         const owner = r && (await sigOwner(hash, sig).catch(() => undefined))
+        if (!current()) return
         if (!r || !owner || !isOwner(r, owner) || r.sigs[owner.toLowerCase()]) continue
         const s = (r.sigs[owner.toLowerCase()] = { owner, sig, posted: false })
         saveSigs(r); added++
@@ -1820,6 +1996,8 @@ function edit() {
   if (!S.batch) return
   opened++; stop()
   S.d = draftOf(S.batch); cancelSearches(); S.previousTarget = null; S.ownerCheck = false
+  S.privatePage = undefined; S.batch = null; S.rows = []
+  S.errors = S.d.mode === 'replicate' && !S.d.source ? ['These transactions need different calls. Choose a new source before reviewing.'] : []
   history.pushState({ stage: 2 }, '', location.pathname + location.search)
   S.mode = 'compose'; S.stage = 2; S.found = []; S.lines = ''; S.sourceNote = ''; edited()
   lookupAll().then(resume)
@@ -1865,9 +2043,9 @@ const disclose = (open: boolean, label: string, toggle: () => void) => html`<but
 /** An address: short, the full one in its tooltip, with a copy button and its label (an ENS name) if it has one. */
 const addr = (a: string, labels: Record<string, string> = S.batch?.labels ?? {}, cls = 'mono') =>
   html`<span class="addr"><span class=${cls} data-tip=${a} tabindex="0">${short(a)}</span>${copyButton(a)}</span>${labels[a.toLowerCase()] ? html` <span class="label">(${labels[a.toLowerCase()]})</span>` : nothing}`
-/** An address in a line of calldata: short, in full in its tooltip, copied by clicking it. No icon after each one. */
-const tapAddr = (a: string, labels: Record<string, string>) =>
-  html`<button class="tap" aria-label=${`Copy ${short(a)}`} aria-description=${a} data-tip=${a} @click=${copyClick(a, a)}>${short(a)}</button>${labels[a.toLowerCase()] ? html` <span class="label">(${labels[a.toLowerCase()]})</span>` : nothing}`
+/** Always show the full address for a transaction target or argument. */
+const tapAddr = (a: string, labels: Record<string, string>, full = false) =>
+  html`<button class="tap" aria-label=${`Copy ${full ? a : short(a)}`} aria-description=${a} data-tip=${a} @click=${copyClick(a, a)}>${full ? a : short(a)}</button>${labels[a.toLowerCase()] ? html` <span class="label">(${labels[a.toLowerCase()]})</span>` : nothing}`
 /** Custom chains keep the same space for an icon as the built-in networks. */
 const logo = (id: number) => LOGO[id] ? html`<img class="logo" src=${LOGO[id]} alt="">` : html`<span class="logo fallback-logo" aria-hidden="true">${icon('chain')}</span>`
 const chainChip = (id: number) => html`<span class="chip" data-tip=${chainName(id)}>${logo(id)}${chainOf(id)?.short ?? id}</span>`
@@ -1904,7 +2082,7 @@ const SELECTOR_TIP = "Not decoded: no verified ABI explains these exact bytes. C
 // ---- verified contracts (Sourcify)
 
 /** Decode with the verified ABI available for this chain and target. */
-const stepsOf = (tx: Omit<Tx, 'nonce'>) => describe(tx, (to, data) => verified.explain(tx.chainId, to, data))
+const lookupAllowed = () => S.allowLookup || (S.mode === 'batch' ? S.batch?.signing : S.d.signing) !== 'link'
 const targetOf = (s: Step, tx: Tx): Address => s.target === 'self' ? tx.safe : s.target
 // A transaction's payload is fixed once it reaches Review. A nonce change creates a new tx.
 // Wallet, signature and network progress mustn't unpack every MultiSend and re-decode every ABI.
@@ -1912,19 +2090,30 @@ const reviews = new WeakMap<Tx, { list: Step[]; key: string; current: () => bool
 function reviewOf(tx: Tx) {
   const previous = reviews.get(tx)
   if (previous?.current()) return previous
+  const allowed = lookupAllowed()
   const { explain, current } = verified.observe(tx.chainId)
-  const list = describe(tx, explain), requested = new Set<string>()
+  const list = describe(tx, explain)
+  const requested = new Set<string>()
   for (const s of list) {
-    if (s.look?.state !== 'idle') continue
-    const to = targetOf(s, tx), key = to + s.data.slice(0, 10)
-    if (!requested.has(key)) verified.want(tx.chainId, to, s.data, true)
-    requested.add(key)
+    if (s.look?.state === 'idle') {
+      const to = targetOf(s, tx), key = to + s.data.slice(0, 10)
+      // Use fresh local ABIs even before consent. A cache miss must not start a network request.
+      if (!requested.has(key)) verified.want(tx.chainId, to, s.data, allowed)
+      requested.add(key)
+    }
+    if (!allowed && s.look && s.look.state !== 'final') {
+      s.look = { state: 'final', why: 'No cached ABI for this call. Private contract lookups are off.' }
+    }
   }
-  const result = { list, key: JSON.stringify(list.map(s => callKey(s, tx.safe))), current }
+  // Group only identical signed operations. A direct CALL must never look like a wrapped batch.
+  const key = JSON.stringify([tx.operation, tx.operation ? tx.to : null, tx.value, list.map(s => callKey(s, tx.safe))])
+  const result = { list, key, current: () => allowed === lookupAllowed() && current() }
   reviews.set(tx, result)
   return result
 }
-const retryLookup = (s: Step, tx: Tx) => verified.lookup(tx.chainId, targetOf(s, tx), s.data, true, true)
+const retryLookup = (s: Step, tx: Tx) => verified.lookup(tx.chainId, targetOf(s, tx), s.data, lookupAllowed(), true)
+const lookupChoice = () => html`<button class="ghost text-btn" data-tip="Sourcify receives only chain IDs and contract addresses."
+  @click=${() => { S.allowLookup = true; verified.beginReview(); update() }}>Decode with Sourcify</button>`
 const decoding = (s: Step) => s.look?.state === 'idle' || s.look?.state === 'loading'
 const MAX_SHOWN = 300_000
 /** Shows (or hides) a verified contract's source under the call `where`: one request per contract, when asked. */
@@ -1965,7 +2154,7 @@ function originView(o: verified.Origin, where: string) {
     <span class="good">✓</span> ${o.impl
       ? html`Called proxy ${contractRef(o.called)}. Decoded with the ABI Sourcify verified for its implementation ${contractRef(o.impl)}, as Sourcify resolved it at ${clock(o.impl.asOf)}.`
       : html`Decoded with the ABI Sourcify verified for ${contractRef(o.called)} on this chain.`}
-    <button class="ghost" @click=${(e: Event) => { e.stopPropagation(); viewSource(used, where) }}>${open && S.viewing!.state !== 'error' ? 'Hide source' : 'View verified source'}</button>
+    <button class="ghost" data-tip="Request source from Sourcify for this chain and contract address" @click=${(e: Event) => { e.stopPropagation(); viewSource(used, where) }}>${open && S.viewing!.state !== 'error' ? 'Hide source' : 'View verified source'}</button>
     ${open ? sourceView(S.viewing!) : nothing}
   </div>`
 }
@@ -1980,8 +2169,8 @@ type ArgCtx = { safe: string; labels: Record<string, string>; full?: boolean }
 function argView(p: AbiParameter, v: unknown, c: ArgCtx): unknown {
   const arr = p.type.match(/^(.*)\[\d*\]$/)
   if (arr) {
-    const items = Array.isArray(v) ? v : [], inner = { ...p, type: arr[1] } as AbiParameter, max = c.full ? 500 : 8
-    return html`<span class="arr">[${items.slice(0, max).map((x, i) => html`${i ? ', ' : ''}${argView(inner, x, c)}`)}${items.length > max ? html`${max ? ', ' : ''}<span class="muted">… ${items.length - max} more</span>` : nothing}]</span>`
+    const items = Array.isArray(v) ? v : [], inner = { ...p, type: arr[1] } as AbiParameter, max = c.full || S.mode === 'batch' ? 500 : 8
+    return html`<span class="arr">[${items.slice(0, max).map((x, i) => html`${i ? ', ' : ''}${argView(inner, x, c)}`)}${items.length > max ? html`${max ? ', ' : ''}<span class="warn">… ${items.length - max} more. Check Raw for the complete calldata.</span>` : nothing}]</span>`
   }
   if (p.type === 'tuple') {
     const comps = (p as { components: readonly AbiParameter[] }).components
@@ -1990,10 +2179,10 @@ function argView(p: AbiParameter, v: unknown, c: ArgCtx): unknown {
   const s = String(v)
   if (p.type === 'address') {
     if (eq(s, c.safe)) return html`<b data-tip=${s}>this Safe</b>`
-    return c.full ? html`<span class="addr"><span class="mono wrap">${s}</span>${copyButton(s)}</span>${c.labels[s.toLowerCase()] ? html` <span class="label">(${c.labels[s.toLowerCase()]})</span>` : nothing}` : tapAddr(s, c.labels)
+    return c.full ? html`<span class="addr"><span class="mono wrap">${s}</span>${copyButton(s)}</span>${c.labels[s.toLowerCase()] ? html` <span class="label">(${c.labels[s.toLowerCase()]})</span>` : nothing}` : tapAddr(s, c.labels, true)
   }
-  if (p.type === 'string') return html`<span class="mono wrap">${JSON.stringify(s)}</span>`
-  if (p.type.startsWith('bytes') && s.length > 66 && !c.full) return html`<span class="mono" data-tip=${s}>${short(s, 22)}</span> <span class="muted">${(s.length - 2) / 2} bytes</span>${copyButton(s, 'Copy bytes')}`
+  if (p.type === 'string') return html`<bdi class="mono wrap">${JSON.stringify(s).replace(/[\p{Cf}\p{Zl}\p{Zp}]/gu, c => `\\u{${c.codePointAt(0)!.toString(16)}}`)}</bdi>`
+  if (p.type.startsWith('bytes') && s.length > 66 && !c.full) return html`<span class="muted">${(s.length - 2) / 2} bytes</span>${copyButton(s, 'Copy bytes')}<span class="unknown-bytes mono wrap">${s}</span>`
   return html`<span class="mono wrap">${s}</span>`
 }
 /** Every decoded field, for the technical view: exact values, where an ABI came from, and the bytes of anything not decoded. */
@@ -2033,13 +2222,14 @@ function callSummary(s: Step, labels: Record<string, string>, safe: Address) {
   const call = s.raw
     ? html`${decoding(s) ? busyLine(s.op === 1 ? 'Decoding delegatecall…' : 'Decoding…')
       : html`<b class=${s.look?.state === 'error' ? 'warn' : 'bad undecoded'} data-tip=${s.look?.why ?? SELECTOR_TIP}>${s.op === 1 ? 'Unknown delegatecall' : 'Unknown call'}</b>`}
-      <span class="muted">selector</span> ${s.raw.slice(0, 10)}<span class="muted">, ${(s.raw.length - 2) / 2} bytes</span>${copyButton(s.raw, 'Copy bytes')}`
+      <span class="muted">selector</span> ${s.raw.slice(0, 10)}<span class="muted">, ${(s.raw.length - 2) / 2} bytes</span>${copyButton(s.raw, 'Copy bytes')}
+      ${s.raw.length > 10 && !decoding(s) ? html`<div class="unknown-bytes mono wrap">${s.raw}</div>` : nothing}`
     : html`${s.op === 1 ? html`<b class="bad">Delegatecall</b> ` : nothing}<span class="fn">${s.fn}</span>${s.args.length || s.from ? html`(${s.args.map((x, i) => html`${i ? ', ' : ''}<span class="muted">${x.name}</span> ${argView(x.param, x.value, c)}`)})` : nothing}`
   return {
     step: s, call: html`${call}${value}${s.from ? verifiedMark(s.from) : nothing}`,
     // The same call as the bytes it is, for whoever checks it against another source.
     bytes: html`${s.op === 1 ? html`<b class="bad">Delegatecall</b> ` : nothing}<span class="wrap">${s.data}</span>${copyButton(s.data, 'Copy calldata')}${value}`,
-    target: s.target === 'self' ? html`this Safe` : tapAddr(s.target, labels),
+    target: s.target === 'self' ? html`this Safe` : tapAddr(s.target, labels, true),
   }
 }
 
@@ -2052,7 +2242,7 @@ function mostCommon<T>(xs: T[]): T | undefined {
   return best
 }
 
-/** More calls than CALLS_FOLD, and a review shows the first CALLS_SHOWN: the rest are a click away, and what's below stays in reach. */
+/** The composer can fold long lists. Signers start with every call visible. */
 const CALLS_FOLD = 8, CALLS_SHOWN = 5
 
 /**
@@ -2064,7 +2254,7 @@ function reviewView(txs: Tx[], labels: Record<string, string>) {
   // DOM walk on unrelated wallet, signature and progress updates, even for an expanded list.
   const reviewed = txs.map(reviewOf)
   const labelSource = S.mode === 'batch' ? labels : S.names // composer labels are derived from the resolved names
-  return guard([labelSource, S.mode, S.raw, ...S.allCalls, ...reviewed], () => reviewContent(txs, labels, reviewed))
+  return guard([labelSource, S.mode, S.raw, ...S.toggledCalls, ...reviewed], () => reviewContent(txs, labels, reviewed))
 }
 function reviewContent(txs: Tx[], labels: Record<string, string>, reviewed: ReturnType<typeof reviewOf>[]) {
   const groups = new Map<string, { txs: Tx[]; list: Step[]; lines: ReturnType<typeof callSummary>[] }>()
@@ -2073,7 +2263,7 @@ function reviewContent(txs: Tx[], labels: Record<string, string>, reviewed: Retu
     const group = groups.get(key)
     if (group) group.txs.push(tx)
     else {
-      const whole = list.length <= CALLS_FOLD || S.allCalls.has(groups.size)
+      const whole = list.length <= CALLS_FOLD || (S.mode === 'batch') !== S.toggledCalls.has(groups.size)
       const visible = whole ? list : list.slice(0, CALLS_SHOWN)
       groups.set(key, { txs: [tx], list, lines: visible.map(s => callSummary(s, labels, tx.safe)) })
     }
@@ -2083,22 +2273,24 @@ function reviewContent(txs: Tx[], labels: Record<string, string>, reviewed: Retu
   }
   const view = (raw: boolean, label: string) => html`<button class=${S.raw === raw ? 'seg on' : 'seg'} aria-pressed=${S.raw === raw} @click=${() => { S.raw = raw; update() }}>${label}</button>`
   const safes = new Set(txs.map(tx => tx.safe))
+  const repeated = new Set(txs.map(keyOf)).size < txs.length
   const groupViews = [...groups.values()].map((g, gi) => {
     const n = g.list.length, one = n > 0 && g.list.every(s => s.target === g.list[0].target)
     const whole = n === g.lines.length
-    const scopes = new Map<string, number[]>()
-    for (const { safe, chainId } of g.txs) {
-      if (!scopes.has(safe)) scopes.set(safe, [])
-      scopes.get(safe)!.push(chainId)
+    const scopes = new Map<string, Tx[]>()
+    for (const tx of g.txs) {
+      if (!scopes.has(tx.safe)) scopes.set(tx.safe, [])
+      scopes.get(tx.safe)!.push(tx)
     }
     return html`<div class="change">
       <div class="calls-head">
         <span class="grow"><b>${plural(n, 'call')}</b>${one ? html` <span class="muted">on</span> ${g.lines[0].target}` : nothing}</span>
-        ${groups.size > 1 ? html`<div class="targets">${[...scopes].map(([safe, chains]) => html`
-          ${safes.size > 1 ? html`<span class="target-safe">${addr(safe, labels)}</span>` : nothing}
-          <span class="chips">${chains.map(chainChip)}</span>
+        ${groups.size > 1 || repeated ? html`<div class="targets">${[...scopes].map(([safe, rows]) => html`
+          ${safes.size > 1 ? html`<span class="target-safe">${tapAddr(safe, labels, true)}</span>` : nothing}
+          <span class="chips">${rows.map(tx => repeated ? html`<span>${chainChip(tx.chainId)} nonce ${tx.nonce}</span>` : chainChip(tx.chainId))}</span>
         `)}</div>` : nothing}
       </div>
+      ${g.txs[0].operation === 1 ? html`<div class="small muted wrap">DELEGATECALL to ${tapAddr(g.txs[0].to, labels, true)} · ${g.txs[0].value} wei</div>` : nothing}
       <ol class=${n > 1 ? 'calls' : 'calls single'}>${g.lines.map((l, i) => html`<li>
         ${n > 1 ? html`<span class="n" aria-hidden="true">${i + 1}</span>` : nothing}
         <div class="call">
@@ -2107,14 +2299,16 @@ function reviewContent(txs: Tx[], labels: Record<string, string>, reviewed: Retu
           ${one ? nothing : html`<div class="on"><span class="muted">on</span> ${l.target}</div>`}
         </div>
       </li>`)}</ol>
-      ${n > CALLS_FOLD ? html`<button class="more-calls" aria-expanded=${whole} @click=${() => { whole ? S.allCalls.delete(gi) : S.allCalls.add(gi); update() }}>${icon('down')}${whole ? 'Show fewer' : `Show ${n - CALLS_SHOWN} more calls`}</button>` : nothing}
+      ${n > CALLS_FOLD ? html`<button class="more-calls" aria-expanded=${whole} @click=${() => { S.toggledCalls.has(gi) ? S.toggledCalls.delete(gi) : S.toggledCalls.add(gi); update() }}>${icon('down')}${whole ? 'Show fewer' : `Show ${n - CALLS_SHOWN} more calls`}</button>` : nothing}
     </div>`
   })
   return html`<div class="review-calls">
     <div class="title-row">
       <h2>Contract calls</h2>
+      ${!lookupAllowed() && [...groups.values()].some(g => g.list.some(s => s.raw && s.raw.length >= 10)) ? lookupChoice() : nothing}
       <span class="segs mini" role="group" aria-label="Show calls as">${view(false, 'Decoded')}${view(true, 'Raw')}</span>
     </div>
+    <div class="small muted wrap">From ${safes.size === 1 ? 'Safe' : 'Safes'} ${[...safes].map(a => tapAddr(a, {}, true))}</div>
     ${groupViews}
   </div>`
 }
@@ -2122,11 +2316,12 @@ function reviewContent(txs: Tx[], labels: Record<string, string>, reviewed: Retu
 /** Use a shared function name or call count only when it describes every transaction in the batch. */
 function titleFor(txs: Tx[]): string {
   const actions = new Set(txs.map(tx => {
-    const cached = reviews.get(tx)
-    const calls = cached?.current() ? cached.list : stepsOf(tx)
-    return calls.length === 1 && !calls[0].raw ? `Call ${calls[0].fn}` : plural(calls.length, 'call')
+    const calls = reviewOf(tx).list
+    return calls.length === 1 && calls[0].from && !calls[0].op ? `Call ${calls[0].fn}` : plural(calls.length, 'call')
   }))
-  return actions.size === 1 ? `${[...actions][0]} on ${plural(txs.length, 'Safe')}` : `Transactions on ${plural(txs.length, 'Safe')}`
+  const safes = new Set(txs.map(keyOf)).size
+  if (safes !== txs.length) return `${plural(txs.length, 'transaction')} on ${plural(safes, 'Safe')}`
+  return actions.size === 1 ? `${[...actions][0]} on ${plural(safes, 'Safe')}` : `Transactions on ${plural(safes, 'Safe')}`
 }
 
 /** Use familiar network names in controls, and preserve the chain's registered name and ID in details. */
@@ -2410,7 +2605,7 @@ function proposerSafes() {
     if (!svc.serviceUrl(f.chainId)) return html`<span class="chip off" data-tip=${`${chainName(f.chainId)} has no Safe service, so no proposers`}>${name}</span>`
     return html`<span class="chip" data-tip=${`${chainName(f.chainId)}, ${fmt([f.state.threshold, f.state.owners.length])}`}>${name}</span>`
   }
-  return html`<div class="p-safes">${[...new Set(S.pSafes.map(f => f.safe))].map(safe => html`<div class="spaced"><span class="person">${avatar(safe)}${addr(safe, {})}</span><span class="chips">${S.pSafes.filter(f => f.safe === safe).map(chip)}</span></div>`)}</div>`
+  return html`<div class="p-safes">${[...new Set(S.pSafes.map(f => f.safe))].map(safe => html`<div class="spaced"><span class="person">${avatar(safe)}${tapAddr(safe, {}, true)}</span><span class="chips">${S.pSafes.filter(f => f.safe === safe).map(chip)}</span></div>`)}</div>`
 }
 
 /**
@@ -2437,7 +2632,8 @@ function proposersEditor(rows: ProposerRow[]) {
       </div>
       <div class="owners">${rows.map(r => html`<div class="owner proposer">
         <span class="person who-addr">${avatar(r.delegate)}${addr(r.delegate, {}, r.change === 'remove' ? 'mono gone' : 'mono')}</span>
-        <span class="who"><span class=${r.change === 'remove' ? 'muted' : ''} data-tip=${r.by.length ? by(r) : nothing}>${r.label || html`<span class="muted">No label</span>`}</span></span>
+        <span class="who"><bdi class=${r.change === 'remove' ? 'muted' : ''} data-tip=${r.by.length ? by(r) : nothing}>${r.label && validProposerLabel(r.label) ? r.label : html`<span class="muted">No label</span>`}</bdi>
+          ${r.change ? html`<span class="delegate-address mono wrap">${r.delegate}</span>` : nothing}</span>
         ${r.change === 'add' ? html`<span class="where good small">${icon('plus')}Adding to ${plural(r.missing.length, 'Safe')}</span>`
         : r.change === 'remove' ? html`<span class="where bad small">${icon('minus')}Removing from ${plural(r.on.length, 'Safe')}</span>`
         : proposerCoverage(r)}
@@ -2455,6 +2651,7 @@ function proposersEditor(rows: ProposerRow[]) {
         <button ?disabled=${!typedAdd() || busy} @click=${commit}>${icon('plus')}Add</button>
       </div>
       ${typedText && !delegate ? html`<div class="small bad" role="status">Enter a complete 0x address.</div>` : nothing}
+      ${!validProposerLabel(S.newProposer.label) ? html`<div class="small bad" role="status">Use a label without hidden control characters.</div>` : nothing}
       ${delegate && rows.some(r => eq(r.delegate, delegate)) ? html`<div class="small muted" role="status">Already in the proposer list.</div>` : nothing}
     </div>
     ${failed.length ? html`<div class="chips">${failed.map(f => html`<button class="pick unreachable" data-tip=${`Couldn't read its proposers: ${S.proposers[keyOf(f)]?.error}. Click to try again.`} @click=${() => readProposers(f)}>${logo(f.chainId)}${chainOf(f.chainId)?.short ?? f.chainId}${icon('refresh')}</button>`)}</div>` : nothing}`
@@ -2542,7 +2739,8 @@ function leaveProposers(stage: 1 | 2, mode?: Draft['mode']) {
  * its own link, with the changes in it, to send to an owner.
  */
 function proposersView() {
-  const tip = changes().add.length || S.pChanges.remove.length ? 'This page with these Safes and changes, for an owner to open' : 'This page with these Safes, for an owner to open'
+  const pending = changes(), url = proposersLink(S.pSafes, pending)
+  const tip = pending.add.length || pending.remove.length ? 'This page with these Safes and changes, for an owner to open' : 'This page with these Safes, for an owner to open'
   return html`<section class="card action-card proposers-card">
     ${choicesView()}
     ${S.pErrors.length ? html`<div class="errors" role="alert">${S.pErrors.map(e => html`<div>${e}</div>`)}</div>` : nothing}
@@ -2550,12 +2748,14 @@ function proposersView() {
     ${S.pSafes.length ? proposersEditor(pageRows()) : nothing}
     ${errorList()}
     <div class="footer"><button class="ghost back" @click=${() => leaveProposers(1)}>← Back</button><span class="grow"></span>
-      <button data-tip=${tip} @click=${copyProposersLink}>${icon('link')}${S.copied === 'yes' ? 'Copied ✓' : S.copied === 'failed' ? "Couldn't copy" : 'Copy link'}</button>
+      ${url.length > MAX_MESSAGE
+        ? html`<button data-tip=${LONG_TIP} @click=${() => saveFile(url, 'proposers')}>${icon('download')}Save as file</button>`
+        : html`<button data-tip=${tip} ?disabled=${!!S.pErrors.length} @click=${() => copyProposersLink(url)}>${icon('link')}${S.copied === 'yes' ? 'Copied ✓' : S.copied === 'failed' ? "Couldn't copy" : 'Copy link'}</button>`}
       ${S.pSafes.length ? proposerAction() : nothing}</div>
   </section>`
 }
-function copyProposersLink() {
-  Promise.resolve().then(() => navigator.clipboard.writeText(proposersLink(S.pSafes, changes()))).then(() => { S.copied = 'yes' }, () => { S.copied = 'failed' }).finally(() => {
+function copyProposersLink(url: string) {
+  Promise.resolve().then(() => navigator.clipboard.writeText(url)).then(() => { S.copied = 'yes' }, () => { S.copied = 'failed' }).finally(() => {
     update(); setTimeout(() => { S.copied = ''; update() }, 1500)
   })
 }
@@ -2565,10 +2765,10 @@ function copyProposersLink() {
 // on the page.
 const SIGNING_TEXT: Record<Signing, { label: string; about: string; status: string; signer: string }> = {
   service: { label: 'Safe API', status: '', signer: '',
-    about: "Signers sign without gas. Signatures go to each chain's Safe Transaction Service, where Safe{Wallet} shows them too." },
+    about: 'Sign without gas. Proposals and signatures go to the Safe Transaction Service and can be viewed by others in Safe{Wallet}.' },
   link: { label: 'Private via URL', status: 'Signatures by link',
-    about: 'Sign without gas and merge signatures by link. Signatures stay off the Safe service.',
-    signer: 'Signatures travel in the link, not through the Safe service. A link with enough of them lets anyone execute.' },
+    about: 'Share one link with your multisig group. Anyone with the link can read it. Your RPC sees calldata. Nothing goes to the Safe service.',
+    signer: 'Signatures travel in the link, not through the Safe service. Anyone with access and enough signatures can execute.' },
   onchain: { label: 'Approve on-chain', status: 'Approvals on-chain · gas required',
     about: "Each signer sends an approveHash transaction to each Safe and pays its gas. Approvals are public and stay on-chain, so anyone can count them. Nothing goes to the Safe service.",
     signer: 'Each approval is public and costs gas. Safe Sync reads approvals directly from the Safe.' },
@@ -2756,6 +2956,7 @@ function preparationRow(p: Prep, i: number, labels: Record<string, string>) {
     <td class="row-actions">${p.tx ? disclose(open, `Details for ${chainName(p.chainId)}`, toggle) : nothing}</td>
   </tr>
   ${open ? html`<tr class="details"><td colspan="5">
+    ${k !== 'ready' && !lookupAllowed() && p.tx!.data.length >= 10 ? lookupChoice() : nothing}
     ${actionsView(p.tx!, labels, k !== 'ready')}
     <div class="kv">
       <span>Safe</span>${copyable(p.safe, 'Copy address')}
@@ -2775,7 +2976,14 @@ function reviewStage() {
     <div class="title-row">
       <h1 tabindex="-1">Review batch</h1>
       <span class="review-method small">${how(mode)}<b>${SIGNING_TEXT[mode].label}</b>
-        ${mode === 'onchain' ? html`<span class="muted">· gas required</span>` : nothing}${viaService ? nothing : info(NONCE_TIP)}</span>
+        ${mode === 'onchain' ? html`<span class="muted">· gas required</span>` : nothing}${viaService ? nothing : info(NONCE_TIP)}
+        ${mode === 'link' ? html`<label class="protect" data-tip="Encrypt this batch. Anyone opening it will need a separate access code.">
+          <input type="checkbox" id="protect-link" .checked=${S.d.protect === true} @change=${(e: Event) => {
+            S.d.protect = (e.target as HTMLInputElement).checked
+            clearLink(); void buildLink(); update()
+          }}>Require code
+        </label>` : nothing}
+      </span>
     </div>
     ${S.prepared.length ? html`<div class="summary" role="status">
       ${ready.length ? html`<span class="good">${icon('check')}${ready.length} ready to sign</span>` : nothing}
@@ -2798,9 +3006,10 @@ function reviewStage() {
       : html`<div class="share-review">
         <a class="button" href=${S.link} data-tip=${viaService ? 'Open the signing page to sign or propose this batch in Safe{Wallet}' : 'Open the signing page'}>
           ${viaService ? 'Propose now' : mode === 'onchain' ? 'Approve now' : 'Sign now'}${icon('submit')}</a>
-        ${long ? html`<button class="primary" aria-label="Save as file" data-tip=${LONG_TIP} @click=${saveLink}>${icon(S.copied === 'saved' ? 'check' : 'download')}</button>` : nothing}
-        <button class=${S.copied === 'failed' ? 'bad-btn' : long ? nothing : 'primary'} @click=${copyLink}>
-          ${icon(S.copied === 'yes' ? 'check' : 'link')}${S.copied === 'yes' ? 'Copied' : S.copied === 'failed' ? 'Copy failed' : 'Copy signing link'}</button>
+        ${S.linkAccess ? accessTools(S.linkAccess) : nothing}
+        ${long ? html`<button class="primary" data-tip=${LONG_TIP} @click=${saveLink}>${icon(S.copied === 'saved' ? 'check' : 'download')}Save as file</button>`
+          : html`<button class=${S.copied === 'failed' ? 'bad-btn' : 'primary'} @click=${copyLink}>
+            ${icon(S.copied === 'yes' ? 'check' : 'link')}${S.copied === 'yes' ? 'Copied' : S.copied === 'failed' ? 'Copy failed' : 'Copy signing link'}</button>`}
         <span class="sr-only" role="status">${S.copied === 'yes' ? 'Signing link copied' : S.copied === 'saved' ? 'Batch saved' : ''}</span>
       </div>`}`)}
   </section>`
@@ -2853,7 +3062,7 @@ function rowIcon(r: Row, st: ReturnType<typeof status>) {
   if (approving(r)) return r.unconfirmed?.[S.account.toLowerCase()] ? mark('pending failed', `Approval sent, not confirmed: ${r.unconfirmed[S.account.toLowerCase()]}`)
     : mark('pending', 'Approval sent: waiting for the chain to confirm it')
   if (mine(r)) return r.svc === 'ok' && !r.sigs[S.account.toLowerCase()].posted ? mark('pending', 'Signed, not in the Safe service yet')
-    : mark('done', r.mode === 'onchain' ? 'You approved this on-chain' : r.mode === 'link' ? 'You signed this. Use Copy link to share.' : 'You signed this', '✓')
+    : mark('done', r.mode === 'onchain' ? 'You approved this on-chain' : 'You signed this', '✓')
   if (proposedByMe(r)) return mark('done', 'You proposed this', '✓')
   if (canSign(r)) return mark('todo', r.mode === 'onchain' ? 'Needs your approval' : 'Needs your signature')
   if (canPropose(r)) return mark('todo', 'Not proposed yet: you can, as a proposer')
@@ -2914,7 +3123,7 @@ type ExecFlow = { connect: StepAt; execute: StepAt; action: unknown }
 function signaturePanel(needsSignature: boolean, flow?: Flow, exec?: ExecFlow) {
   const share = flow?.share
   const rows = S.rows, held = rows.reduce((n, r) => n + Object.keys(r.sigs).length, 0)
-  const blocked = !S.urlReady || !!S.merging, long = S.urlReady && S.urlLength > MAX_MESSAGE
+  const blocked = !shareReady(), long = S.urlReady && S.urlLength > MAX_MESSAGE
   const sigLabel = held === 1 ? 'Copy signature' : 'Copy signatures'
   // What the link carries is what sets it apart from the button beside it, which copies the signatures alone.
   const linkTip = held ? `Copy link with ${held === 1 ? 'signature' : 'signatures'}` : 'Copy link'
@@ -2925,11 +3134,12 @@ function signaturePanel(needsSignature: boolean, flow?: Flow, exec?: ExecFlow) {
   const tool = (cls: string, label: string, hint: string, symbol: Parameters<typeof icon>[0], did: typeof S.shareCopied, click: () => void) =>
     html`<button class=${cls} aria-label=${label} data-tip=${S.shareCopied === did && did ? (did === 'file' ? 'Saved' : 'Copied') : hint} ?disabled=${blocked} @click=${click}>${icon(S.shareCopied === did && did ? 'check' : symbol)}${cls.includes('glint') ? html`<span>${label}</span>` : nothing}</button>`
   const tools = html`<div class="signature-copy">
-    ${tool(next && !long ? 'tool glint' : 'tool', 'Copy link', S.bar === 'behind' ? `${linkTip}. The address bar can't hold this batch: copy it here.` : linkTip, 'link', 'link', () => void copyShare(false))}
-    ${long ? tool(next ? 'tool glint' : 'tool', 'Save as file', LONG_TIP, 'download', 'file', saveSigned) : nothing}
-    ${held ? tool('tool ghost', sigLabel, `${sigLabel} only`, 'signature', 'signature', () => void copyShare(true)) : nothing}
+    ${long ? tool(next ? 'tool glint' : 'tool', 'Save as file', LONG_TIP, 'download', 'file', saveSigned)
+      : tool(next ? 'tool glint' : 'tool', 'Copy link', S.bar === 'behind' ? `${linkTip}. The address bar can't hold this batch: copy it here.` : linkTip, 'link', 'link', () => void copyShare(false))}
+    ${held && !S.privatePage ? tool('tool ghost', sigLabel, `${sigLabel} only`, 'signature', 'signature', () => void copyShare(true)) : nothing}
   </div>`
   return html`<div class="signature-panel">
+    ${S.privatePage?.error ? html`<div class="errors" role="alert">Could not encrypt the updated link. Keep this tab open. <button @click=${syncUrl}>Try again</button></div>` : nothing}
     ${flow ? html`<div class="flow">
       <div class=${`flow-step ${flow.connect}`}>
         <div class="flow-head">${stepMark(1, flow.connect)}<span class="step-label">Connect</span><i class=${flow.connect === 'done' ? 'flow-line done' : 'flow-line'} aria-hidden="true"></i></div>
@@ -2940,7 +3150,7 @@ function signaturePanel(needsSignature: boolean, flow?: Flow, exec?: ExecFlow) {
         <div class="flow-act">${flow.signing}</div>
       </div>
       <div class=${`flow-step share-step ${flow.share}`}>
-        <div class="flow-head">${stepMark(3, flow.share)}<span class="step-label">Share the link</span>${info(SHARE_TIP)}</div>
+        <div class="flow-head">${stepMark(3, flow.share)}<span class="step-label">${long ? 'Share the file' : 'Share the link'}</span>${info(long ? LONG_TIP : SHARE_TIP)}</div>
         <div class="flow-act">${tools}</div>
       </div>
     </div>${flow.under}`
@@ -2957,20 +3167,34 @@ function signaturePanel(needsSignature: boolean, flow?: Flow, exec?: ExecFlow) {
     </div>`
     : tools}
     <span class="sr-only" role="status">${S.shareCopied === 'link' ? 'Link copied' : S.shareCopied === 'signature' ? 'Signature data copied' : S.shareCopied === 'file' ? 'File saved' : ''}</span>
-    ${rows.some(r => r.unsaved && Object.keys(r.sigs).length) ? html`<span class="small warn">Storage unavailable. Copy the link before closing.</span>` : nothing}
+    ${rows.some(r => r.unsaved && Object.keys(r.sigs).length) ? html`<span class="small warn">Storage unavailable. ${long ? 'Save the file' : 'Copy the link'} before closing.</span>` : nothing}
   </div>`
 }
 
+/**
+ * Show each distinct signature count and threshold once. Safes in a batch can have different thresholds, and
+ * an owner can sign just some of the transactions. Each Safe's row still shows its own count.
+ */
 function signersHead() {
   const rows = S.rows, labels = S.batch?.labels ?? {}, me = S.account?.toLowerCase(), adding = S.adding || !!S.pasted.trim()
   const pending = rows.reduce((n, r) => n + (r.owners ? 0 : Object.keys(r.sigs).length), 0)
+  const counts = new Set<string>()
   const by = new Map<string, { owner: string; n: number }>()
-  for (const r of rows) for (const x of validSigs(r)) { const k = x.owner.toLowerCase(), had = by.get(k); if (had) had.n++; else by.set(k, { owner: x.owner, n: 1 }) }
+  for (const r of rows) {
+    const sigs = validSigs(r)
+    counts.add(r.threshold === undefined ? '–/–' : `${sigs.length}/${r.threshold}`)
+    for (const x of sigs) {
+      const k = x.owner.toLowerCase(), had = by.get(k)
+      if (had) had.n++
+      else by.set(k, { owner: x.owner, n: 1 })
+    }
+  }
   const signers = [...by].sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, x]) =>
     html`<span class=${k === me ? 'signer me' : 'signer'}>${tapAddr(x.owner, labels)}${x.n < rows.length ? html`<span class="muted small" data-tip=${`Signed ${x.n} of ${rows.length} transactions`}>${x.n}/${rows.length}</span>` : nothing}</span>`)
   return html`<div class="signed-by">
-    <div class="signed-head"><strong data-tip="Signatures this browser has for this batch">Signed by</strong>
-      ${signers.length ? html`<span class="signers" role="group" aria-label="Signed by" aria-live="polite">${signers}</span>` : pending ? nothing : html`<span class="muted">nobody yet</span>`}
+    <div class="signed-head"><strong data-tip="Each signature matches the exact transaction and a current owner of that Safe.">Signed by</strong>
+      <span class="muted signature-counts" aria-live="polite" data-tip="Valid signatures / threshold per Safe. Matching counts are shown once.">${[...counts].join(' · ')}</span>
+      ${signers.length ? html`<span class="signers" role="group" aria-label="Signed by" aria-live="polite">${signers}</span>` : nothing}
       ${pending ? html`<span class="small warn">Owner check pending · ${plural(pending, 'signature')}</span>` : nothing}
       <button class=${adding ? 'ghost tool on' : 'ghost tool'} aria-expanded=${adding} aria-label="Add signatures" data-tip="Add signatures sent to you: paste a link or a signature. Opening a signed link in this browser adds them too." @click=${addSignatures}>${icon('plus')}</button>
     </div>
@@ -3098,26 +3322,56 @@ function progressView() {
     <button class="ghost icon-btn" aria-label="Dismiss manual copy" @click=${() => { S.manualCopy = ''; update() }}>${icon('close')}</button></div><textarea readonly aria-label="Text to copy" .value=${S.manualCopy === 'link' ? signedUrl() : rawSignatureText(S.batch!, proofs(S.rows))} @focus=${(e: Event) => (e.target as HTMLTextAreaElement).select()} @copy=${() => { toSend(false); update() }}></textarea>` : nothing}`
 }
 
+/** The code is checked locally. The locked screen has no access to transaction details. */
+function pendingView(p: Pending) {
+  const submit = () => {
+    const input = document.querySelector<HTMLInputElement>('#batch-credential')
+    if (!input || S.pending !== p) return
+    const value = input.value.trim()
+    if (!value) return input.focus()
+    input.value = ''
+    void openBatch(p.fragment, p.from, value)
+  }
+  return html`<section class="card verify-batch">
+    <h1 tabindex="-1">Unlock private batch</h1>
+    <label>Access code
+      <input id="batch-credential" class="mono" type="password" autocomplete="off" spellcheck="false" autocapitalize="none"
+        aria-label="Access code" placeholder="ss1-…" maxlength="128" @keydown=${(e: KeyboardEvent) => { if (e.key === 'Enter') submit() }}>
+    </label>
+    ${p.error ? html`<div class="errors" role="alert">${p.error}</div>` : nothing}
+    <div class="row"><button class="primary" @click=${submit}>${icon('lock')}Unlock batch</button>
+      <button class="ghost" @click=${home}>Cancel</button></div>
+    ${errorList()}
+  </section>`
+}
+
 function batchView() {
+  if (S.pending) return pendingView(S.pending)
   if (S.loadError) return html`<section class="card invalid-batch">
     <h1 tabindex="-1">Cannot open batch</h1><div class="errors" role="alert">${S.loadError}</div>
     ${errorList()}<div class="row"><button class="primary" @click=${home}>New batch</button>
       <button @click=${() => chooseFile('batch')}>${icon('upload')}Import batch</button></div>
   </section>`
-  const b = S.batch!, mode = signingOf(b), app = mode === 'service'
-  const fingerprintTip = `Fingerprint of every transaction in this link${app ? '' : ', and how it collects approvals'}. Confirm it with whoever sent it.`
+  if (!S.batch) return html`<section class="card">${busyLine('Checking batch…')}</section>`
+  const b = S.batch, mode = signingOf(b), app = mode === 'service'
+  const url = mode === 'link' ? '' : `${base()}#${S.encoded}`
+  const fingerprintTip = 'Copy the full fingerprint of the transactions and approval method'
   const own = !fullySigned() || S.rows.filter(x => status(x).kind === 'ready').length >= 2
   return html`
   <section class="card batch">
     <div class="title-row">
-      <h1 tabindex="-1">${b.title || 'Signing batch'}</h1>
+      <h1 tabindex="-1">${titleFor(b.txs)}</h1>
       <button class="ghost text-btn" @click=${edit} ?disabled=${S.signing || S.executing || S.waiting}>${icon('edit')}Edit</button>
     </div>
     <div class="batch-meta">
-      <button class="fingerprint" aria-label=${`Copy fingerprint ${S.id}`} data-tip=${fingerprintTip} @click=${copyClick(S.id, fingerprintTip)}>${icon('fingerprint')}${S.id}</button>
+      <button class="fingerprint" aria-label=${`Copy fingerprint ${S.id}`} data-tip=${fingerprintTip} @click=${copyClick(batchKey(b), fingerprintTip)}>${icon('fingerprint')}${S.id}</button>
       <span class="method small">${how(mode)}${app ? SIGNING_TEXT[mode].label : SIGNING_TEXT[mode].status}${info(app ? SIGNING_TEXT[mode].about : SIGNING_TEXT[mode].signer)}</span>
-      ${mode === 'link' ? nothing : html`<button class="ghost text-btn batch-copy" @click=${copyClick(`${base()}#${S.encoded}`, 'Copy signing link')}>${icon('link')}Copy link</button>`}
+      ${S.privatePage ? accessTools(S.privatePage.access) : nothing}
+      ${!url ? nothing : url.length > MAX_MESSAGE
+        ? html`<button class="ghost text-btn batch-copy" data-tip=${LONG_TIP} @click=${() => saveFile(url, S.id)}>${icon('download')}Save as file</button>`
+        : html`<button class="ghost text-btn batch-copy" @click=${copyClick(url, 'Copy signing link')}>${icon('link')}Copy link</button>`}
     </div>
+    ${S.rejectedProofs ? html`<div class="errors" role="alert">Excluded signatures that don't match this transaction or its current owners.</div>` : nothing}
     ${reviewView(b.txs, b.labels)}
   </section>
 
@@ -3188,7 +3442,7 @@ async function tryUrl(url: string, init: RequestInit, wrong: (j: any) => string 
   try { new URL(url) } catch { return invalid }
   if (location.protocol === 'https:' && url.startsWith('http:') && !/^http:\/\/(localhost|127\.0\.0\.1)[:/]/.test(url)) return 'Use https:// (this page is https, so the browser blocks http://)'
   try {
-    const res = await fetch(url, { ...init, signal: AbortSignal.timeout(8000) })
+    const res = await fetch(url, { ...init, signal: AbortSignal.timeout(8000), credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error', cache: 'no-store' })
     return res.ok ? wrong(await res.json().catch(() => null)) : `It answered ${res.status}`
   } catch (e) { return (e as Error).name === 'TimeoutError' ? 'No answer in 8 seconds' : 'No answer: unreachable, or the browser blocked it (CORS)' }
 }
@@ -3468,7 +3722,7 @@ function view(): TemplateResult {
     <a class="brand" href=${location.pathname + location.search} @click=${home}><img src=${markUrl} width="34" height="34" alt="">Safe Sync</a>
     <span class="grow"></span>
     ${S.settingsOpen ? nothing : html`<button class="ghost icon-btn" aria-label="Settings" data-tip="Settings" @click=${openSettings}>${icon('settings')}</button>`}
-    ${walletButton()}
+    ${S.mode === 'batch' && !S.batch ? nothing : walletButton()}
   </div></header>
   ${S.walletError ? html`<div class="wallet-error" role="alert">${icon('alert')}<span class="grow">${S.walletError}</span>
     <button class="ghost icon-btn" aria-label="Dismiss wallet error" @click=${() => { S.walletError = ''; update() }}>${icon('close')}</button></div>` : nothing}
@@ -3484,7 +3738,11 @@ function route() {
   if (file && file === activeFile && S.mode === 'batch') return update()
   if (file && filePages.has(file)) return void openBatch(filePages.get(file)!)
   activeFile = undefined
-  if (S.mode === 'batch') { opened++; stop() } // whatever was running for the batch shown stops with it
+  if (S.mode === 'batch') {
+    opened++; stop()
+    S.privatePage = undefined; S.pending = null; S.batch = null; S.rows = []; S.showCode = false
+    S.encoded = ''; S.pasted = ''; S.manualCopy = ''; S.allowLookup = false
+  }
   if (h.startsWith('proposers')) return void openProposers(h)
   if (h) return void openBatch(h)
   S.mode = 'compose'; S.errors = file ? ['Drop your saved batch file on the page again to resume.'] : []
