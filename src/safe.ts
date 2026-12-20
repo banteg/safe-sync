@@ -12,7 +12,7 @@ import { call, estimateGas, getBalance, getBlock, getBlockNumber, getCode, getEn
 import { mainnet } from 'viem/chains'
 import { normalize } from 'viem/ens'
 import { CHAINS, type Chain } from './chains'
-import { compactBatches, readCompact } from './compact'
+import { compactBatches, isArrayFrame, readCompact } from './compact'
 import {
   checkCount, getData, hex, joinMultiSend, MAX_CALLS, MAX_TXS, putData, reader, sameBytes, spend, splitMultiSend, writer,
   type Inner, type Reader, type Room, type Writer,
@@ -1221,43 +1221,60 @@ async function checkedEncoding(batch: Batch, encoded: string) {
   return encoded
 }
 
-/** Only replace a usable v3 or incoming link with a strictly shorter, verified encoding.
- * A failed optional trial must never prevent sharing. */
-async function shorterCompact(b: Batch, length: number) {
+/** Keep the pre-array v4 winner too. It can still make a shorter complete URL
+ * if restoring row indices would cost more than the new layout saves. */
+function compressV4(batch: Batch) {
+  let compact: Uint8Array | undefined, array: Uint8Array | undefined
   try {
-    let best: Uint8Array | undefined
-    for (const bytes of compactBatches(b)) {
-      const streams = [compress(bytes, 9), deflateSync(bytes, { level: 9 })]
-      for (const stream of streams) if (!best || stream.length < best.length) best = stream
+    for (const bytes of compactBatches(batch)) {
+      const nested = isArrayFrame(bytes)
+      for (const stream of [compress(bytes, 9), deflateSync(bytes, { level: 9 })]) {
+        if (nested) {
+          if (!array || stream.length < array.length) array = stream
+        } else if (!compact || stream.length < compact.length) compact = stream
+      }
     }
-    if (best && Math.ceil(best.length * 4 / 3) < length) return await checkedEncoding(b, base64url(best))
-  } catch { /* Keep the previous encoding. */ }
+  } catch { /* Optional trials must never prevent sharing a valid v3 batch. */ }
+  return { compact: compact && base64url(compact), array: array && base64url(array) }
+}
+
+// A new layout only enters the competition if it beats the previous writer.
+// In particular, ties never require upgrading the recipient's app.
+function candidates(packed: string, { compact, array }: ReturnType<typeof compressV4>) {
+  const bodies = [packed]
+  if (compact && compact.length < packed.length) bodies.unshift(compact)
+  if (array && array.length < bodies[0].length) bodies.unshift(array)
+  return bodies
 }
 
 export async function encodeBatch(b: Batch, maxVersion: 3 | 4 = 4): Promise<string> {
   const { packed } = compressV3(b)
-  return maxVersion === 3 ? packed : await shorterCompact(b, packed.length) ?? packed
+  if (maxVersion === 3) return packed
+  for (const body of candidates(packed, compressV4(b))) {
+    if (body === packed || await checkedEncoding(b, body).catch(() => false)) return body
+  }
+  return packed
 }
 
-/** Longer bodies can qualify for shorter signatures. Keep the original, v3 winner and
- * prior baseline in ascending size order so the sharing code can compare complete URLs.
+/** Longer bodies can qualify for shorter signatures. Keep the original and
+ * previous winners in ascending size order so sharing compares complete URLs.
  * Only pass original for an already decoded, clean, unprotected binary batch. */
 export async function encodeReviewedBatch(batch: Batch, original?: string, messageLimit = 0) {
-  const alternates: string[] = []
-  if (original && !canOptimize(batch.txs)) return { encoded: original, alternates }
+  if (original && !canOptimize(batch.txs)) return { encoded: original, alternates: [] as string[] }
   try {
     const { packed, baseline } = compressV3(batch)
-    const prior = original && original.length <= packed.length ? original : packed
-    const encoded = await shorterCompact(batch, prior.length)
-      ?? (prior === original ? original : await checkedEncoding(batch, packed))
-    if (batch.signing === 'link' && encoded.length < messageLimit) {
-      const options = [original ?? '', packed]
-      if (Math.ceil(baseline.length * 4 / 3) < messageLimit) options.push(base64url(baseline))
-      for (const body of options.sort((a, b) => a.length - b.length)) {
-        if (body.length <= encoded.length || body.length >= messageLimit || body.length === alternates.at(-1)?.length) continue
-        if (body === original || await checkedEncoding(batch, body).catch(() => false)) alternates.push(body)
-      }
+    const options = candidates(packed, compressV4(batch))
+    if (original) options.unshift(original)
+    const limit = batch.signing === 'link' ? messageLimit : 0
+    if (Math.ceil(baseline.length * 4 / 3) < limit) options.push(base64url(baseline))
+    const checked: string[] = []
+    for (const body of options.sort((a, b) => a.length - b.length)) {
+      if (checked.length && body.length >= limit) break
+      if (body.length === checked.at(-1)?.length) continue
+      if (body === original || await checkedEncoding(batch, body).catch(() => false)) checked.push(body)
     }
+    if (!checked.length) throw new Error('The link does not match the reviewed transactions')
+    const [encoded, ...alternates] = checked
     return { encoded, alternates }
   } catch (e) {
     if (original) return { encoded: original, alternates: [] }

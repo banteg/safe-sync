@@ -3,7 +3,7 @@
 import { getAddress, hexToBytes, keccak256 } from 'viem'
 import {
   COMPACT_LIMIT as LIMIT, getData, hex, joinBytesArray, joinMultiSend, MAX_CALLS, MAX_PREFIX_WORDS,
-  paddedSize, putData, reader, sameBytes, spend, splitMultiSend, writer,
+  paddedSize, putData, reader, sameBytes, spend, splitBytesArray, splitMultiSend, writer,
   type Inner, type Reader, type Room, type Writer,
 } from './linkBytes'
 import { restoreOperands, separateOperands } from './operands'
@@ -12,6 +12,7 @@ import type { Batch, Tx } from './safe'
 const CHECK = 4
 const MODES = ['service', 'link', 'onchain'] as const
 const ROWS = 0, ARRAY = 4, COLUMNS = 8, DIFFERENCES = 24, OPERANDS = 64
+export const isArrayFrame = (frame: Uint8Array) => !!(frame[1] & ARRAY)
 // Permanent wire IDs, independent of the app's supported deployments or trust checks.
 // 0 is a literal address, 1 is the Safe. Never reorder or repurpose an ID.
 const TARGETS = [
@@ -105,7 +106,7 @@ function readArray(r: Reader, room: Room, layout: number) {
 // 4, 1xxxxxxx (layout and two mode bits), body, checksum. The high bit keeps the
 // v3 and v4 headers disjoint even if the version byte alone is changed.
 export function readCompact(bytes: Uint8Array): Batch {
-  const flags = bytes[1], mode = MODES[flags & 3], array = !!(flags & ARRAY), layout = flags & 0x78
+  const flags = bytes[1], mode = MODES[flags & 3], array = isArrayFrame(bytes), layout = flags & 0x78
   if (bytes[0] !== 4 || !(flags & 0x80)) throw new Error('Unsupported batch version')
   if (!mode) throw new Error('Unsupported signing mode')
   if (![ROWS, COLUMNS, DIFFERENCES, OPERANDS].includes(layout) || (array && layout === OPERANDS))
@@ -201,19 +202,37 @@ export function* compactBatches(b: Batch): Generator<Uint8Array> {
   const filtered = separateOperands(plain)
   if (filtered) yield* frame(OPERANDS, plain, filtered)
 
-  if (!calls || calls.length < 2) return
+  function* tables(head: Uint8Array, rows: Uint8Array[], flags: number) {
+    const width = rows[0].length
+    if (width < 2 || width * rows.length > LIMIT || rows.some(r => r.length !== width)) return
+    for (const layout of [COLUMNS, DIFFERENCES]) {
+      if (layout === DIFFERENCES) differences(rows)
+      const table = writer()
+      table.bytes(head)
+      putColumns(table, rows, width)
+      yield* frame(flags | layout, table.done())
+    }
+  }
+  if (!calls) {
+    const array = splitBytesArray(data)
+    if (!array) return
+    const a = writer()
+    a.bytes(prefix)
+    a.u8((array.prefix.length - 4) / 32)
+    a.bytes(array.prefix)
+    a.int(array.items.length)
+    const head = a.done()
+    for (const item of array.items) putData(a, item, false)
+    yield* frame(ARRAY, a.done())
+    // Differences are computed in place. Keep the original calldata intact.
+    yield* tables(head, array.items.map(item => item.slice()), ARRAY)
+    return
+  }
+  if (calls.length < 2) return
   // Word packing saves shared padding. Raw bytes can keep rows the same width
   // even when the number of leading zeros in each amount changes.
   for (const raw of [false, true]) {
     if (raw && !calls.some(c => c.data.length >= 36 && c.data.length % 32 === 4)) break
-    const rows = calls.map(c => row(c, raw)), width = rows[0].length
-    if (width * rows.length > LIMIT || rows.some(r => r.length !== width)) continue
-    for (const layout of [COLUMNS, DIFFERENCES]) {
-      if (layout === DIFFERENCES) differences(rows)
-      const table = writer()
-      table.bytes(prefix)
-      putColumns(table, rows, width)
-      yield* frame(layout, table.done())
-    }
+    yield* tables(prefix, calls.map(c => row(c, raw)), 0)
   }
 }

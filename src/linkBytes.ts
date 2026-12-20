@@ -139,3 +139,31 @@ export function joinBytesArray(prefix: Uint8Array, items: Uint8Array[]): Uint8Ar
   }
   return data
 }
+
+/** Match the layout itself, independent of selector or target. Accept only
+ * contiguous elements that re-encode exactly, including all padding. */
+export function splitBytesArray(data: Uint8Array) {
+  if (data.length > COMPACT_LIMIT || data.length < 196 || data.length % 32 !== 4) return
+  const view = new DataView(data.buffer, data.byteOffset, data.length)
+  const at = (i: number) => {
+    if (i + 32 > data.length || data.subarray(i, i + 30).some(Boolean)) return -1
+    return view.getUint16(i + 30)
+  }
+  for (let words = 0; words <= MAX_PREFIX_WORDS; words++) {
+    const prefix = data.subarray(0, 4 + 32 * words), start = prefix.length + 64
+    if (at(prefix.length) !== 32 * (words + 1)) continue
+    const count = at(prefix.length + 32)
+    if (count < 2 || count > MAX_CALLS || start + count * 64 > data.length) continue
+    const items: Uint8Array[] = []
+    let pos = start + 32 * count
+    for (let i = 0; i < count; i++) {
+      if (at(start + 32 * i) !== pos - start) break
+      const size = at(pos)
+      if (size < 0 || pos + 32 + size > data.length) break
+      items.push(data.subarray(pos + 32, pos + 32 + size))
+      pos += 32 + paddedSize(size)
+    }
+    if (items.length === count && pos === data.length && sameBytes(joinBytesArray(prefix, items), data))
+      return { prefix, items }
+  }
+}

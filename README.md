@@ -278,7 +278,9 @@ and without ABI padding and Safe address substitution. Both compressors are pinn
 in the HTML. Larger inputs keep the single-pass path and the normal link limits.
 
 For a single reviewed transaction under 64 KiB, `src/compact.ts` also tries v4. Equal-width
-MultiSend calls can share constant columns and store differences between calls. `src/operands.ts`
+MultiSend calls or ABI `bytes[]` elements can share constant columns and store differences between
+calls. For a final `bytes[]` after up to three fixed words, the encoder can omit offsets, lengths
+and padding if rebuilding them gives back the exact calldata. `src/operands.ts`
 reversibly groups possible bytecode operands, including literal values and false matches. This
 requires no contract code, ABI or lookup. A four-byte checksum catches accidental corruption.
 Before using a shorter encoding, the app decodes it and compares every transaction field, the
@@ -287,7 +289,7 @@ creation time, signing method and full batch key. Existing links from v1 through
 Near the message limit, restoring row numbers can cost more than compression saves. Plain links
 compare complete URLs. Before creating an access code, Safe Sync keeps the previous encoding if
 the shorter batch could produce a longer signed link on this host. Existing protected links keep
-their exact committed bytes. `bun test test/compact.test.ts test/compression.test.ts test/private.test.ts`
+their exact committed bytes. `bun test test/compact.test.ts test/arrays.test.ts test/compression.test.ts test/private.test.ts`
 checks fixed examples, byte limits, reversibility and the signing thresholds for switching formats.
 
 ## Host it
