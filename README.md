@@ -47,6 +47,9 @@ Swap, add or remove owners, set the threshold and choose how to collect approval
 Base was halfway through the rotation, BNB Chain had dropped a signer, Mantle had an extra owner,
 and Arbitrum required fewer signatures. Linea already matched, so the batch includes 13 transactions.
 
+Choose **Review** and check the RPC shown for each chain. The pencil opens that chain's RPC field
+in Settings. Confirm with **Simulate** to send the transaction data to those endpoints.
+
 Review groups identical calls and lists the simulation result and nonce for each Safe. Switch between
 **Decoded** and **Raw** or expand a row for its exact details. Use **Back** to make changes.
 These screenshots use local ABI fixtures for the sandbox contracts.
@@ -61,8 +64,12 @@ These screenshots use local ABI fixtures for the sandbox contracts.
 Choose **Copy signing link** to share the batch with other signers. To open the same batch yourself,
 choose **Propose now**, **Sign now** or **Approve now**, depending on the signature method.
 
-Each signer opens the link, selects the batch title (↓) to inspect the calls, connects a wallet
-and chooses **Sign 13**. The signing page shows a fixed batch. If you opened it from your own draft,
+Each signer opens the link and selects the batch title (↓) to inspect the calls. **Simulate** checks
+them from the Safe without connecting a wallet or sending the collected signatures. A predicted
+revert shows the reason when available and requires **Sign anyway** to proceed. An unavailable RPC
+or a pending earlier nonce leaves the outcome unknown. Results can change as the chain advances.
+
+Connect a wallet and choose **Sign 13**. The signing page shows a fixed batch. If you opened it from your own draft,
 use browser Back to return to Review.
 With **Safe API**, submitted proposals and signatures appear in Safe{Wallet}. Anyone with access to
 the [Safe Transaction Service](https://docs.safe.global/reference-sdk-api-kit/getpendingtransactions)
@@ -76,7 +83,8 @@ can look up pending proposals by Safe address. Use **Private via URL** to keep a
 ### 5. Execute, and every chain matches
 
 Once a Safe has enough signatures, anyone can choose **Execute** on its row or **Queue all executions**.
-The wallet confirms them one at a time and skips networks where the account lacks gas. Once every Safe
+Confirm the RPCs again to run the final simulation and gas estimate with the signatures.
+The wallet confirms executions one at a time. Safe Sync skips networks where the account lacks gas. Once every Safe
 has executed, the batch shows a green check and links to the executing transactions.
 
 Open the Safe again to confirm that all chains now share the same owners and threshold.
@@ -144,10 +152,14 @@ its nonce is current. Deleting a message cannot revoke a copy.
   approvals across reloads and lets you retry a dropped transaction.
 
 Both methods use the Safe's on-chain nonce without consulting the service queue. Coordinate nonces
-with other owners. Your configured RPCs see calldata during verification and simulation, and signatures
-when simulating or sending a signed execution. Use RPCs you trust. Safe reads and simulations skip
-off-chain gateways. Resolving an ENS name you enter while composing can use its resolver's gateway.
-Executed transactions are public.
+with other owners. Opening, unlocking or refreshing a signing link reads Safe state and contract code
+without sending the proposed calldata to an RPC. Before simulation or hash verification, Safe Sync
+shows the RPC host for each chain. Only the confirmed endpoints receive the transaction data.
+A successful preview also covers verification of the same transaction at the same endpoint on
+that page. Execution requires separate confirmation because it sends collected signatures too.
+
+Use RPCs you trust. Safe reads and simulations skip off-chain gateways. Resolving an ENS name you
+enter while composing can use its resolver's gateway. Executed transactions are public.
 
 ### How to check a signing link
 
@@ -165,7 +177,7 @@ select a call's checkmark to inspect its verified ABI and source. Open **Transac
 the calls for the hashes and full transaction data. For multiple transactions, expand a Safe's row
 to inspect that transaction. Before signing, approving or executing, the app checks the chain,
 Safe state and [transaction hash](https://docs.safe.global/reference-smart-account/transactions/getTransactionHash)
-again. The URL, encryption and other owners' signatures do not change this hash. A signature for changed
+even after a successful preview. The URL, encryption and other owners' signatures do not change this hash. A signature for changed
 calldata does not count. Each owner signs individual Safe transactions. These signatures do not bind
 the group of transactions together or enforce execution order across Safes.
 

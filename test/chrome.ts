@@ -58,13 +58,18 @@ export async function startChrome(path: string) {
       await until(button(label), `a "${label}" button`)
       await js(`${button(label)}.click()`)
     }
+    async function confirmRpc(label: string) {
+      const action = `document.querySelector('dialog.rpc-consent[open] .row button:last-child:enabled')`
+      await until(`${action}?.textContent.trim() === ${JSON.stringify(label)}`, `RPC confirmation for ${label}`, 5000)
+      await js(`${action}.click()`)
+    }
     /** Takes what was last copied, and clears it for the next copy. */
     async function copied(): Promise<string> {
       await until('window.__copied', 'something copied')
       return js('const t = window.__copied; window.__copied = undefined; return t')
     }
     const type = (selector: string, value: string) => js(`const el = document.querySelector(${JSON.stringify(selector)}); el.value = ${JSON.stringify(value)}; el.dispatchEvent(new Event('input'))`)
-    return { context: browserContextId, cdp, on, js, text, until, go, button, click, copied, type }
+    return { context: browserContextId, cdp, on, js, text, until, go, button, click, confirmRpc, copied, type }
   }
   return { page, stop: () => { ws.close(); proc.kill(); rmSync(profile, { recursive: true, force: true }) } }
 }

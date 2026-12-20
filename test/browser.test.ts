@@ -3,7 +3,7 @@
 // On the simple sandbox (a 2-of-2 Safe on three local chains, one made 3-of-3); the mock Safe service logs every request,
 // and the link and on-chain batches must send none. Needs anvil, and CHROME set to a Chrome or Chromium binary.
 import { afterAll, beforeAll, expect, test } from 'bun:test'
-import { createWalletClient, encodeFunctionData, getAddress, http, parseAbi, publicActions, type Address, type Hex } from 'viem'
+import { createWalletClient, encodeFunctionData, getAddress, http, parseAbi, publicActions, toFunctionSelector, type Address, type Hex } from 'viem'
 import { build } from '../scripts/build'
 import { createAccess, openLink, readAccess, sealLink } from '../src/private'
 import { batchId, batchKey, decodeBatch, encodeBatch, execData, normalizeSig, pack, packMultiSend, parseActions, prepareTarget, readSafe, safeTxHash, short, walletTypedData, type Batch, type Tx } from '../src/safe'
@@ -14,6 +14,8 @@ import { ACCOUNTS, SIMPLE_CHAIN_IDS, startSandbox, type Sandbox } from './sandbo
 type Account = (typeof ACCOUNTS)[number]
 const [A0, A1, , , A4, , EXECUTOR] = ACCOUNTS
 const [ONE, TWO, THREE] = SIMPLE_CHAIN_IDS
+const hashSelector = toFunctionSelector('getTransactionHash(address,uint256,bytes,uint8,uint256,uint256,uint256,address,address,uint256)')
+const simulateSelector = toFunctionSelector('simulateAndRevert(address,bytes)')
 const enabled = !!Bun.which('anvil') && !!process.env.CHROME && (await Bun.file(process.env.CHROME).exists())
 
 let sb: Sandbox, chrome: Awaited<ReturnType<typeof startChrome>>, server: ReturnType<typeof Bun.serve>, app: string
@@ -105,7 +107,7 @@ const counts = (p: Page, want: string[]) => p.until(`JSON.stringify([...document
 const signerCounts = (p: Page): Promise<string> => p.js("return document.querySelector('.checklist .signed-head .signature-counts')?.textContent")
 
 test.skipIf(!enabled)('draft links prefill Action, then Review makes only the requested owner swap for each chain', async () => {
-  const p = await chrome.page()
+  const p = await chrome.page(), requests = await observeRequests(p)
   sb.service.requests.length = 0
   const line = `swap ${A0.address} ${ACCOUNTS[2].address}`
   const unrelated = await holdRpc(p, sb.rpc[TWO])
@@ -119,6 +121,11 @@ test.skipIf(!enabled)('draft links prefill Action, then Review makes only the re
   await unrelated.release()
   await checkNoOverflow(p)
   await p.click('Review 2 Safes')
+  await p.click('Cancel')
+  await p.until(p.button('Review 2 Safes'), 'cancel returns to Action')
+  expect(requests.some(r => r.body.includes(hashSelector) || r.body.includes(simulateSelector))).toBe(false)
+  await p.click('Review 2 Safes')
+  await p.confirmRpc('Simulate')
   await p.until("document.querySelector('.share-review a')", 'the reviewed swap')
   const batch = await decodeBatch(await p.js("return document.querySelector('.share-review a').hash.slice(1)"))
   expect(batch.signing).toBe('link')
@@ -129,6 +136,7 @@ test.skipIf(!enabled)('draft links prefill Action, then Review makes only the re
   await p.until("document.querySelector('.payload textarea')", 'the editable draft again')
   await p.type('.payload textarea', 'threshold 2')
   await p.click('Review 2 Safes')
+  await p.confirmRpc('Simulate')
   await p.until("document.querySelector('.share-review a') && /1 already in sync/.test(document.body.innerText)", 'one completed change skipped')
   await p.click('← Back')
   await p.until("document.querySelector('.payload textarea')?.value === 'threshold 2'", 'edits kept after Back')
@@ -164,6 +172,7 @@ test.skipIf(!enabled)('fresh drafts and private links skip the Safe service and 
   expect(await method()).toBe('Private via URL')
   expect(await p.js("return JSON.parse(localStorage.getItem('safesync:draft'))")).toEqual({ signing: 'link' })
   await p.click('Review 1 Safe')
+  await p.confirmRpc('Simulate')
   await p.until("document.querySelector('.share-review a')", 'a private signing link')
   expect(await walletRequests()).toEqual([])
   const link = await p.js("return document.querySelector('.share-review a').href")
@@ -200,6 +209,7 @@ test.skipIf(!enabled)('service draft text pastes into the first address field an
   await p.cdp('Page.reload')
   await p.until(p.button('Review 1 Safe'), 'only the requested destination after reload')
   await p.click('Review 1 Safe')
+  await p.confirmRpc('Simulate')
   await p.until("document.querySelector('.share-review a')", 'the call built without entering an address or chain again')
   const batch = await decodeBatch(await p.js("return document.querySelector('.share-review a').hash.slice(1)"))
   expect(batch.txs).toEqual(await build3([TWO], line))
@@ -236,12 +246,14 @@ test.skipIf(!enabled)('a missing draft Safe and a failed preflight both prevent 
   await checkNoOverflow(p)
   await p.click('Exclude')
   await p.click('Review 1 Safe')
+  await p.confirmRpc('Simulate')
   await p.until("document.querySelector('.share-review a')", 'the remaining Safe explicitly selected')
   await p.click('← Back')
   await p.until(p.button('Review 1 Safe'), 'return to Action')
   // A4 is already on the third Safe, while this swap is valid on the first.
   await p.type('.payload textarea', `${app}#draft/${ONE},${THREE}:${sb.team}/swap%20${A0.address}%20${A4.address}/signing%20link`)
   await p.click('Review 2 Safes')
+  await p.confirmRpc('Simulate')
   await p.until("document.querySelector('.errors')?.innerText.includes('deselect')", 'a partial batch is blocked')
   expect(await p.text()).toContain('already an owner')
   expect(await p.js("return !!document.querySelector('.share-review')")).toBe(false)
@@ -250,6 +262,7 @@ test.skipIf(!enabled)('a missing draft Safe and a failed preflight both prevent 
   await p.js("document.querySelectorAll('.pick.network')[1].click()")
   await p.click('Continue with 1 Safe')
   await p.click('Review 1 Safe')
+  await p.confirmRpc('Simulate')
   await p.until("document.querySelector('.share-review a')", 'the chosen chain alone')
   const batch = await decodeBatch(await p.js("return document.querySelector('.share-review a').hash.slice(1)"))
   expect(batch.txs.map(t => t.chainId)).toEqual([ONE])
@@ -263,6 +276,7 @@ test.skipIf(!enabled)('signatures by link: composed without the service, signed 
   await proposer.click('Continue with 3 Safes')
   await proposer.until(`document.querySelector('.signing .seg.on')?.textContent.trim() === 'Private via URL'`, 'the approval method on Action')
   await proposer.click('Review 3 Safes')
+  await proposer.confirmRpc('Simulate')
   await proposer.until(`/3 ready to sign/.test(document.body.innerText) && !document.querySelector('main .spin')`, 'the review')
   expect(await proposer.js("return document.querySelector('#protect-link').checked")).toBe(false)
   expect(await proposer.text()).not.toMatch(/Anyone with|Link privacy options|Copy fingerprint|Copy access code/)
@@ -309,6 +323,7 @@ test.skipIf(!enabled)('signatures by link: composed without the service, signed 
     await connect(p, a)
     const entries = await p.js('return history.length')
     await p.click('Sign 3')
+    await p.confirmRpc('Sign')
     await p.until(`/Signed all 3/.test(document.body.innerText)`, 'three signatures')
     // Beside the result: what's known here, and that the page's address holds it, in place of the link opened.
     const text = await p.text()
@@ -392,6 +407,7 @@ test.skipIf(!enabled)('signatures by link: composed without the service, signed 
   // Only the two Safes at their threshold execute, by an account that owns neither.
   await connect(executor, EXECUTOR)
   await executor.click('Queue all executions')
+  await executor.confirmRpc('Execute')
   await executor.until(`/Executed 2 of 3/.test(document.body.innerText)`, 'two executions')
   expect((await readSafe(ONE, sb.team)).owners).toHaveLength(4)
   expect((await readSafe(THREE, sb.team)).nonce).toBe(batch.txs[2].nonce)
@@ -420,6 +436,7 @@ test.skipIf(!enabled)('approvals on-chain: per-chain counts from each Safe, noth
       return send(...args)
     }`)
   await p0.click('Approve 2')
+  await p0.confirmRpc('Approve')
   await p0.until(`/Approved all 2/.test(document.body.innerText) && /confirming/.test(document.body.innerText)`, 'two approvals sent')
   const approval = await p0.js('return window.approval')
   expect(await p0.js('return window.approvalFits')).toBe(true)
@@ -458,6 +475,7 @@ test.skipIf(!enabled)('approvals on-chain: per-chain counts from each Safe, noth
   await p1.until(p1.button('Execute'), 'the ready row\'s Execute')
   await anvil(TWO, 'evm_setAutomine', [false])
   await p1.click('Approve 1')
+  await p1.confirmRpc('Approve')
   await p1.until(`/confirming/.test(document.body.innerText)`, 'the approval sent')
   const sent: Hex = await p1.js(`return JSON.parse(localStorage.getItem('safesync:approving:${safeTxHash(txs[1])}'))[${JSON.stringify(A1.address.toLowerCase())}]`)
   await anvil(TWO, 'anvil_dropTransaction', [sent]); await anvil(TWO, 'evm_setAutomine', [true])
@@ -465,6 +483,7 @@ test.skipIf(!enabled)('approvals on-chain: per-chain counts from each Safe, noth
   await p1.click('It was dropped: approve again')
   await p1.js(`const c = document.querySelector('html > div input[type=checkbox]'); c.checked = true; c.dispatchEvent(new Event('change'))`)
   await p1.click('Approve 1')
+  await p1.confirmRpc('Approve')
   await p1.until(`/rejected in your wallet/.test(document.body.innerText) && document.querySelector('.ico.warn[aria-label="Rejected in your wallet"]')`, 'the rejection on its row')
   await p1.until(p1.button('Approve 1'), 'the row still to approve')
 
@@ -473,6 +492,7 @@ test.skipIf(!enabled)('approvals on-chain: per-chain counts from each Safe, noth
   await pe.go(link)
   await connect(pe, EXECUTOR)
   await pe.click('Queue all executions')
+  await pe.confirmRpc('Execute')
   await pe.until(`/Executed 1 of 2/.test(document.body.innerText)`, 'one execution')
   expect((await readSafe(ONE, sb.team)).threshold).toBe(3)
   expect((await readSafe(TWO, sb.team)).nonce).toBe(txs[1].nonce)
@@ -499,6 +519,7 @@ test.skipIf(!enabled)('an ordinary link with the same transactions as a link bat
   expect(await signerCounts(signedHere)).toBe('0 of 3 signed')
   expect(await signedHere.js(`return ${lit}`)).toEqual(['Sign'])
   await signedHere.click('Sign transaction')
+  await signedHere.confirmRpc('Sign')
   await signedHere.until(`document.querySelector('.flow-stages li:nth-child(2).done .step-label')?.innerText === 'Signed'`, 'a link signature')
   // Signed, the signature is nowhere but here: sharing the link is the step that stands out, and it is still owed when
   // the link is opened again. Copying the link is what settles it.
@@ -1215,6 +1236,7 @@ test.skipIf(!enabled)("composing: private ABI lookup waits for permission, each 
   await p.type(field, source)
   await p.until(`/from a Transaction Builder file/.test(document.body.innerText)`, 'the source read')
   await p.click('Review 3 Safes')
+  await p.confirmRpc('Simulate')
   // The private draft asks before looking up contracts. No wallet or Safe service is needed.
   const decoded = (mode: string) => p.until(`document.querySelector('.review-method b')?.textContent.trim() === ${JSON.stringify(mode)} && !document.querySelector('.signing .seg') && /3 ready to/.test(document.body.innerText)
     && document.querySelectorAll('.change').length === 1 && document.querySelectorAll('.change .verified').length === 1 && !/Decoding/.test(document.querySelector('.review-calls').innerText)`, `the call decoded, the same on every Safe (${mode})`)
@@ -1223,6 +1245,7 @@ test.skipIf(!enabled)("composing: private ABI lookup waits for permission, each 
     await p.until(`document.querySelector(${JSON.stringify(field)})?.value === ${JSON.stringify(source)}`, 'the same draft on Action')
     await p.click(mode)
     await p.click('Review 3 Safes')
+    await p.confirmRpc('Simulate')
     await decoded(mode)
   }
   await p.until(p.button('Decode with Sourcify'), 'the private lookup choice')
@@ -1334,6 +1357,7 @@ test.skipIf(!enabled)('a late source lookup cannot clear the review of a differe
   await p.click('Manage owners')
   await p.click('Private via URL')
   await p.click('Review 3 Safes')
+  await p.confirmRpc('Simulate')
   await p.until(`/[1-3] ready to sign/.test(document.querySelector('.summary')?.innerText) && !document.querySelector('.summary')?.innerText.includes('checking')`, 'the owner review')
   const summary = await p.js("return document.querySelector('.summary').innerText")
   await p.js('window.finishSource(); await new Promise(resolve => setTimeout(resolve, 0))')
@@ -1356,6 +1380,7 @@ test.skipIf(!enabled)('opening a draft that failed preflight still decodes its c
   await p.type('textarea[aria-label="Transaction to copy"]', JSON.stringify({ transactions: [{ to: sb.team, value: '0', data }] }))
   await p.until(`/from a Transaction Builder file/.test(document.body.innerText)`, 'the source read')
   await p.click('Review 3 Safes')
+  await p.confirmRpc('Simulate')
   await p.until(`/3 need attention/.test(document.body.innerText)`, 'all simulations failed')
   await p.js(`document.querySelector('button[aria-label^="Details for"]').click()`)
   await p.until(p.button('Decode with Sourcify'), 'the private lookup choice for a failed draft')
@@ -1394,6 +1419,7 @@ test.skipIf(!enabled)('equal participants: each address bar holds every signatur
     await connect(p, a)
     const before = await here(p)
     await p.click(`Sign ${n}`)
+    await p.confirmRpc('Sign')
     await p.until(`document.querySelector('.flow-stages li:nth-child(2).done') && /${n > 1 ? 'Signed all ' + n : 'Signed'}/.test(document.body.innerText) && location.href !== ${JSON.stringify(before)}`, 'signed, in the address bar')
   }
 
@@ -1423,6 +1449,8 @@ test.skipIf(!enabled)('equal participants: each address bar holds every signatur
     expect(await slow.text()).toContain('Owner check pending · 1 signature')
     await connect(slow, A1)
     await slow.click('Sign 1')
+    expect(await slow.js("return [...document.querySelectorAll('dialog bdi')].map(el => el.textContent)")).toEqual([new URL(sb.rpc[TWO]).host])
+    await slow.confirmRpc('Sign')
     await slow.until('location.href !== ' + JSON.stringify(aliceLink), 'the new signature in the address bar', 5000)
     await slow.js(`document.querySelectorAll('button').forEach(b => { if (b.textContent.trim() === 'Pause') b.click() })`)
     const combined = await copyLinkOf(slow)
@@ -1496,6 +1524,7 @@ test.skipIf(!enabled)('equal participants: each address bar holds every signatur
 
   // Executed: one check, nothing left to connect, sign or share, and each row names the transaction that executed it.
   await clean.click('Execute 2')
+  await clean.confirmRpc('Execute')
   await clean.until(`document.querySelector('.card.sticky .executed')?.innerText.trim() === 'Executed all 2'`, 'both executed')
   const finished = `return [document.querySelectorAll('.card.sticky button').length, [...document.querySelectorAll('table.list .tx-link')].map(e => e.dataset.tx)]`
   const [buttons, sent] = await clean.js(finished) as [number, Hex[]]
@@ -1656,6 +1685,7 @@ test.skipIf(!enabled)('a batch too long to paste travels as a file: saved with s
   expect(await signer.js(`return !!document.querySelector('button[aria-label="Copy link"]')`)).toBe(false)
   await connect(signer, A0)
   await signer.click('Sign transaction')
+  await signer.confirmRpc('Sign')
   await signer.until(`document.querySelector('.flow-stages li:nth-child(2).done .step-label')?.innerText === 'Signed'`, 'signed')
   expect(await signer.text()).toContain('Storage unavailable')
   await signer.js(`document.querySelector('button[aria-label="Settings"]').click()`)
@@ -1738,6 +1768,7 @@ test.skipIf(!enabled)('an old link passes on the same batch in short form and it
     expect(await editor.js("return JSON.parse(document.querySelector('.payload textarea').value).meta")).toEqual({ name: '', createdFromSafeAddress: sb.team })
   }
   await editor.click('Review 3 Safes')
+  await editor.confirmRpc('Simulate')
   await editor.until(`/3 ready to sign/.test(document.body.innerText) && !document.querySelector('main .spin')`, 'the review again')
   await editor.click('Copy signing link')
   const oneClick = await editor.copied()
@@ -2036,11 +2067,120 @@ const checkNoOverflow = async (p: Page, widths = [320, 390, 720, 1260]) => {
   for (const width of widths) {
     await p.cdp('Emulation.setDeviceMetricsOverride', { width, height: 780, deviceScaleFactor: 1, mobile: false })
     const over = await p.js(`await document.fonts.ready
-      return [...document.querySelectorAll('html, .verify-batch, .code-fallback, .review-method, .share-review, .review-card .footer, .review-calls, .batch-meta, .change, .call, .unknown-bytes, .review-calls .tap')]
+      return [...document.querySelectorAll('html, .rpc-consent, .rpc-list, .rpc-destination, .verify-batch, .code-fallback, .review-method, .share-review, .review-card .footer, .review-calls, .batch-meta, .change, .call, .unknown-bytes, .review-calls .tap')]
         .filter(el => el.scrollWidth > el.clientWidth + 1 && el.clientWidth > 0).map(el => [el.className || el.tagName, el.scrollWidth, el.clientWidth])`)
     expect({ width, over }).toEqual({ width, over: [] })
   }
 }
+
+const thresholdTx = async (id: number, n: bigint): Promise<Tx> => ({
+  ...await noop(id), data: encodeFunctionData({ abi: parseAbi(['function changeThreshold(uint256)']), functionName: 'changeThreshold', args: [n] }),
+})
+
+test.skipIf(!enabled)('RPC consent keeps a protected preview unsigned, pins the edited endpoint and preserves existing proofs', async () => {
+  const tx = await thresholdTx(TWO, 2n), b = signingFixture(tx), proof = await ownerProof(tx, A0)
+  const encoded = await encodeBatch(b), access = await createAccess(encoded)
+  const custom = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
+    const headers = { 'access-control-allow-origin': '*', 'access-control-allow-headers': 'content-type' }
+    if (req.method === 'OPTIONS') return new Response(null, { headers })
+    const result = await fetch(sb.rpc[tx.chainId], { method: 'POST', headers: { 'content-type': 'application/json' }, body: await req.text() })
+    return Response.json(await result.json(), { headers })
+  } })
+  const p = await chrome.page(), seen = await observeRequests(p)
+  const payloads = () => seen.filter(r => r.body.includes(tx.data.slice(2)))
+  try {
+    await p.go(`${app}#${await sealLink(access, encoded, encodeSigs(b, [proof]))}`)
+    await unlock(p, access.code)
+    await p.until(p.button('1 of 2 signed'), 'the original signature')
+    const initial = await here(p)
+    await p.click('Simulate')
+    expect(await p.js("return document.querySelector('dialog bdi').textContent")).toBe(new URL(sb.rpc[tx.chainId]).host)
+    await p.click('Cancel')
+    expect(payloads()).toEqual([])
+    await p.click('Simulate')
+    await p.click(`Edit Chain ${tx.chainId} RPC`)
+    expect(await p.js('return document.activeElement.id')).toBe(`rpc-${tx.chainId}`)
+    const endpoint = custom.url.href + 'private-path?key=example-credential'
+    await p.type(`#rpc-${tx.chainId}`, endpoint)
+    await p.click('Close settings')
+    await p.until("document.querySelector('dialog[open]')", 'the updated confirmation')
+    expect(await p.js("return document.querySelector('dialog bdi').textContent")).toBe(custom.url.host)
+    expect(await p.js("return document.querySelector('dialog').outerHTML")).not.toMatch(/private-path|example-credential/)
+    await checkNoOverflow(p)
+    expect(payloads()).toEqual([])
+    await p.confirmRpc('Simulate')
+    await p.until("document.querySelector('.simulate')?.textContent.includes('Simulated')", 'the unsigned preview')
+    expect(payloads().map(r => [r.url, r.method])).toEqual([[endpoint, 'eth_call'], [endpoint, 'eth_call']])
+    expect(seen.some(r => r.body.includes(proof.sig.slice(2)) || r.body.includes(access.code))).toBe(false)
+    expect(seen.some(r => r.method?.startsWith('eth_sign') || r.method === 'eth_estimateGas')).toBe(false)
+    expect(await here(p)).toBe(initial)
+    await connect(p, A1)
+    await p.click('Sign transaction')
+    await p.until(p.button('2 of 2 signed'), 'both original and new proof')
+    expect(payloads().filter(r => r.method === 'eth_call').map(r => r.url)).toEqual([endpoint, endpoint, endpoint])
+    await p.click('Execute')
+    expect(await p.js("return document.querySelector('dialog').innerText")).toContain('signatures')
+    await p.click('Cancel')
+    expect(seen.some(r => r.method === 'eth_estimateGas' || r.body.includes(proof.sig.slice(2)))).toBe(false)
+  } finally { custom.stop(true); await leave(p) }
+}, 30_000)
+
+test.skipIf(!enabled)('an unavailable RPC can be retried and a new endpoint needs fresh confirmation even on the same host', async () => {
+  const tx = await thresholdTx(TWO, 2n), p = await chrome.page(), requests = await observeRequests(p)
+  await p.go(app + '#' + await encodeBatch(signingFixture(tx)))
+  await connect(p, A0)
+  await p.until(p.button('Sign transaction'), 'the owner can sign')
+  const restore = await failRpc(p, sb.rpc[TWO])
+  try {
+    await p.click('Simulate')
+    await p.confirmRpc('Simulate')
+    await p.until("document.querySelector('.review-calls').innerText.includes('Simulation unavailable')", 'an unavailable RPC')
+    expect(await p.text()).not.toContain('Would revert')
+  } finally { await restore() }
+  await p.click('Simulate again')
+  await p.confirmRpc('Simulate')
+  await p.until("document.querySelector('.simulate')?.textContent.includes('Simulated')", 'a successful retry')
+  await p.click('Settings')
+  await p.type('#chain-search', String(TWO))
+  await p.js("document.querySelector('.chain-toggle').click()")
+  await p.type(`#rpc-${TWO}`, sb.rpc[TWO] + '?key=rotated')
+  await p.click('Close settings')
+  await p.until(p.button('Sign transaction'), 'the owner can sign after changing RPC')
+  expect(await p.js("return document.querySelector('.simulate').textContent.trim()")).toBe('Simulate')
+  await p.click('Sign transaction')
+  await p.click('Cancel')
+  expect(requests.some(r => r.url.includes('rotated') && r.body.includes(tx.data.slice(2)))).toBe(false)
+  expect(requests.some(r => r.method === 'eth_signTypedData_v4')).toBe(false)
+  await leave(p)
+}, 30_000)
+
+test.skipIf(!enabled)('multichain simulation distinguishes reverts from queued nonces and requires an explicit signing override', async () => {
+  const { threshold } = await readSafe(ONE, sb.team)
+  const txs = [await thresholdTx(ONE, 2n), await thresholdTx(TWO, 0n), await thresholdTx(THREE, 3n)]
+  txs[2].nonce++
+  const p = await chrome.page(), seen = await observeRequests(p)
+  await p.go(app + '#' + await encodeBatch({ ...signingFixture(txs[0]), txs }))
+  await counts(p, [`0/${threshold}`, '0/2', '0/3'])
+  await p.click('Simulate')
+  expect(await p.js("return [...document.querySelectorAll('dialog bdi')].map(el => el.textContent)"))
+    .toEqual(txs.map(t => new URL(sb.rpc[t.chainId]).host))
+  await checkNoOverflow(p)
+  await p.confirmRpc('Simulate')
+  await p.until("document.querySelector('.sticky .errors') && !document.querySelector('.simulate .spin')", 'a predicted revert')
+  expect(await p.js("return document.querySelector('.sticky .errors').innerText")).toContain('Would revert · GS202')
+  expect(await p.js("return document.querySelector('.simulate').textContent.trim()")).toBe('1/3 passed')
+  expect(await p.text()).toContain('Pending earlier transactions')
+  expect(seen.filter(r => r.url.startsWith(sb.rpc[THREE]) && r.body.includes(txs[2].data.slice(2)))).toHaveLength(1)
+  await connect(p, A0)
+  await p.click('Sign 3')
+  expect(await p.js("return document.querySelector('dialog .errors').textContent")).toContain('GS202')
+  await p.click('Cancel')
+  expect(seen.some(r => r.method === 'eth_signTypedData_v4')).toBe(false)
+  await p.click('Sign 3')
+  await p.confirmRpc('Sign anyway')
+  await counts(p, [`1/${threshold}`, '1/2', '1/3'])
+  await leave(p)
+}, 30_000)
 
 test.skipIf(!enabled)('a tiny gas balance stays visible on a custom chain and blocks submission', async () => {
   const tx = await noop(TWO), b = signingFixture(tx), p = await chrome.page()
@@ -2056,6 +2196,7 @@ test.skipIf(!enabled)('a tiny gas balance stays visible on a custom chain and bl
       return Response.json({ ...result, result: '0x7' })
     }`)
   await p.click('Execute')
+  await p.confirmRpc('Execute')
   await p.until("document.querySelector('.single-state .warn')?.textContent.includes('7 wei')", 'an exact balance in wei')
   expect(await p.js("return [...document.querySelectorAll('button:disabled')].some(b => b.textContent.trim() === 'Execute')")).toBe(true)
   expect(await p.js("return document.querySelector('.single-state').innerText")).not.toContain('Ready to execute')
@@ -2221,6 +2362,7 @@ test.skipIf(!enabled)('one click ignores supplied labels and drafts, and the wal
   await p.click('Batch details')
   await connect(p, A0)
   await p.click('Sign transaction')
+  await p.confirmRpc('Sign')
   await p.until("document.querySelector('.flow-stages li:nth-child(2).done .step-label')?.innerText === 'Signed'", 'one signature')
   const request = seen.filter(r => r.method === 'eth_signTypedData_v4')
   expect(request).toHaveLength(1)
@@ -2288,6 +2430,7 @@ test.skipIf(!enabled)('Build transaction refuses ambiguous or damaged imports an
   await p.until("document.querySelector('.payload .good')", 'the protected calls imported')
   expect(await p.js("return JSON.parse(document.querySelector('.payload textarea').value).transactions")).toEqual([{ to: tx.to, value: '0', data: tx.data }])
   await p.click('Review 3 Safes')
+  await p.confirmRpc('Simulate')
   await p.until(p.button('Copy access code'), 'a separately protected new draft')
   expect(await p.js("return document.querySelector('#protect-link').checked")).toBe(true)
   await p.click('Copy access code')
@@ -2346,7 +2489,7 @@ test.skipIf(!enabled)('encrypted files and URLs reveal no batch or requests befo
   for (const sensitive of secretData) expect(retained).not.toContain(sensitive)
   expect(requests.length).toBeGreaterThan(0)
   expect(requests.every(r => r.url.startsWith(sb.rpc[ONE]))).toBe(true)
-  expect(requests.some(r => r.body.includes(tx.data.slice(2)))).toBe(true)
+  expect(requests.some(r => r.body.includes(tx.data.slice(2)))).toBe(false)
   expect(requests.some(r => r.body.includes(access.code) || r.body.includes(proof.sig.slice(2)))).toBe(false)
   const next = await sealLink(wrong, encoded)
   await p.js(`location.hash = ${JSON.stringify(next)}`)
@@ -2409,12 +2552,11 @@ test.skipIf(!enabled)('a fresh on-chain hash mismatch stops signing before the w
   await p.go(`${app}#${await encodeBatch(b)}`)
   await connect(p, A0)
   await p.until(p.button('Sign transaction'), 'a checked row')
-  // An inconsistent RPC fixture answers the next getTransactionHash differently from the initial read.
-  const selector = encodeFunctionData({ abi: parseAbi(['function getTransactionHash(address,uint256,bytes,uint8,uint256,uint256,uint256,address,address,uint256)']),
-    functionName: 'getTransactionHash', args: [tx.to, 0n, '0x', 0, 0n, 0n, 0n, tx.safe, tx.safe, 0n] }).slice(0, 10)
+  // Only the confirmed read should send the transaction for verification.
+  expect(requests.some(r => r.body.includes(hashSelector))).toBe(false)
   let checked = 0
   p.on('Fetch.requestPaused', async ({ requestId, request }) => {
-    if (!request.postData?.includes(selector)) return p.cdp('Fetch.continueRequest', { requestId })
+    if (!request.postData?.includes(hashSelector)) return p.cdp('Fetch.continueRequest', { requestId })
     const { id } = JSON.parse(request.postData)
     checked++
     await p.cdp('Fetch.fulfillRequest', { requestId, responseCode: 200,
@@ -2423,6 +2565,7 @@ test.skipIf(!enabled)('a fresh on-chain hash mismatch stops signing before the w
   })
   await p.cdp('Fetch.enable', { patterns: [{ urlPattern: `${sb.rpc[ONE]}*` }] })
   await p.click('Sign transaction')
+  await p.confirmRpc('Sign')
   await p.until(`/Verification failed|Hash mismatch/.test(document.body.innerText) && !${p.button('Sign transaction')}`, 'the verification error')
   expect(checked).toBeGreaterThan(0)
   expect(requests.some(r => r.method === 'eth_signTypedData_v4' || r.method === 'eth_sendTransaction')).toBe(false)

@@ -34,6 +34,40 @@
 .batch .review-jump .icon, .verify-toggle[aria-expanded=true] { color: var(--accent); }
 .batch .review-jump:hover:enabled { color: var(--hover); background: transparent; }
 .card.review-calls { scroll-margin-top: 12px; }
+.card.review-calls .calls-title { gap: 4px 8px; }
+.calls-title .simulate { margin-right: auto; gap: 5px; }
+.simulate .icon { width: 14px; height: 14px; }
+@media (max-width: 680px) {
+  .card.review-calls .calls-title .text-btn:not(.simulate) { order: 1; }
+  .calls-title .simulate { padding-inline: 4px; }
+}
+@media (max-width: 360px) {
+  .card.review-calls .calls-title { column-gap: 4px; }
+  .calls-title .simulate { padding-inline: 0; }
+  .calls-title .segs.mini .seg { padding-inline: 6px; }
+}
+
+/* Only the destinations scroll in a large batch. Keep both choices in reach. */
+.rpc-consent {
+  width: min(420px, calc(100% - 24px)); max-height: calc(100dvh - 32px); padding: var(--pad);
+  color: var(--fg); background: var(--card); border: 1px solid var(--edge);
+  border-radius: var(--radius); box-shadow: var(--float);
+}
+.rpc-consent::backdrop { background: #060b1480; }
+.rpc-consent[open] { display: flex; flex-direction: column; gap: 12px; }
+.rpc-consent .row { justify-content: flex-end; }
+.rpc-list { overflow: auto; min-height: 46px; overscroll-behavior: contain; border-block: 1px solid var(--line); }
+.rpc-destination {
+  display: grid; grid-template-columns: auto minmax(0, auto) minmax(0, 1fr) auto;
+  align-items: center; gap: 8px; min-height: 44px; padding-block: 4px; overflow-wrap: anywhere;
+}
+.rpc-destination + .rpc-destination { border-top: 1px solid var(--line); }
+.rpc-destination bdi { text-align: right; color: var(--muted); font-size: 12.5px; }
+@media (max-width: 440px) {
+  .rpc-destination { grid-template-columns: auto 1fr auto; gap: 1px 8px; padding-block: 8px; }
+  .rpc-destination bdi { text-align: left; grid-column: 2; }
+  .rpc-destination button { grid-column: 3; grid-row: 1 / 3; }
+}
 .batch-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; }
 .verify-toggle { flex: none; padding: 0; }
 #batch-verification:not([hidden]) {

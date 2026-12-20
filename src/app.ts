@@ -13,8 +13,8 @@ import {
   allSteps, batchId, batchKey, chainName, chainOf, checkedSafe, client, config, decodeBatch, decodeLink, DEFAULT_DRAFT_SIGNING, delegateHash, delegateTypedData, describe, domainHash, encodeBatch, execData,
   executedAt, executionOutcome, type Executed, findSafe, isStale, linesFromTx, linesFromTxBuilder, messageHash, msg, normalizeSig, onchainHash, parseActions, parseDraft, parseDraftPath, parseProposersPath, pickNonce, prepareTarget,
   type ProposerChanges, proposersPath, readSafe, replacementNonce, resolveNames, revertData, revertReason, safeTxHash, settingsFrom, short, sigOwner, SIGNINGS, signingOf, totpNow, txBuilderFrom,
-  checkOperation, payloadKey, reviewBatch, reviewSafe, SENTINEL, UnsafeTransaction, validProposerLabel, walletTypedData, ZERO,
-  type Action, type Batch, type Found, type NonceChoice, type Prepared, type Queued, type Signing, type Step, type Target, type Tx,
+  checkOperation, payloadKey, reviewBatch, reviewSafe, SENTINEL, simulate, transactionClient, UnsafeTransaction, validProposerLabel, walletTypedData, ZERO,
+  type Action, type Batch, type Found, type NonceChoice, type Prepared, type Queued, type RpcClient, type Signing, type Sim, type Step, type Target, type Tx,
 } from './safe'
 import * as svc from './service'
 import {
@@ -29,6 +29,7 @@ type Sig = { owner: Address; sig: Hex; posted: boolean; uploading?: boolean }
 type Kind = 'loading' | 'collecting' | 'ready' | 'waiting' | 'executed' | 'blocked' | 'unknown'
 type Row = {
   tx: Tx; hash: Hex; sigs: Record<string, Sig>
+  preview?: { rpc: RpcClient; result?: Sim | 'queued' }
   privateRow?: { access: Access; index: number; saved: Map<string, Hex> }
   // How this row's approvals are collected, from the batch's link. 'onchain': sigs only ever holds what approvedHashes says.
   mode: Signing
@@ -50,6 +51,9 @@ type Row = {
   uploadError?: string // a signature or proposal made here that didn't reach the service
   loaded?: Promise<void>; posting?: Promise<void>
 }
+type RpcAction = 'review' | 'simulate' | 'sign' | 'approve' | 'propose' | 'execute'
+type RpcFor = (chainId: number) => RpcClient
+type Consent = { action: RpcAction; targets: Target[]; accept: (rpc: RpcFor) => void; warnings?: Row[] }
 type Wallet = { info: { name: string; icon: string; rdns: string }; provider: any }
 /** Where the wallet menu opens: under the header's button, under Connect in a signing link's progress card, or in a footer. */
 type WalletAt = 'header' | 'card' | 'footer'
@@ -84,7 +88,7 @@ type Edit = {
   check?: Promise<void>
 }
 // queue: other transactions queued at or after the on-chain nonce. same: this very transaction is one of them.
-type Prep = Prepared & { queue?: Queued[]; same?: boolean; checking?: boolean }
+type Prep = Prepared & { queue?: Queued[]; same?: boolean; checking?: boolean; rpc?: RpcClient }
 type Stage = 1 | 2 | 3 // Safe, Action, Review
 /** One Safe's proposers as its Safe service lists them; `list` stays shown while it's read again. */
 type ProposerRead = { list?: svc.Delegation[]; error?: string; reading?: boolean }
@@ -149,9 +153,10 @@ const S = {
   bar: 'ok' as 'ok' | 'behind', urlReady: false, urlLength: 0, merging: 0, mergeNote: '', mergeError: false, mergeAdded: 0,
   wallets: [] as Wallet[], provider: null as any, account: null as Address | null, menu: false as false | WalletAt,
   delegations: {} as Record<string, DelegationLookup>, // keyed "account:chainId"
-  signing: false, executing: false, waiting: false, current: null as Row | null, execQueue: [] as Row[], gas: {} as Record<string, Gas>, // gas keyed "account:safeTxHash"
+  signing: false, executing: false, waiting: false, current: null as Row | null, execQueue: new Map<Row, RpcClient>(), gas: {} as Record<string, Gas>, // gas keyed "account:safeTxHash"
   open: new Set<string>(), notice: '', manualCopy: '' as '' | CopyAction, copied: '' as '' | CopyAction | 'saved' | 'file',
   settings: settingsFrom(store.get('safesync:settings', {})), settingsOpen: !!history.state?.settings, settingsChanged: false, closing: false,
+  consent: null as Consent | null,
   edits: {} as Record<string, Edit>, chainQuery: '', customOnly: false, enterChainId: false, openChain: null as number | null, addingChain: null as number | null,
   // The proposers page: its Safes (from its link), and each one's proposers keyed "chainId:safe".
   pSafes: [] as Found[], pErrors: [] as string[], proposers: {} as Record<string, ProposerRead>,
@@ -194,6 +199,8 @@ const update = () => {
   queueMicrotask(() => {
     queued = false
     render(view(), document.body)
+    const dialog = document.querySelector<HTMLDialogElement>('.rpc-consent')
+    if (dialog && !dialog.open) dialog.showModal()
     if (addressMatches.length) syncAddressMatches()
     const next = S.settingsOpen ? 'settings' : S.mode === 'compose' ? String(S.stage) : S.mode
     const heading = document.querySelector<HTMLElement>('main h1')
@@ -338,7 +345,9 @@ document.addEventListener('keydown', e => {
 
 /** The user's overrides replace each chain's defaults from now on, and are kept in this browser. */
 function applySettings() {
+  const before = config.rpc
   config.rpc = { ...sandbox?.settings?.rpc, ...S.settings.rpc }
+  for (const r of S.rows) if (config.rpc[r.tx.chainId] !== before[r.tx.chainId]) r.preview = undefined
   svc.config.service = { ...sandbox?.settings?.service, ...S.settings.service }
   svc.config.apiKey = S.settings.apiKey.trim()
   store.set('safesync:settings', S.settings)
@@ -356,6 +365,7 @@ if (sandbox?.fast) svc.config.gapMs = 0
 let run = 0
 function edited() {
   run++
+  if (S.consent?.action === 'review') S.consent = null
   S.prepared = []; clearLink(); S.preparing = false; S.viewing = null; S.toggledCalls.clear()
   S.allowLookup = false
   saveDraft(); update()
@@ -547,7 +557,7 @@ function resume() {
   if (S.settingsOpen || S.mode !== 'compose' || S.looking.size) return
   if (S.stage > 1 && missingRequested()) { S.stage = 2; history.replaceState({ stage: 2 }, '', location.pathname + location.search); update() }
   else if (S.stage > 1 && !selected().length) { S.stage = 1; history.replaceState({ stage: 1 }, '', location.pathname + location.search); update() }
-  else if (S.stage === 3 && !S.prepared.length && !S.preparing) prepare()
+  else if (S.stage === 3 && !S.prepared.length && !S.preparing && !S.consent) requestRpc('review', selected(), prepare)
 }
 
 // ---------------------------------------------------------------- compose: replicate a transaction
@@ -854,7 +864,7 @@ function actionsFor(): { actions: Action[]; errors: string[] } {
   return { actions: [{ kind: 'sync', owners: t.owners, threshold: t.threshold, replace: t.replace }], errors }
 }
 
-async function prepare() {
+async function prepare(rpc: RpcFor) {
   const my = ++run
   const targets = selected().map(f => ({ chainId: f.chainId, safe: f.safe }))
   const a = actionsFor()
@@ -869,7 +879,7 @@ async function prepare() {
     S.names = names
     S.prepared = targets.map(x => ({ ...x, notes: [] }))
     update()
-    await Promise.all(targets.map((x, i) => prepareOne(x, i, my, a.actions, names)))
+    await Promise.all(targets.map((x, i) => prepareOne(x, i, my, a.actions, names, rpc(x.chainId))))
   } catch (e) { if (my === run) S.errors.push(msg(e)) }
   if (my === run) { S.preparing = false; update(); void buildLink() }
 }
@@ -878,22 +888,24 @@ async function prepare() {
  * Builds one Safe's transaction. What's already queued decides its nonce, so nothing queued is replaced unless chosen.
  * A link or on-chain batch doesn't ask the Safe service: it takes the Safe's on-chain nonce, and Review says so.
  */
-async function prepareOne(x: Target, i: number, my: number, actions: Action[], names: Record<string, Address>) {
+async function prepareOne(x: Target, i: number, my: number, actions: Action[], names: Record<string, Address>, rpc: RpcClient) {
   let queue: Queued[] = []
   const p: Prep = await prepareTarget(x, actions, names, S.d.signing !== 'service' ? undefined : async tx => {
     // A chain without a Safe service has no queue to read: the on-chain nonce it is.
     if (svc.serviceUrl(tx.chainId)) queue = await svc.queued(tx.chainId, tx.safe, tx.nonce).catch(e => { throw new Error(`Couldn't read the queue: ${msg(e)}`) })
     return pickNonce(tx, queue, S.d.nonces[keyOf(x)] ?? 'after').nonce
-  })
+  }, rpc)
   if (my !== run) return
+  p.rpc = rpc
   p.queue = queue; p.same = !!p.tx && queue.some(q => q.nonce === p.tx!.nonce && q.safeTxHash.toLowerCase() === p.hash)
   S.prepared[i] = p; updateProgress()
 }
 
 function retryPrepare(i: number) {
+  const rpc = S.prepared[i].rpc!
   const x = { chainId: S.prepared[i].chainId, safe: S.prepared[i].safe } // only the target: nothing from the failed try carries over
   S.prepared[i] = { ...x, notes: [] }; clearLink(); update()
-  void prepareOne(x, i, run, actionsFor().actions, S.names).then(buildLink)
+  void prepareOne(x, i, run, actionsFor().actions, S.names, rpc).then(buildLink)
 }
 
 /** Something other than this transaction is queued, so the proposer picks: go after it, or replace one of them. */
@@ -908,7 +920,7 @@ async function chooseNonce(p: Prep, choice: NonceChoice) {
   if (nonce === p.tx!.nonce) return update()
   const tx = { ...p.tx!, nonce }, hash = safeTxHash(tx)
   p.tx = tx; p.hash = hash; p.checking = true; clearLink(); update()
-  const onchain = await onchainHash(tx).catch(e => e)
+  const onchain = await onchainHash(tx, p.rpc!).catch(e => e)
   if (p.tx !== tx) return // chosen again meanwhile
   p.checking = false
   if (onchain !== hash) p.error = typeof onchain === 'string' ? `Hash mismatch: local ${hash}, on-chain ${onchain}` : `Couldn't check the hash: ${msg(onchain)}`
@@ -1114,6 +1126,7 @@ async function readSigningLink(fragment: string, access?: Access) {
 /** One-click batches open directly. Encrypted batches must authenticate before any transaction leaves this tab.
  * The creator still has the code for the exact link built here. A different link never inherits that unlock. */
 async function openBatch(fragment: string, from: 'link' | 'file' = 'link', credential?: string) {
+  S.consent = null
   const my = ++opened, url = location.href, current = () => my === opened && location.href === url
   stop()
   const previous = document.querySelector<HTMLInputElement>('#batch-credential')
@@ -1195,6 +1208,7 @@ async function loadRow(r: Row) {
     }
     const st = await reviewSafe(r.tx, r.hash)
     if (seq !== r.reads) return // a newer read of this row answers instead
+    if (r.preview?.result === 'queued' && st.nonce >= r.tx.nonce) r.preview = undefined
     r.fatal = undefined
     r.owners = st.owners; r.threshold = st.threshold; r.chainNonce = st.nonce; r.last = { owners: st.owners, threshold: st.threshold }
   } catch (e) {
@@ -1274,9 +1288,9 @@ async function readApprovals(r: Row) {
  * The Safe as it is right before a decision: its owners, threshold and nonce, and on-chain approvals where they count.
  * Without the service, a read that fails leaves nothing of the earlier one to act on.
  */
-async function fresh(r: Row) {
+async function fresh(r: Row, rpc: RpcClient) {
   try {
-    const st = await checkedSafe(r.tx, r.hash)
+    const st = await checkedSafe(r.tx, r.hash, rpc)
     r.owners = st.owners; r.threshold = st.threshold; r.chainNonce = st.nonce; r.last = { owners: st.owners, threshold: st.threshold }
     if (r.mode === 'onchain') await readApprovals(r)
   } catch (e) {
@@ -1798,6 +1812,7 @@ let unlisten = () => {}
 function use(provider: any, account: string) {
   unlisten()
   const changed = (a: string[]) => {
+    if (S.consent && S.consent.action !== 'simulate' && S.consent.action !== 'review') S.consent = null
     S.account = a[0] ? getAddress(a[0]) : null
     S.menu = false
     if (S.signing || S.executing || S.proposerRun) stop('Wallet account changed, so I stopped.')
@@ -1890,7 +1905,7 @@ const rejected = (e: any) => e?.code === 4001 || e?.cause?.code === 4001 || /rej
 
 // Each run gets an id; Pause bumps it, so an older run that wakes up after a pending request stops.
 let session = 0
-function stop(notice = '') { session++; S.signing = S.executing = false; S.execQueue = []; S.notice = notice; update() }
+function stop(notice = '') { session++; S.signing = S.executing = false; S.execQueue.clear(); S.notice = notice; update() }
 /** A run that stopped between its checks and the wallet: nothing more is asked. */
 class Stopped extends Error { constructor() { super('Stopped') } }
 /**
@@ -1911,12 +1926,26 @@ async function ask<T>(f: () => Promise<T>, ok: () => boolean = () => true): Prom
   try { return await f() } finally { S.waiting = false; update() }
 }
 
-async function signAll() {
+function requestSign() {
+  // Only the rows counted by the button. A slow chain that loads later needs a new decision.
+  const rows = S.rows.filter(r => canSign(r) || canPropose(r))
+  if (!rows.length || S.signing || S.executing || S.waiting || simulating()) return
+  const action = rows[0].mode === 'onchain' ? 'approve' : rows.every(canPropose) ? 'propose' : 'sign'
+  const start = (rpc: RpcFor) => action === 'approve' ? approveAll(rows, rpc) : signAll(rows, rpc)
+  // An explicit preview already authorized verification of these exact calls at the same endpoint.
+  if (rows.every(simulated)) {
+    const approved = new Map(rows.map(r => [r.tx.chainId, r.preview!.rpc]))
+    return void start(id => approved.get(id)!)
+  }
+  requestRpc(action, rows.map(r => r.tx), start, rows)
+}
+
+async function signAll(rows: Row[], rpc: RpcFor) {
   const { my, account, running } = startRun(), stopped = () => !running()
   S.signing = true; S.notice = ''; S.mergeNote = ''; S.mergeError = false; S.mergeAdded = 0; update() // what the last paste said is about the last paste
   // An owner signs; a proposer signs only to propose what nobody has proposed yet.
   const todo = (r: Row) => canSign(r) || canPropose(r)
-  for (const r of S.rows) {
+  for (const r of rows) {
     if (stopped()) break
     if (loadingRow(r)) { S.current = r; r.phase = 'waiting for this Safe to load'; update() }
     await r.loaded
@@ -1938,7 +1967,7 @@ async function signAll() {
       await ask(() => ensureChain(r.tx.chainId, running), running)
       if (stopped()) break
       r.phase = 'checking'; update()
-      await fresh(r)
+      await fresh(r, rpc(r.tx.chainId))
       if (stopped() || !todo(r)) continue
       await onChain(r.tx.chainId, running)
       if (r.mode === 'link') {
@@ -1974,10 +2003,10 @@ async function signAll() {
  * switching networks and again right before the wallet, so nothing approved, executed or no longer owned is sent, and
  * an approval already on its way isn't sent twice. A row that fails, or is rejected, says so and stays to do.
  */
-async function approveAll() {
+async function approveAll(rows: Row[], rpc: RpcFor) {
   const { my, account, running } = startRun(), stopped = () => !running(), owner = account.toLowerCase()
   S.signing = true; S.notice = ''; update()
-  for (const r of S.rows) {
+  for (const r of rows) {
     if (stopped()) break
     if (loadingRow(r)) { S.current = r; r.phase = 'waiting for this Safe to load'; update() }
     await r.loaded
@@ -1987,14 +2016,15 @@ async function approveAll() {
     S.current = r; r.error = undefined
     try {
       r.phase = 'checking'; update()
-      await fresh(r)
+      const c = rpc(r.tx.chainId)
+      await fresh(r, c)
       if (stopped() || !canSign(r)) continue
       r.phase = 'switching network'; update()
       await ask(() => ensureChain(r.tx.chainId, running), running)
       r.phase = 'checking'; update()
-      await fresh(r)
+      await fresh(r, c)
       if (stopped() || !canSign(r)) continue
-      const c = client(r.tx.chainId), data = approveData(r.hash)
+      const data = approveData(r.hash)
       const [gas, price] = await Promise.all([c.estimateGas({ account, to: r.tx.safe, data }), c.getGasPrice()])
       r.approveCost = gas * price
       // Sent meanwhile from another page of this batch: followed here instead of sent twice.
@@ -2022,8 +2052,7 @@ function done(my: number) {
 }
 
 /** What executing costs, against the wallet's balance: the estimate with a margin, at the chain's gas price. */
-async function gasCheck(r: Row, account: Address): Promise<Gas> {
-  const c = client(r.tx.chainId), data = execData(r.tx, validSigs(r), r.threshold!)
+async function gasCheck(r: Row, account: Address, c: RpcClient, data: Hex): Promise<Gas> {
   const [gas, price, have] = await Promise.all([
     c.estimateGas({ account, to: r.tx.safe, data }).catch(e => { if (/insufficient funds/i.test(msg(e))) return null; throw e }),
     c.getGasPrice(), c.getBalance({ address: account })])
@@ -2047,36 +2076,42 @@ function fullySigned() {
 
 /** Executions wait their turn: the wallet gets one at a time, each on its own network. */
 function queueExecutions(rows: Row[]) {
-  for (const r of rows) if (r !== S.current && !S.execQueue.includes(r)) S.execQueue.push(r)
-  S.notice = ''
-  if (!S.executing) runExecutions()
-  update()
+  requestRpc('execute', rows.map(r => r.tx), rpc => {
+    for (const r of rows) if (r !== S.current && executable(r)) S.execQueue.set(r, rpc(r.tx.chainId))
+    S.notice = ''
+    if (!S.executing) runExecutions()
+    update()
+  }, rows)
 }
 async function runExecutions() {
   const { my, account, running } = startRun(), stopped = () => !running()
   S.executing = true; update()
-  while (S.execQueue.length && !stopped()) {
-    const r = S.execQueue.shift()!
+  while (S.execQueue.size && !stopped()) {
+    const [r, c] = S.execQueue.entries().next().value!
+    S.execQueue.delete(r)
     if (status(r).kind !== 'ready') continue
     S.current = r
     try {
       // Only what the chain says now enables execution: the owners, threshold and nonce, and on-chain approvals.
       r.phase = 'checking'; update()
-      await fresh(r)
+      await fresh(r, c)
       if (stopped() || status(r).kind !== 'ready') continue
-      const c = client(r.tx.chainId), data = execData(r.tx, validSigs(r), r.threshold!)
+      const data = execData(r.tx, validSigs(r), r.threshold!)
       r.phase = 'simulating'; update()
-      try { await c.call({ account, to: r.tx.safe, data }) } catch (e) {
+      try {
+        const response = await c.call({ account, to: r.tx.safe, data })
+        if (response.data !== toHex(1n, { size: 32 })) throw new Error('The Safe did not report success')
+      } catch (e) {
         const d = revertData(e); throw new Error(`Execution would fail: ${d ? revertReason(d) : msg(e)}`)
       }
       // Checked again: an earlier execution on this chain may have spent the gas. Short, it stays out (its row says so).
       if (stopped()) break
-      const g = (S.gas[`${account}:${r.hash}`.toLowerCase()] = await gasCheck(r, account))
+      const g = (S.gas[`${account}:${r.hash}`.toLowerCase()] = await gasCheck(r, account, c, data))
       if (g.low) continue
       r.phase = 'switching network'; update()
       await ask(() => ensureChain(r.tx.chainId, running), running)
       if (stopped()) break
-      await fresh(r)
+      await fresh(r, c)
       if (stopped() || status(r).kind !== 'ready') continue
       if (execData(r.tx, validSigs(r), r.threshold!) !== data) throw new Error('Approvals changed. Review and execute again.')
       r.phase = 'confirm in your wallet'; update()
@@ -2541,6 +2576,77 @@ function mostCommon<T>(xs: T[]): T | undefined {
 /** The composer can fold long lists. Signers start with every call visible. */
 const CALLS_FOLD = 8, CALLS_SHOWN = 5
 
+// Preview the unsigned payload from the Safe's context. Execution separately checks the signed envelope.
+const simulating = () => S.rows.some(r => r.preview && !r.preview.result)
+const simulated = (r: Row) => r.preview?.result && r.preview.result !== 'queued' && r.preview.result.ok
+const previewable = (r: Row) => !r.fatal && !r.execHash && (r.chainNonce === undefined || r.chainNonce <= r.tx.nonce)
+function wouldRevert(r: Row) {
+  const s = r.preview?.result
+  return s && s !== 'queued' && !s.ok && s.definite && previewable(r)
+}
+function revertSummary(rows: Row[]) {
+  if (rows.length !== 1) return `${rows.length} transactions would revert`
+  const s = rows[0].preview?.result
+  const reason = s && s !== 'queued' && !s.ok && s.error !== 'reverted without reason' ? short(s.error, 96) : ''
+  return html`<span>Would revert${reason ? html` · <bdi>${reason}</bdi>` : nothing}</span>`
+}
+
+function simulateCalls() {
+  const rows = S.rows.filter(previewable)
+  requestRpc('simulate', rows.map(r => r.tx), rpc => {
+    const jobs = rows.map(r => {
+      const preview: NonNullable<Row['preview']> = { rpc: rpc(r.tx.chainId) }
+      r.preview = preview
+      return { r, preview }
+    })
+    // Limit concurrent Safe reads. Replacing a row, its RPC or its preview retires the old job.
+    async function worker() {
+      for (let job; (job = jobs.shift());) {
+        const { r, preview } = job
+        const current = () => onPage() && S.rows.includes(r) && r.preview === preview
+        if (!current()) continue
+        try {
+          const state = await checkedSafe(r.tx, r.hash, preview.rpc)
+          if (!current()) continue
+          if (state.nonce > r.tx.nonce) { r.preview = undefined; refreshRow(r); continue }
+          preview.result = state.nonce < r.tx.nonce ? 'queued' : await simulate(r.tx, preview.rpc)
+        } catch (e) {
+          if (!current()) continue
+          if (e instanceof UnsafeTransaction) failedCheck(r, e)
+          preview.result = { ok: false, definite: false, error: 'Simulation unavailable' }
+        }
+        if (current()) updateProgress()
+      }
+    }
+    for (let i = 0; i < Math.min(4, rows.length); i++) void worker()
+  })
+}
+
+function simulationAction() {
+  const rows = S.rows.filter(previewable)
+  if (!rows.length) return nothing
+  const busy = simulating()
+  const passed = rows.filter(simulated).length
+  const retry = rows.some(r => r.preview)
+  return html`<button class="ghost text-btn simulate" aria-haspopup="dialog"
+    aria-label=${retry && !busy ? 'Simulate again' : nothing}
+    ?disabled=${busy || S.signing || S.executing || S.waiting} @click=${simulateCalls}>
+    ${busy ? busyLine('Simulating') : passed === rows.length ? html`${icon('check')} Simulated`
+      : retry && rows.length > 1 ? html`${icon('refresh')} ${passed}/${rows.length} passed`
+      : html`${icon(retry ? 'refresh' : 'play')} Simulate`}
+  </button>`
+}
+
+function simulationNote(r: Row) {
+  const s = r.preview?.result
+  if (!s || !previewable(r)) return nothing
+  if (s === 'queued') return html`<div class="small muted">Pending earlier transactions</div>`
+  if (s.ok) return nothing
+  return html`<div class=${s.definite ? 'small bad wrap' : 'small warn'} role="status">
+    ${s.definite ? revertSummary([r]) : 'Simulation unavailable'}
+  </div>`
+}
+
 /**
  * Review the ordered calls together when their decoded fields match: one line a call, numbered, in one face. The contract
  * they're made on is said once, above them, when they share it. Each transaction also has its exact details.
@@ -2556,7 +2662,15 @@ function reviewView(txs: Tx[], labels: Record<string, string>, footer?: Template
   const source = inspected ? S.viewing : null
   const calls = guard([labelSource, S.mode, S.raw, narrow.matches, inspected, source, source?.state, source?.pick, ...S.toggledCalls, ...reviewed, ...checked],
     () => reviewContent(txs, labels, reviewed, new Set(checked)))
+  const view = (raw: boolean, label: string) => html`<button class=${S.raw === raw ? 'seg on' : 'seg'} aria-pressed=${S.raw === raw} @click=${() => { S.raw = raw; update() }}>${label}</button>`
   return html`<section class=${S.mode === 'batch' ? 'card review-calls' : 'review-calls'} aria-labelledby="calls-heading">
+    <div class="title-row calls-title">
+      <h2 id="calls-heading" tabindex="-1">${S.mode === 'batch' && narrow.matches ? 'Calls' : 'Contract calls'}</h2>
+      ${S.mode === 'batch' ? simulationAction() : nothing}
+      ${reviewed.some(r => r.deferred) ? lookupChoice() : nothing}
+      <span class="segs mini" role="group" aria-label="Show calls as">${view(false, 'Decoded')}${view(true, 'Raw')}</span>
+    </div>
+    ${S.mode === 'batch' && S.rows.length === 1 ? simulationNote(S.rows[0]) : nothing}
     ${calls}
     ${footer}
   </section>`
@@ -2577,7 +2691,6 @@ function reviewContent(txs: Tx[], labels: Record<string, string>, reviewed: Retu
     }
   }
   reviewColors().reserve(targets)
-  const view = (raw: boolean, label: string) => html`<button class=${S.raw === raw ? 'seg on' : 'seg'} aria-pressed=${S.raw === raw} @click=${() => { S.raw = raw; update() }}>${label}</button>`
   const safes = new Set(txs.map(tx => tx.safe))
   const repeated = new Set(txs.map(keyOf)).size < txs.length
   const groupViews = [...groups.values()].map((g, gi) => {
@@ -2605,11 +2718,6 @@ function reviewContent(txs: Tx[], labels: Record<string, string>, reviewed: Retu
     </div>`
   })
   return html`
-    <div class="title-row">
-      <h2 id="calls-heading" tabindex="-1">Contract calls</h2>
-      ${reviewed.some(r => r.deferred) ? lookupChoice() : nothing}
-      <span class="segs mini" role="group" aria-label="Show calls as">${view(false, 'Decoded')}${view(true, 'Raw')}</span>
-    </div>
     <div class="call-sources small muted">
       <span>From ${safes.size === 1 ? 'Safe' : 'Safes'}</span>
       <div>${[...safes].map(a => tapAddr(a, {}))}</div>
@@ -3469,10 +3577,10 @@ function readyCell(r: Row, st: ReturnType<typeof status>, own: boolean, single: 
   const n = validSigs(r).length, t = r.threshold!
   const count = single ? html`<span class="good">Ready to execute</span>`
     : sigCount(r, { ...st, text: `${n}/${t}`, detail: `${n} of ${t} ${r.mode === 'onchain' ? 'approvals on-chain' : 'signatures'}: ready to execute` })
-  if (S.execQueue.includes(r)) return html`${count} <i class="small muted">queued</i>`
+  if (S.execQueue.has(r)) return html`${count} <i class="small muted">queued</i>`
   if (!S.account) return count
   const g = gasOf(r), chain = r.tx.chainId
-  return html`${single && g.low ? nothing : count}${own ? html` <button class="exec" ?disabled=${g.low || S.signing}
+  return html`${single && g.low ? nothing : count}${own ? html` <button class="exec" ?disabled=${g.low || S.signing || simulating()}
     @click=${(e: Event) => { e.stopPropagation(); queueExecutions([r]) }}>Execute</button>` : nothing}${g.low ? html`<div class="small warn wrap"
     tabindex=${g.need !== undefined ? 0 : nothing} data-tip=${g.need !== undefined ? `Needs about ${gasAmount(g.need, chain)} for gas` : nothing}>Low gas${g.have === undefined ? '' : ` · ${gasAmount(g.have, chain)}`}</div>` : nothing}`
 }
@@ -3631,9 +3739,9 @@ function progressView() {
   const waitText = reading ? `Reading ${read} of ${S.rows.length} Safes` : lookingUp ? 'Checking proposer access…' : ''
   // Nothing found for you yet, and still reading: too early to say there's nothing, so the card shows the reading line alone.
   const undecided = !yours.length && !!waitText
-  const queueable = S.rows.filter(r => executable(r) && r !== S.current && !S.execQueue.includes(r))
+  const queueable = S.rows.filter(r => executable(r) && r !== S.current && !S.execQueue.has(r))
   const executed = S.rows.filter(r => status(r).kind === 'executed').length
-  const busy = S.signing || S.executing || S.waiting
+  const busy = S.signing || S.executing || S.waiting || simulating()
   const pending = (r: Row) => (r.svc === 'ok' ? unshared(r) : [])
   const uploading = S.rows.reduce((n, r) => n + pending(r).filter(x => x.uploading).length, 0) + S.rows.filter(r => r.proposing).length
   const notUploaded = S.rows.reduce((n, r) => n + pending(r).filter(x => !x.uploading).length, 0)
@@ -3668,7 +3776,7 @@ function progressView() {
     sign: !S.account ? 'todo' : yours.length && !remaining ? 'done' : 'now',
     share: !yours.length || remaining ? 'todo' : owed() ? 'now' : 'done',
     signing: S.signing ? html`<button @click=${() => stop()}>Pause</button>`
-      : html`<button class="glint" aria-label=${singleSign ? 'Sign transaction' : nothing} @click=${signAll} ?disabled=${busy || undecided}>
+      : html`<button class="glint" aria-label=${singleSign ? 'Sign transaction' : nothing} @click=${requestSign} ?disabled=${busy || undecided}>
         ${icon('signature')}${S.waiting ? 'Waiting for wallet…' : singleSign || undecided ? 'Sign' : action}</button>`,
     under: !S.account ? nothing : S.signing ? html`<b>${working} ${Math.min(done + 1, yours.length)} of ${yours.length}</b>${bar}${signingNow}`
       : !remaining && done > 1 ? html`<span class="small muted" role="status">${finished}</span>`
@@ -3693,7 +3801,7 @@ function progressView() {
       ${signingNow}`
     : remaining ? html`<div class="row">
         <strong class="grow" role="status">You ${progress}</strong>
-        <button class="glint" @click=${onchain ? approveAll : signAll} ?disabled=${busy}>${icon('signature')}${S.waiting ? 'Waiting for wallet…' : action}</button>
+        <button class="glint" @click=${requestSign} ?disabled=${busy}>${icon('signature')}${S.waiting ? 'Waiting for wallet…' : action}</button>
       </div>${bar}`
     : yours.length ? html`<div class="row">
         <span class="done-msg grow">✓ ${finished}${(uploading && !notUploaded) || confirming ? html` <span class="muted small">${confirming ? 'confirming…' : 'uploading…'}</span>` : nothing}</span>
@@ -3709,14 +3817,16 @@ function progressView() {
       ${waitText ? busyLine(waitText) : nothing}
       ${executed ? html`<span class="muted">Executed ${executed} of ${S.rows.length}</span>` : nothing}
     </div>
-    ${offerQueue ? html`<button @click=${() => queueExecutions(queueable)}>Queue all executions</button>` : nothing}
+    ${offerQueue ? html`<button ?disabled=${simulating()} @click=${() => queueExecutions(queueable)}>Queue all executions</button>` : nothing}
     ${S.executing && !exec ? html`<button @click=${() => stop()}>Stop</button>` : nothing}
   </div>` : nothing}
   ${progressNotes(mode)}`
 }
 
 function progressNotes(mode: Signing) {
-  return html`${!storageOk ? html`<div class="notice">This browser can't save signatures</div>` : nothing}
+  const failed = S.rows.filter(wouldRevert)
+  return html`${failed.length ? html`<div class="errors" role="alert">${revertSummary(failed)}</div>` : nothing}
+  ${!storageOk ? html`<div class="notice">This browser can't save signatures</div>` : nothing}
   ${S.notice ? html`<div class="notice" role="status">${S.notice}</div>` : nothing}
   ${S.manualCopy === 'export' || mode === 'link' && (S.manualCopy === 'link' || S.manualCopy === 'signature') ? html`<div class="row small"><span class="grow">Clipboard unavailable. Select and copy the text below.</span>
     <button class="ghost icon-btn" aria-label="Dismiss manual copy" @click=${() => { S.manualCopy = ''; update() }}>${icon('close')}</button></div><textarea readonly class="manual-copy" aria-label="Text to copy" .value=${copyValue(S.manualCopy)} @focus=${(e: Event) => (e.target as HTMLTextAreaElement).select()} @copy=${() => { if (mode === 'link') toSend(false); update() }}></textarea>` : nothing}`
@@ -3900,11 +4010,83 @@ function signingRecord(r: Row, b: Batch, own: boolean, compact: boolean) {
     <td>${network}</td>
     <td class="safe-cell">${safe}</td>
     <td class="nonce-cell" @click=${(e: Event) => e.stopPropagation()}>${nonce}</td>
-    <td class="grow-cell">${state}</td>
+    <td class="grow-cell">${state}${multiple ? simulationNote(r) : nothing}</td>
     <td class="row-actions">${reread}${multiple ? disclose(!!r.open, `Details for ${chainName(r.tx.chainId)}`, toggle) : nothing}</td>
   </tr>
   ${multiple && r.open ? html`<tr class="details"><td colspan="6">${details}</td></tr>` : nothing}`
   return { row, footer }
+}
+
+// ---------------------------------------------------------------- transaction data consent
+
+function requestRpc(action: RpcAction, targets: Target[], accept: Consent['accept'], warnings?: Row[]) {
+  if (!targets.length || S.consent) return
+  S.consent = { action, targets, accept, warnings }
+  update()
+}
+
+function cancelConsent() {
+  const review = S.consent?.action === 'review'
+  S.consent = null
+  document.querySelector<HTMLDialogElement>('.rpc-consent')?.close()
+  if (review) goTo(2)
+  update()
+}
+
+function editRpc(id: number) {
+  // Keep the pending action, but rebuild its list of destinations on return.
+  document.querySelector<HTMLDialogElement>('.rpc-consent')?.close()
+  openSettings()
+  S.openChain = id
+  if (!networks().includes(id)) S.addingChain = id
+  focusAfterRender(`#rpc-${id}`)
+}
+
+function rpcDialog(prompt: Consent) {
+  const { action, targets } = prompt
+  const review = action === 'review', preview = review || action === 'simulate'
+  const endpoints = [...new Set(targets.map(t => t.chainId))].map(id => {
+    const url = chainOf(id)?.rpcs[0]
+    // A URL can contain API keys. Only expose the hostname and non-default port.
+    try { if (url) return { id, url, host: new URL(url).host } } catch { /* edit in Settings */ }
+    return { id, url: '', host: '' }
+  })
+  const verb = { review: 'Simulate', simulate: 'Simulate', sign: 'Sign', approve: 'Approve', propose: 'Propose', execute: 'Execute' }[action]
+  const dest = endpoints.length === 1 ? 'this RPC' : 'these RPCs'
+  const warning = prompt.warnings?.filter(wouldRevert) ?? []
+  const description = action === 'execute' ? `Simulation sends transaction data and signatures to ${dest} before wallet confirmation.`
+    : `${preview ? 'Simulation and verification send' : 'Verification sends'} transaction data to ${dest} without Safe signatures.`
+  const title = review ? `Review ${plural(targets.length, 'Safe')}` : `${verb} ${targets.length === 1 ? 'transaction' : plural(targets.length, 'transaction')}`
+  const blocked = !endpoints.length || endpoints.some(e => !e.host) || (review && S.looking.size > 0)
+  const confirm = () => {
+    if (blocked || S.consent !== prompt || S.settingsOpen || (!review && !onPage())) return
+    if (endpoints.some(e => e.url !== chainOf(e.id)?.rpcs[0])) return update()
+    const clients = new Map(endpoints.map(e => [e.id, transactionClient(e.id, e.url)]))
+    S.consent = null
+    document.querySelector<HTMLDialogElement>('.rpc-consent')?.close()
+    prompt.accept(id => {
+      const rpc = clients.get(id)
+      if (!rpc) throw new Error('RPC not confirmed')
+      return rpc
+    })
+    update()
+  }
+  return html`<dialog class="rpc-consent" aria-labelledby="rpc-title" aria-describedby="rpc-note" @cancel=${cancelConsent}>
+    <h2 id="rpc-title">${title}?</h2>
+    <p id="rpc-note" class="muted">${description}</p>
+    ${warning.length ? html`<div class="errors" role="alert">${revertSummary(warning)}</div>` : nothing}
+    <div class="rpc-list">${endpoints.map(({ id, host }) => html`<div class="rpc-destination">
+      ${logo(id)}<span>${networkName(id)}</span><bdi class="mono">${host || 'Not set'}</bdi>
+      <button class="ghost icon-btn" aria-label=${`Edit ${networkName(id)} RPC`} @click=${() => editRpc(id)}>${icon('edit')}</button>
+    </div>`)}
+    </div>
+    <div class="row">
+      <button class="ghost" autofocus @click=${cancelConsent}>Cancel</button>
+      <button class=${warning.length ? 'bad-btn' : 'primary'} ?disabled=${blocked} @click=${confirm}>
+        ${warning.length ? `${verb} anyway` : verb}
+      </button>
+    </div>
+  </dialog>`
 }
 
 // ---------------------------------------------------------------- settings & shell
@@ -4215,6 +4397,7 @@ function view(): TemplateResult {
   <main class=${wide ? 'wide' : welcome ? 'start' : ''} ?inert=${headerMenuOpen}>
     ${S.settingsOpen ? settingsView() : S.mode === 'batch' ? batchView() : S.mode === 'proposers' ? html`${stageBar(2, true)}${proposersView(proposal)}` : composeView()}
   </main>
+  ${S.consent && !S.settingsOpen ? rpcDialog(S.consent) : nothing}
   <span class="sr-only" role="status">${S.copied === 'batch' || S.copied === 'proposers' ? 'Link copied' : S.copied === 'code' ? 'Access code copied' : S.copied === 'export' ? 'Signatures copied' : ''}</span>
   ${S.dropping ? html`<div class="drop-over" aria-hidden="true"><span>${icon('upload')}${inBuilder() ? 'Drop JSON or a batch file' : 'Drop to open'}</span></div>` : nothing}`
 }
@@ -4223,6 +4406,7 @@ function route() {
   const h = location.hash.slice(1)
   const file = !h && typeof history.state?.file === 'string' ? history.state.file : undefined
   if (file && file === activeFile && S.mode === 'batch') return update()
+  if (h || history.state?.stage !== 3 || S.consent?.action !== 'review') S.consent = null
   if (file && filePages.has(file)) return void openBatch(filePages.get(file)!)
   activeFile = undefined
   if (S.mode === 'batch') {

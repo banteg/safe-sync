@@ -69,7 +69,7 @@ const server = Bun.serve({
 })
 const app = server.url.toString()
 const chrome = await startChrome(process.env.CHROME ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')
-const { cdp, js, go, until, click, copied } = await chrome.page()
+const { cdp, js, go, until, click, confirmRpc, copied } = await chrome.page()
 const width = 936
 const as = (a: Address) => js(`const s = document.querySelector('html > div select'); s.value = ${JSON.stringify(a)}; s.dispatchEvent(new Event('change'))`)
 
@@ -120,6 +120,7 @@ try {
 
   // 3. What each Safe needs to get there.
   await click('Review 14 Safes')
+  await confirmRpc('Simulate')
   await until(`/ready to sign/.test(document.querySelector('main').innerText) && !document.querySelector('main .spin')`, 'the review')
   await until(`document.querySelector('.change .verified') && !document.querySelector('.undecoded, .busy')`, 'the local ABI responses')
   await shot('3-review', 'main')
@@ -143,6 +144,7 @@ try {
   await go(link)
   await until(`[...document.querySelectorAll('button')].some(b => b.textContent.trim() === 'Queue all executions' && !b.disabled)`, 'Queue all executions')
   await click('Queue all executions')
+  await confirmRpc('Execute')
   await until(`document.querySelector('.executed b')?.innerText === 'Executed all ${txs.length}'`, 'every execution')
 
   // 5. Afterwards: the same Safe, the same owners everywhere.

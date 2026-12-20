@@ -24,7 +24,7 @@ https://safe-sync.wavey.info/#draft/1:0x1111111111111111111111111111111111111111
 
 ## Review and submission
 
-Opening a draft or pasting it into **Safe address** or **Payload** replaces the working draft and opens **Action**. The person checks the targets, calls and signing method, then chooses **Review**. Safe Sync checks the hash against the Safe and attempts simulation. **Copy signing link** shares the unsigned batch without a wallet.
+Opening a draft or pasting it into **Safe address** or **Payload** replaces the working draft and opens **Action**. The person checks the targets, calls and signing method, then chooses **Review**. They check the RPC for each chain, use the pencil to edit it if needed and choose **Simulate** to share the transaction data with those RPCs. Safe Sync checks the hash against the Safe and attempts simulation. **Copy signing link** shares the unsigned batch without a wallet.
 
 Private links use the on-chain nonce and skip the Safe service, including its queue. Never query the service for a private draft. Anyone with the link can read it unless the reviewer chooses **Require code** for the signing link. Keep credentials and signatures out of drafts. Report only checks you performed and flag failures. Keep every requested target unless the person agrees to remove it.
 
