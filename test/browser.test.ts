@@ -1275,6 +1275,12 @@ test.skipIf(!enabled)('a batch too long to paste travels as a file: saved with s
   expect(await signer.js(`return document.querySelectorAll('input[type=file]').length`)).toBe(0)
   await dropFile(signer, 'by-hand.txt', `Please sign:\n${url}\n`)
   await opened(signer, '0/2')
+  await signer.until("document.querySelector('.unknown-bytes')", 'the full call data')
+  expect(await signer.js(`
+    const bytes = document.querySelector('.unknown-bytes')
+    bytes.focus()
+    return bytes.scrollHeight > bytes.clientHeight && bytes.tabIndex === 0 && document.activeElement === bytes
+  `)).toBe(true)
   expect(await here(signer)).toBe(app) // too long for this address bar, still saved in full
   expect(await signer.js(`return !!document.querySelector('button[aria-label="Copy link"]')`)).toBe(false)
   await connect(signer, A0)

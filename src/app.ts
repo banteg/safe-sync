@@ -2188,7 +2188,7 @@ function sourceView(v: Viewing) {
     <div class="row small">${files.length > 1 ? html`<select aria-label="Source file" @change=${(e: any) => { v.pick = Number(e.target.value); update() }}>
       ${files.map((x, i) => html`<option value=${i} .selected=${i === v.pick}>${x.name}</option>`)}</select>` : html`<span class="mono">${f.name}</span>`}
       <span class="grow muted">${plural(files.length, 'file')}</span>${repo}</div>
-    <pre class="mono">${cut ? f.content.slice(0, MAX_SHOWN) : f.content}</pre>
+    <pre class="mono" tabindex="0" role="group" aria-label="Contract source code">${cut ? f.content.slice(0, MAX_SHOWN) : f.content}</pre>
     ${cut ? html`<div class="small muted">The first ${MAX_SHOWN.toLocaleString('en-US')} characters: the whole file is on ${repo}.</div>` : nothing}
   </div>`
 }
@@ -2232,7 +2232,8 @@ function argView(p: AbiParameter, v: unknown, c: ArgCtx): unknown {
     return c.full ? html`<span class="addr"><span class="mono wrap">${fullAddress(s)}</span>${copyButton(s)}</span>${c.labels[s.toLowerCase()] ? html` <span class="label">(${c.labels[s.toLowerCase()]})</span>` : nothing}` : tapAddr(s, c.labels, true)
   }
   if (p.type === 'string') return html`<bdi class="mono wrap">${JSON.stringify(s).replace(/[\p{Cf}\p{Zl}\p{Zp}]/gu, c => `\\u{${c.codePointAt(0)!.toString(16)}}`)}</bdi>`
-  if (p.type.startsWith('bytes') && s.length > 66 && !c.full) return html`<span class="muted">${(s.length - 2) / 2} bytes</span>${copyButton(s, 'Copy bytes')}<span class="unknown-bytes mono wrap">${s}</span>`
+  if (p.type.startsWith('bytes') && s.length > 66 && !c.full) return html`<span class="muted">${(s.length - 2) / 2} bytes</span>${copyButton(s, 'Copy bytes')}
+    <span class="unknown-bytes mono wrap" tabindex="0" role="group" aria-label="Argument bytes">${s}</span>`
   return html`<span class="mono wrap">${s}</span>`
 }
 
@@ -2293,7 +2294,7 @@ function callSummary(s: Step, labels: Record<string, string>, safe: Address) {
       : s.look?.state === 'deferred' ? html`<b class=${s.op === 1 ? 'bad' : 'muted'} data-tip=${s.look.why}>${s.op === 1 ? 'Delegatecall · not decoded' : 'Not decoded'}</b>`
       : html`<b class=${s.look?.state === 'error' ? 'warn' : 'bad undecoded'} data-tip=${s.look?.why ?? SELECTOR_TIP}>${s.op === 1 ? 'Unknown delegatecall' : 'Unknown call'}</b>`}
       <span class="muted">selector</span> ${s.raw.slice(0, 10)}<span class="muted">, ${(s.raw.length - 2) / 2} bytes</span>${copyButton(s.raw, 'Copy bytes')}
-      ${s.raw.length > 10 && !decoding(s) ? html`<div class="unknown-bytes mono wrap">${s.raw}</div>` : nothing}`
+      ${s.raw.length > 10 && !decoding(s) ? html`<div class="unknown-bytes mono wrap" tabindex="0" role="group" aria-label="Call data">${s.raw}</div>` : nothing}`
     : html`${s.op === 1 ? html`<b class="bad">Delegatecall</b> ` : nothing}<span class="fn">${s.fn}</span>${expanded ? nothing
         : arg ? html`(<span class="muted">${arg.name}</span> ${argView(arg.param, arg.value, c)})` : s.from ? '()' : nothing}`
   return {
