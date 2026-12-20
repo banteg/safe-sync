@@ -1,17 +1,38 @@
 # Safe Sync
 
-> Prepare calls, owner changes and proposer requests for a human to review at https://safe-sync.wavey.info/ without installing anything or connecting a wallet.
+For “propose a transaction”, return a clickable **Review in Safe Sync** link to a private, unsigned draft. Leave the wallet disconnected. Name the chain and Safe, summarize the transfer or changes, and say that nothing was submitted. Stop there unless asked for live checks, a fixed signing link or submission. Drafts need no checkout or browser.
 
-Ask for any missing Safe, chain, address, function signature or amount. Use full 0x addresses and exact base units. The examples use fictitious addresses. Replace them with the person's values.
+1. Use the Safe’s full 0x address. Resolve an ENS name if given and establish the chain separately. Use trusted sources for missing inputs and ask only about unresolved details.
+2. Write `chainId:0xSafe` followed by one action per line. Replace the fictitious addresses in the examples. End with `signing link` for **Private via URL** unless another method is requested.
+3. Start with `https://safe-sync.wavey.info/#draft/`. Join lines with `/`. Within each line encode spaces as `%20`, literal slashes as `%2F`, percent signs as `%25` and hashes as `%23`. A private draft ends in `/signing%20link`. Include the plain text as a fallback.
 
-## Drafts
+## Transfer an ERC-20 token
 
-Return a full draft link and the same draft as plain text. The person opens the link or pastes the whole block into **Safe address** on the first screen or **Payload** under **Build transaction**. This replaces the working draft and opens **Action**. They check the targets, payload and signing method, then choose **Review**. Opening a draft does not sign or submit anything.
+Use `0xToken transfer(address,uint256) 0xRecipient AMOUNT`. For “to itself”, use `self` as the recipient. Safe Sync substitutes each target Safe’s address. Verify the token contract and decimals on the selected chain. Use exact integer base units and omit `value=`.
 
-- Write one target per line as comma-separated chain IDs followed by a colon and the Safe address. Common IDs include Ethereum 1, Optimism 10, Gnosis 100, Polygon 137, Base 8453 and Arbitrum One 42161. Short names such as `eth` and `base` also work.
-- Every target runs every action in order. Use separate drafts for different actions on different chains. List each chain and Safe pair once.
-- For a link, start with `https://safe-sync.wavey.info/#draft/` and join the lines with `/`. Encode spaces as `%20`, literal slashes as `%2F`, percent signs as `%25` and hashes as `%23`. Prefer plain text alone for long or complex requests.
-- Omit the signing line unless requested. The default `signing service` selects Safe API. `signing link` collects signatures via URL and `signing onchain` uses paid on-chain approvals. Both skip the Safe API queue. Draft links and text are readable by anyone who gets them, even with `signing link`.
+This Ethereum Safe sends itself one token with 18 decimals.
+
+```text
+1:0x1111111111111111111111111111111111111111
+0x3333333333333333333333333333333333333333 transfer(address,uint256) self 1000000000000000000
+signing link
+```
+
+```text
+https://safe-sync.wavey.info/#draft/1:0x1111111111111111111111111111111111111111/0x3333333333333333333333333333333333333333%20transfer%28address,uint256%29%20self%201000000000000000000/signing%20link
+```
+
+## Review and submission
+
+Opening a draft or pasting it into **Safe address** or **Payload** replaces the working draft and opens **Action**. The person checks the targets, calls and signing method, then chooses **Review**. Safe Sync checks the hash against the Safe and attempts simulation. **Copy signing link** shares the unsigned batch without a wallet.
+
+Private links use the on-chain nonce and skip the Safe service, including its queue. Never query the service for a private draft. Anyone with the link can read it unless the reviewer chooses **Require code** for the signing link. Keep credentials and signatures out of drafts. Report only checks you performed and flag failures. Keep every requested target unless the person agrees to remove it.
+
+## More drafts
+
+- For multiple targets, write one line per Safe with comma-separated chain IDs before the colon. Common IDs include Ethereum 1, Optimism 10, Gnosis 100, Polygon 137, Base 8453 and Arbitrum One 42161. Short names such as `eth` and `base` also work.
+- Every target runs every action in order. Use separate drafts for different actions on different chains. List each chain and Safe pair once. For long drafts, plain text alone is fine.
+- For Safe API, replace the last line with `signing service`. Queue submission requires an owner or authorized proposer signature. For paid on-chain approvals, use `signing onchain`. Include exactly one signing line so older versions apply the same method.
 
 ### Swap one owner
 
@@ -20,11 +41,11 @@ Replace the first owner address with the second on Ethereum and Optimism. This k
 ```text
 1,10:0x1111111111111111111111111111111111111111
 swap 0x2222222222222222222222222222222222222222 0x3333333333333333333333333333333333333333
-signing service
+signing link
 ```
 
 ```text
-https://safe-sync.wavey.info/#draft/1,10:0x1111111111111111111111111111111111111111/swap%200x2222222222222222222222222222222222222222%200x3333333333333333333333333333333333333333/signing%20service
+https://safe-sync.wavey.info/#draft/1,10:0x1111111111111111111111111111111111111111/swap%200x2222222222222222222222222222222222222222%200x3333333333333333333333333333333333333333/signing%20link
 ```
 
 Other owner actions are `add 0xOwner`, `remove 0xOwner` and `threshold N`. Removing an owner lowers the threshold if it exceeds the remaining owner count. Confirm that change first. **Manage owners** sets one complete roster and threshold across the selection.
@@ -36,23 +57,25 @@ Call `setLimit(uint256)` with 25 on Base. Write the destination contract, the fu
 ```text
 8453:0x1111111111111111111111111111111111111111
 0x3333333333333333333333333333333333333333 setLimit(uint256) 25
+signing link
 ```
 
 ```text
-https://safe-sync.wavey.info/#draft/8453:0x1111111111111111111111111111111111111111/0x3333333333333333333333333333333333333333%20setLimit(uint256)%2025
+https://safe-sync.wavey.info/#draft/8453:0x1111111111111111111111111111111111111111/0x3333333333333333333333333333333333333333%20setLimit(uint256)%2025/signing%20link
 ```
 
 ### Send native currency
 
-Send 1000 wei on Ethereum. `value=` is the native amount in wei. Token transfers use a contract call with the token amount in base units.
+Send 1000 wei on Ethereum. `value=` is the native amount in wei.
 
 ```text
 1:0x1111111111111111111111111111111111111111
 0x2222222222222222222222222222222222222222 value=1000
+signing link
 ```
 
 ```text
-https://safe-sync.wavey.info/#draft/1:0x1111111111111111111111111111111111111111/0x2222222222222222222222222222222222222222%20value=1000
+https://safe-sync.wavey.info/#draft/1:0x1111111111111111111111111111111111111111/0x2222222222222222222222222222222222222222%20value=1000/signing%20link
 ```
 
 ## Transaction Builder JSON
@@ -86,7 +109,9 @@ This example sends 1000 wei of the native currency, then calls `setLimit(uint256
 - Give exact hex `data` if known, or supply `contractMethod` and `contractInputsValues` keyed by input name. Safe Sync encodes the call. Never guess the types or bytes. Use ordinary calls only.
 - Omit `meta.createdFromSafeAddress` to keep the original targets and bytes. When present, Safe Sync substitutes the destination Safe for that address in targets and calldata, and rebuilds recognized owner changes for each Safe.
 
-## Proposers
+## Manage who can propose
+
+Use `#proposers/` only to change proposer permissions. Use `#draft/` to propose a transaction.
 
 Give the person a full link. This one adds a proposer labeled Keeper bot and removes another on Ethereum and Base.
 
@@ -94,10 +119,4 @@ Give the person a full link. This one adds a proposer labeled Keeper bot and rem
 https://safe-sync.wavey.info/#proposers/eth,base:0x1111111111111111111111111111111111111111/+0x2222222222222222222222222222222222222222:Keeper%20bot/-0x3333333333333333333333333333333333333333
 ```
 
-Use comma-separated chain IDs or short names before the Safe address. Repeat the target segment for other Safes. Prefix additions with `+` and removals with `-`. Use a simple label or percent-encode it. An owner reviews and approves changes through the Safe API. Proposers can propose transactions. They do not count toward the signing threshold.
-
-## Handoff
-
-Summarize what you prepared, the full Safe address on each chain, recipients, amounts and changes. If you only prepared a draft, say that nothing has been checked or submitted. Never claim you simulated it. The person reviews the exact calls, nonces and simulation results before sharing a signing link.
-
-Tools are optional. If available, you can read current owners via the Safe API or RPC, check calldata with cast or viem, or open the request to read the page. Respect the person's privacy choices. Safe Sync checks each destination and attempts simulation during Review. A missing Safe or failed check needs attention. Only exclude a target with the person's agreement. Never include credentials or signatures in the request.
+Use comma-separated chain IDs or short names before the Safe address. Repeat the target segment for other Safes. Prefix additions with `+` and removals with `-`. Use a simple label or percent-encode it. An owner approves changes through the Safe API. Proposer signatures do not count toward the signing threshold.

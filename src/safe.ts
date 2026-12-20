@@ -16,12 +16,13 @@ export type Call = { to: Address; value: bigint; data: Hex }
 export type Tx = { chainId: number; safe: Address; nonce: number; to: Address; value: string; data: Hex; operation: 0 | 1 }
 export type Target = { chainId: number; safe: Address }
 /**
- * How signers' approvals reach whoever executes: the chain's Safe service (the default), signatures shared in links
+ * How signers' approvals reach whoever executes: the chain's Safe service, signatures shared in links
  * ('link'), or approveHash on the Safe itself ('onchain'). The last two never contact a Safe service.
  */
 export type Signing = 'service' | 'link' | 'onchain'
 export const SIGNINGS: readonly Signing[] = ['service', 'link', 'onchain']
-/** `signing` is set only for the two modes without the Safe service: an ordinary link has none, as before. */
+export const DEFAULT_DRAFT_SIGNING: Signing = 'link'
+/** Fixed batches use the original wire format. An absent signing field always identifies a service batch. */
 export type Batch = { title: string; created: number; txs: Tx[]; labels: Record<string, string>; src: unknown; signing?: Exclude<Signing, 'service'> }
 export const signingOf = (b: Pick<Batch, 'signing'>): Signing => b.signing ?? 'service'
 
@@ -245,7 +246,7 @@ export function parseDraft(text: string) {
   if (!errors.length && !targets.length) errors.push('Include a target such as chain:0xSafe.')
   if (!errors.length && !parsed.actions.length) errors.push('Include at least one action.')
   if (parsed.actions.length > MAX_CALLS) errors.push('Too many actions in this draft')
-  return { targets, lines, signing: signing ?? 'service', errors }
+  return { targets, lines, signing: signing ?? DEFAULT_DRAFT_SIGNING, errors }
 }
 
 /** Split before decoding so a slash inside an argument stays in that argument. */
@@ -256,7 +257,7 @@ export function parseDraftPath(path: string): ReturnType<typeof parseDraft> {
       if (!lines.some(l => /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(l))) return parseDraft(lines.join('\n'))
     } catch { /* malformed percent encoding */ }
   }
-  return { targets: [], lines: '', signing: 'service', errors: ['Invalid draft link. Check the URL encoding or paste the draft as text.'] }
+  return { targets: [], lines: '', signing: DEFAULT_DRAFT_SIGNING, errors: ['Invalid draft link. Check the URL encoding or paste the draft as text.'] }
 }
 
 export type Action =

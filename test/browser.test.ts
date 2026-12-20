@@ -135,16 +135,64 @@ test.skipIf(!enabled)('draft links prefill Action, then Review makes only the re
   await leave(p)
 }, 45_000)
 
-test.skipIf(!enabled)('draft text pastes into the first address field and Payload, retaining scope on reload and rejecting incomplete imports', async () => {
+test.skipIf(!enabled)('fresh drafts and private links skip the Safe service and remembered wallet until explicitly requested', async () => {
+  const p = await chrome.page()
+  // Initialize sandbox storage without a background Safe lookup that could save a draft again.
+  await p.go(app + '#private/fixture')
+  await p.js("localStorage.removeItem('safesync:draft'); localStorage.setItem('safesync:wallet', JSON.stringify('local.safesync.sandbox'))")
+  await p.cdp('Page.addScriptToEvaluateOnNewDocument', { source: `
+    window.walletRequests = []
+    window.addEventListener('eip6963:announceProvider', ({ detail: { provider } }) => {
+      if (provider.tracked) return
+      provider.tracked = true
+      const request = provider.request
+      provider.request = args => { window.walletRequests.push(args.method); return request(args) }
+    })` })
+  const method = () => p.js("return document.querySelector('.signing .on').textContent.trim()")
+  const walletRequests = () => p.js('return window.walletRequests')
+  sb.service.requests.length = 0
+  await p.go(app)
+  await p.type('[data-address="0"]', sb.team)
+  await p.click('Continue with 3 Safes')
+  expect(await method()).toBe('Private via URL')
+  expect(await walletRequests()).toEqual([])
+  // A private import also overrides an older, saved service draft before wallet discovery.
+  await p.click('Safe API')
+  const draft = `${app}#draft/${ONE}:${sb.team}/${sb.team}%20getThreshold()`
+  await p.go(draft)
+  await p.until(p.button('Review 1 Safe'), 'a draft without a signing line')
+  expect(await method()).toBe('Private via URL')
+  expect(await p.js("return JSON.parse(localStorage.getItem('safesync:draft'))")).toEqual({ signing: 'link' })
+  await p.click('Review 1 Safe')
+  await p.until("document.querySelector('.share-review a')", 'a private signing link')
+  expect(await walletRequests()).toEqual([])
+  const link = await p.js("return document.querySelector('.share-review a').href")
+  expect((await decodeBatch(link.split('#')[1])).signing).toBe('link')
+  await p.go(link)
+  await p.until("document.querySelector('.signature-counts')?.innerText === '0 of 2 signed'", 'the unsigned single Safe')
+  expect(await walletRequests()).toEqual([])
+  expect(sb.service.requests).toEqual([])
+  await p.click('Connect wallet')
+  await p.until("document.querySelector('.wallet .account')", 'a deliberate connection')
+  expect(await walletRequests()).toContain('eth_requestAccounts')
+  expect(sb.service.requests).toEqual([])
+  await p.go(draft + '/signing%20service')
+  await p.until("document.querySelector('.wallet .account')", 'the remembered wallet on an explicit service draft')
+  expect(await method()).toBe('Safe API')
+  expect(await walletRequests()).toContain('eth_accounts')
+  await leave(p)
+}, 45_000)
+
+test.skipIf(!enabled)('service draft text pastes into the first address field and Payload, retaining scope on reload and rejecting incomplete imports', async () => {
   const p = await chrome.page()
   await p.go(app)
   await p.until(p.button('Continue with 3 Safes'), 'the saved selection')
   await p.click('Clear address')
-  const line = `${sb.team} getThreshold()`, text = `${TWO}:${sb.team}\n${line}`
+  const line = `${sb.team} getThreshold()`, text = `${TWO}:${sb.team}\n${line}\nsigning service`
   const paste = (selector: string, text: string) => p.js(`const clipboardData = new DataTransfer(); clipboardData.setData('text/plain', ${JSON.stringify(text)});
     return !document.querySelector('${selector}').dispatchEvent(new ClipboardEvent('paste', {clipboardData, bubbles: true, cancelable: true}))`)
   expect(await paste('[data-address="0"]', text)).toBe(true)
-  await p.until(p.button('Review 1 Safe'), 'a complete pasted draft, defaulting to Safe API')
+  await p.until(p.button('Review 1 Safe'), 'a complete pasted draft requesting Safe API')
   const draft = () => p.js("return JSON.parse(localStorage.getItem('safesync:draft'))")
   expect(await draft()).toMatchObject({ mode: 'replicate', signing: 'service', source: line, requested: [{ chainId: TWO, safe: sb.team }], nonces: {} })
   expect(await p.js("return document.querySelector('.signing .on').textContent.trim()")).toBe('Safe API')
@@ -1159,12 +1207,14 @@ test.skipIf(!enabled)('Manage proposers is Action for the selected Safes, and le
   expect(await p.js(steps)).toEqual(['1Safe', '2Action now', '3Review off'])
   expect(await p.js("return document.querySelector('.choices .seg.on').textContent.trim()")).toBe('Build transaction')
   // Opened where the draft is for other Safes (here, none), the link's Safes become the draft: Safe shows those.
+  await p.go(app + '#private/fixture')
   await p.js("localStorage.removeItem('safesync:draft')")
   await p.go(proposerPage)
   await p.until(onProposers, 'the link opened with no draft')
   await p.js("document.querySelector('.stages .stage').click()")
   await p.until(`document.querySelector('.stage[aria-current=step]')?.textContent.includes('Safe') && ${p.button('Continue with 2 Safes')}`, 'Safe, with the link’s 2 Safes')
-  expect(await p.js("return JSON.parse(localStorage.getItem('safesync:draft')).safes.length")).toBeGreaterThan(0)
+  expect(await p.js("return JSON.parse(localStorage.getItem('safesync:draft'))")).toEqual({ signing: 'link' })
+  expect(await p.js("return document.querySelector('[data-address=\"0\"]').value")).toBe(sb.team)
   await leave(p)
 }, 60_000)
 

@@ -15,8 +15,8 @@ each transaction on its chain and checks the hash against the Safe contract. You
 Transaction Builder batch or manage who can propose transactions.
 
 Share one link with the signers. They can review the calls before connecting a wallet, then confirm
-one wallet prompt per Safe. By default the Safe Transaction Service tracks signatures and status.
-For a private group, choose [**Private via URL**](#without-the-safe-service) before sharing.
+one wallet prompt per Safe. New drafts default to [**Private via URL**](#without-the-safe-service).
+Choose **Safe API** to track proposals and signatures in Safe{Wallet}, as shown below.
 
 ### 1. See the drift
 
@@ -104,7 +104,8 @@ Each new add or remove request prompts the owner again. Managing proposers uses 
 
 ### Without the Safe service
 
-For a multisig group, choose **Private via URL**. If you're an owner and ready to approve the calls,
+Private drafts and signing links open without reconnecting a remembered wallet. You can review and
+share an unsigned batch while disconnected. If you're an owner and ready to approve the calls,
 choose **Sign now**, sign and use **Copy signed link** to post the signed link in the group chat. Other
 owners can check your signature against each transaction you signed. If you want everyone to review
 first, **Copy signing link** shares an unsigned proposal.
@@ -196,14 +197,15 @@ locally from the factory, salt and initialization code. Deployment can still rev
   transaction, separately for link and service batches. Service signatures may be sent again when a
   service batch opens. Save or share your updated link before closing the page, especially if browser
   storage is unavailable.
-- **Queued transactions are left alone.** A Safe with something already queued and signed gets the
+- **Safe API checks the queue.** A Safe with something already queued and signed gets the
   next nonce after it, unless you choose to replace one. Review shows what each queued transaction does
   and how many owners have signed it; replacing one takes its nonce and leaves the rest of the queue.
 - **A stopped chain isn't signed for.** A chain with no block for six hours, or an RPC stuck on an old
   one, shows as stopped rather than as the Safe it last held.
 - **Open a draft.** Open a `#draft/` link or paste the [draft text](docs/agents.md) into **Safe address**
   or **Payload**. This replaces the current draft. Check the addresses, chains, actions and signature
-  collection method before choosing **Review**. Anyone with the draft can read it.
+  collection method before choosing **Review**. An omitted signing line selects **Private via URL**.
+  Add `signing link` explicitly for compatibility with older versions. Anyone with the draft can read it.
 - **Build transaction** repeats a Safe{Wallet} Transaction Builder batch on each selected Safe.
   Choose **Import JSON**, drop a JSON file into the editor or paste it into **Payload**.
   The info button beside **Payload** opens the format guide. A call given both as `data` and as

@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
-import { encodeFunctionData, parseAbi, type Address } from 'viem'
-import { buildCalls, linesFromTxBuilder, parseActions, parseDraft, parseDraftPath, parseProposersPath, SAFE_ABI, SENTINEL } from '../src/safe'
+import { encodeFunctionData, erc20Abi, parseAbi, type Address } from 'viem'
+import { buildCalls, linesFromTxBuilder, parseActions, parseDraft, parseDraftPath, parseProposersPath, SAFE_ABI, SENTINEL, signingOf } from '../src/safe'
 
 const guide = await Bun.file(new URL('../docs/agents.md', import.meta.url)).text()
 const safe: Address = '0x1111111111111111111111111111111111111111'
@@ -10,6 +10,7 @@ const other: Address = '0x4444444444444444444444444444444444444444'
 const state = { version: '1.4.1', nonce: 0, owners: [a, other], threshold: 2 }
 const limit = encodeFunctionData({ abi: parseAbi(['function setLimit(uint256)']), args: [25n] })
 const swap = encodeFunctionData({ abi: SAFE_ABI, functionName: 'swapOwner', args: [SENTINEL, a, b] })
+const selfTransfer = encodeFunctionData({ abi: erc20Abi, functionName: 'transfer', args: [safe, 10n ** 18n] })
 const transfer = { to: a, value: 1000n, data: '0x' } as const
 const call = { to: b, value: 0n, data: limit }
 
@@ -19,7 +20,6 @@ test('the published guide is the complete source, served without any runtime con
 
 test('every text and link example in the guide produces the stated targets and exact calls', () => {
   const examples = [...guide.matchAll(/^```(\w*)\n([\s\S]*?)\n```$/gm)]
-  expect(examples).toHaveLength(8)
   const fragment = (text: string) => {
     const url = new URL(text)
     expect(url.origin + url.pathname + url.search).toBe('https://safe-sync.wavey.info/')
@@ -27,27 +27,46 @@ test('every text and link example in the guide produces the stated targets and e
     return url.hash.slice(1)
   }
   const drafts = [
-    { ids: [1, 10], call: { to: safe, value: 0n, data: swap } },
+    { ids: [1], call: { to: b, value: 0n, data: selfTransfer } },
+    { ids: [1, 10], call: { to: safe, value: 0n, data: swap }, owners: [b, other] },
     { ids: [8453], call }, { ids: [1], call: transfer },
   ]
+  expect(examples).toHaveLength(drafts.length * 2 + 2)
   for (const [i, example] of drafts.entries()) {
     const text = parseDraft(examples[i * 2][2])
     expect(parseDraftPath(fragment(examples[i * 2 + 1][2]))).toEqual(text)
     expect(text.errors).toEqual([])
     expect(text.targets).toEqual(example.ids.map(chainId => ({ chainId, safe })))
-    expect(text.signing).toBe('service')
+    // Keep the method explicit so the examples stay private on older deployments too.
+    expect(examples[i * 2][2]).toEndWith('\nsigning link')
+    expect(examples[i * 2 + 1][2]).toEndWith('/signing%20link')
+    expect(text.signing).toBe('link')
     const result = buildCalls(parseActions(text.lines).actions, safe, state, {})
     expect(result.calls).toEqual([example.call])
-    expect(result.owners).toEqual(i === 0 ? [b, other] : state.owners)
+    expect(result.owners).toEqual(example.owners ?? state.owners)
     expect(result.threshold).toBe(2)
   }
-  const parsed = parseActions(linesFromTxBuilder(JSON.parse(examples[6][2])))
+  const [builder, proposers] = examples.slice(drafts.length * 2)
+  const parsed = parseActions(linesFromTxBuilder(JSON.parse(builder[2])))
   expect(parsed.errors).toEqual([])
   expect(buildCalls(parsed.actions, safe, state, {}).calls).toEqual([transfer, call])
-  expect(parseProposersPath(fragment(examples[7][2]))).toEqual({
+  expect(parseProposersPath(fragment(proposers[2]))).toEqual({
     targets: [{ chainId: 1, safe }, { chainId: 8453, safe }],
     changes: { add: [{ delegate: a, label: 'Keeper bot' }], remove: [b] }, errors: [],
   })
+})
+
+test('new drafts default to private, while fixed batches preserve their original signing method', () => {
+  const text = `1:${safe}\n${a} value=1`
+  const path = `draft/1:${safe}/${a}%20value=1`
+  const expected = parseDraft(`${text}\nsigning link`)
+  expect(expected.signing).toBe('link')
+  expect(parseDraft(text)).toEqual(expected)
+  expect(parseDraftPath(path)).toEqual(expected)
+  for (const method of ['service', 'onchain'] as const) {
+    expect(parseDraftPath(`${path}/signing%20${method}`)).toEqual({ ...expected, signing: method })
+  }
+  expect(signingOf({})).toBe('service')
 })
 
 test('drafts bind each Safe to its own chains, preserve order and reuse the action language', () => {

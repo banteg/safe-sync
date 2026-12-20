@@ -9,7 +9,7 @@ import { CHAINS } from './chains'
 import { LOGO } from './logos'
 import { icon, avatar, githubMark } from './icons'
 import {
-  allSteps, batchId, batchKey, chainName, chainOf, checkedSafe, client, config, decodeBatch, decodeLink, delegateHash, delegateTypedData, describe, domainHash, encodeBatch, execData,
+  allSteps, batchId, batchKey, chainName, chainOf, checkedSafe, client, config, decodeBatch, decodeLink, DEFAULT_DRAFT_SIGNING, delegateHash, delegateTypedData, describe, domainHash, encodeBatch, execData,
   executedAt, executionOutcome, type Executed, findSafe, isStale, linesFromTx, linesFromTxBuilder, messageHash, msg, normalizeSig, onchainHash, parseActions, parseDraft, parseDraftPath, parseProposersPath, pickNonce, prepareTarget,
   type ProposerChanges, proposersPath, readSafe, replacementNonce, resolveNames, revertData, revertReason, safeTxHash, settingsFrom, short, sigOwner, SIGNINGS, signingOf, totpNow, txBuilderFrom,
   checkOperation, payloadKey, reviewBatch, SENTINEL, UnsafeTransaction, validProposerLabel, walletTypedData, ZERO,
@@ -95,7 +95,7 @@ const store = {
   get: <T>(k: string, d: T): T => { try { return JSON.parse(localStorage.getItem(k) ?? '') ?? d } catch { return d } },
   set: (k: string, v: unknown): boolean => { try { localStorage.setItem(k, JSON.stringify(v)); return true } catch { storageOk = false; return false } },
 }
-const blank = (): Draft => ({ safes: [''], mode: 'owners', owners: [], threshold: null, startedFrom: '', excluded: [], source: '', nonces: {}, signing: 'service' })
+const blank = (): Draft => ({ safes: [''], mode: 'owners', owners: [], threshold: null, startedFrom: '', excluded: [], source: '', nonces: {}, signing: DEFAULT_DRAFT_SIGNING })
 /** A draft from before the choice existed uses the Safe service. One this version doesn't know stays off it: fail closed. */
 const signingIn = (v: unknown): Signing => (v === undefined ? 'service' : SIGNINGS.includes(v as Signing) ? (v as Signing) : 'link')
 /** Reads a Safe address out of whatever was pasted: a plain address, chain:0x…, or a Safe{Wallet} link. */
@@ -124,7 +124,7 @@ const networks = () => [...new Set([...builtIn, ...Object.keys(config.rpc).map(N
 
 const S = {
   mode: 'compose' as 'compose' | 'batch' | 'proposers', stage: 1 as Stage,
-  d: asDraft(store.get<Partial<Draft>>('safesync:draft', {})),
+  d: asDraft(store.get<Partial<Draft>>('safesync:draft', blank())),
   found: [] as Pick[], looking: new Map<string, { count: number; total: number; controller: AbortController }>(),
   previousTarget: null as PickTarget | null, pasteError: -1, ownerCheck: false,
   appearance: store.get<Appearance>('safesync:appearance', 'system'), showKey: false, resetting: false,
@@ -1134,7 +1134,7 @@ async function openBatch(fragment: string, from: 'link' | 'file' = 'link', crede
       }
     }
     shownUrl = location.href
-    if (access) reconnect()
+    if (mode !== 'link') reconnect()
     S.rows.forEach(r => (r.loaded = loadRow(r)))
     if (mode === 'link') {
       // The link's signatures, then what this browser kept: one merge each, and then the address bar holds them all.
@@ -1745,13 +1745,18 @@ const proposedByMe = (r: Row) => !!S.account && !isOwner(r, S.account) && (!!r.p
 
 // ---------------------------------------------------------------- wallet
 
+// A private draft or signing link opens without asking a remembered wallet for its accounts.
+// Wait for a batch to decode before deciding, including when a provider announces itself early.
+const canReconnect = () => !S.account && !S.connecting && (S.mode === 'batch'
+  ? !!S.batch && signingOf(S.batch) !== 'link'
+  : S.mode === 'proposers' || S.d.signing !== 'link')
 function reconnect() {
-  if (S.account || S.connecting || (location.hash.startsWith('#' + PRIVATE) && !S.privatePage)) return
+  if (!canReconnect()) return
   const w = S.wallets.find(w => w.info.rdns === store.get('safesync:wallet', ''))
   if (!w) return
   const url = location.href
   w.provider.request({ method: 'eth_accounts' }).then((a: string[]) => {
-    if (a?.[0] && !S.account && !S.connecting && location.href === url && !S.pending) use(w.provider, a[0])
+    if (a?.[0] && location.href === url && canReconnect()) use(w.provider, a[0])
   }, () => {})
 }
 window.addEventListener('eip6963:announceProvider', (e: any) => {
@@ -1762,7 +1767,6 @@ window.addEventListener('eip6963:announceProvider', (e: any) => {
   if (w.info.rdns === store.get('safesync:wallet', '')) reconnect()
   update()
 })
-window.dispatchEvent(new Event('eip6963:requestProvider'))
 
 let unlisten = () => {}
 /** Starts using a wallet's account, and follows the account the wallet switches to. */
@@ -4188,3 +4192,5 @@ window.addEventListener('popstate', () => {
 // nobody else has it until its link is sent.
 window.addEventListener('beforeunload', e => { if (S.signing || S.executing || S.waiting || S.proposerRun || S.rows.some(r => r.proposing) || owed()) e.preventDefault() })
 route()
+// Establish the draft or batch mode before a wallet can answer synchronously.
+window.dispatchEvent(new Event('eip6963:requestProvider'))
