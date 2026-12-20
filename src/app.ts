@@ -7,7 +7,7 @@ import { live } from 'lit-html/directives/live.js'
 import { formatEther, getAddress, isAddress, keccak256, toFunctionSignature, toHex, type AbiParameter, type Address, type Hex } from 'viem'
 import { CHAINS } from './chains'
 import { LOGO } from './logos'
-import { icon, avatar } from './icons'
+import { icon, avatar, githubMark } from './icons'
 import {
   allSteps, batchId, batchKey, chainName, chainOf, checkedSafe, client, config, decodeBatch, decodeLink, delegateHash, delegateTypedData, describe, domainHash, encodeBatch, execData,
   executedAt, executionOutcome, type Executed, findSafe, isStale, linesFromTx, linesFromTxBuilder, messageHash, msg, normalizeSig, onchainHash, parseActions, parseDraft, parseDraftPath, parseProposersPath, pickNonce, prepareTarget,
@@ -4144,7 +4144,8 @@ function view(): TemplateResult {
   ${headerMenuOpen ? html`<div class="wallet-backdrop" aria-hidden="true" @click=${closeMenu}></div>` : nothing}
   <header><div class="topbar">
     <a class="brand" aria-label="Safe Sync" href=${location.pathname + location.search} @click=${home}><img src=${markUrl} width="34" height="34" alt=""><span>Safe Sync</span></a>
-    <span class="grow"></span>
+    <a class="button ghost icon-btn" href="https://github.com/wavey0x/safe-sync" target="_blank" rel="noopener noreferrer"
+      aria-label="Safe Sync on GitHub (opens in a new tab)" data-tip="Safe Sync on GitHub">${githubMark}</a>
     ${settings}
     ${headerWallet ? walletButton() : nothing}
   </div></header>

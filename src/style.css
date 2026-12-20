@@ -120,7 +120,7 @@ body::before {
 }
 header { background: var(--card); border-bottom: 1px solid var(--line); }
 .topbar { margin: 0 auto; height: 54px; max-width: 1280px; padding-inline: 24px; display: flex; align-items: center; gap: 10px; }
-.brand { display: inline-flex; align-items: center; gap: 8px; color: var(--fg); font: 660 17px/1.25 var(--mono); letter-spacing: -.065em; text-decoration: none; border-radius: var(--control); }
+.brand { display: inline-flex; align-items: center; gap: 8px; margin-right: auto; white-space: nowrap; color: var(--fg); font: 660 17px/1.25 var(--mono); letter-spacing: -.065em; text-decoration: none; border-radius: var(--control); }
 .brand:hover { color: var(--fg); }
 .brand img { width: 27px; height: 27px; transition: transform .25s ease; }
 .brand:hover img { transform: rotate(-7deg); }
@@ -209,7 +209,7 @@ button:disabled, select:disabled { opacity: .55; cursor: default; box-shadow: no
 @keyframes glint { to { --glint: 360deg; } }
 .primary:disabled:not(:has(.spin)), .glint:disabled { background: var(--chip); color: var(--muted); border-color: transparent; opacity: 1; }
 .ghost { background: transparent; color: var(--muted); padding-inline: 10px; border-color: transparent; box-shadow: none; }
-.ghost:hover:enabled { color: var(--fg); background-color: var(--chip); border-color: transparent; }
+.ghost:hover:enabled, .button.ghost:hover { color: var(--fg); background-color: var(--chip); border-color: transparent; }
 .ghost.danger:hover:enabled, .bad-btn { color: var(--bad); background: var(--negative); }
 .icon-btn, .tool, .disclose, .refresh { flex: none; padding: 0; width: 30px; min-height: 30px; }
 .icon-btn .icon { width: 17px; height: 17px; }
@@ -344,7 +344,7 @@ tr:hover .disclose, .disclose[aria-expanded=true] { color: var(--fg); background
 }
 @media (max-width: 480px) {
   :root { --pad: 12px; --gap: 10px; }
-  .topbar { padding-inline: 10px; gap: 4px; }
+  .topbar { padding-inline: 10px; gap: 2px; }
   .topbar .connect, .topbar .account { font-size: 12.5px; padding-inline: 8px; }
   .topbar .account { gap: 5px; padding-inline: 6px; }
   .topbar .account .mono { font-size: 12px; }
@@ -358,8 +358,8 @@ tr:hover .disclose, .disclose[aria-expanded=true] { color: var(--fg); background
   .brand { gap: 6px; font-size: 16px; }
   .brand img { width: 24px; height: 24px; }
 }
-@media (max-width: 340px) {
-  .topbar:has(.account) .brand span { display: none; }
+@media (max-width: 359px) {
+  .topbar:has(.wallet) .brand span { display: none; }
 }
 @media (pointer: coarse) {
   :root { --button: 38px; }

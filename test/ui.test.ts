@@ -284,6 +284,31 @@ ui('Settings remembers appearance, conceals the key and reveals a failed endpoin
   await p.until("document.documentElement.dataset.theme === 'light'", 'the current system theme')
 }, 30_000)
 
+ui('The GitHub link fits beside Settings with either wallet state', async () => {
+  const p = await load()
+  expect(await p.js(`
+    const link = document.querySelector('header a[aria-label*="GitHub"]')
+    return [link.href, link.target, link.relList.contains('noreferrer'), link.relList.contains('noopener')]
+  `)).toEqual(['https://github.com/wavey0x/safe-sync', '_blank', true, true])
+  for (const connected of [false, true]) {
+    if (connected) {
+      await p.click('Connect wallet')
+      await p.until("document.querySelector('header .account')", 'connected wallet')
+    }
+    for (const width of [320, 360, 375, 376, 390, 1280]) {
+      await resize(p, width)
+      expect(await p.js(`
+        await document.fonts.ready
+        const box = sel => document.querySelector('header ' + sel).getBoundingClientRect()
+        const repo = box('a.icon-btn'), settings = box('[aria-label="Settings"]'), wallet = box('.wallet')
+        return repo.width === settings.width && repo.top === settings.top && repo.height === settings.height &&
+          (innerWidth > 680 || repo.width >= 44 && repo.height >= 44) && box('.brand').right <= repo.left &&
+          repo.right <= settings.left && settings.right <= wallet.left && wallet.right < innerWidth
+      `)).toBe(true)
+    }
+  }
+}, 30_000)
+
 ui('The guide and wallet menu work by keyboard and restore focus on dismissal', async () => {
   const p = await load()
   await p.click('Continue with 3 Safes')
