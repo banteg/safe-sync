@@ -2,7 +2,7 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test'
 import { createWalletClient, http, publicActions } from 'viem'
 import { build } from '../scripts/build'
-import { decodeBatch, execData, normalizeSig, parseActions, prepareTarget, safeTxHash, walletTypedData, type Tx } from '../src/safe'
+import { decodeBatch, encodeBatch, execData, normalizeSig, parseActions, prepareTarget, safeTxHash, walletTypedData, type Tx } from '../src/safe'
 import * as service from '../src/service'
 import { fileText } from '../src/sharing'
 import { startChrome, type Page } from './chrome'
@@ -409,6 +409,64 @@ async function pickFile(p: Page, label: string, text: string, json = false) {
   expect(await p.js('return window.pickerType')).toContain(type)
 }
 
+// The current step stays above the same two columns. Copy never needs a wallet.
+async function phoneFlow(p: Page, labels: string[], current: string) {
+  await p.until(`document.querySelector('.flow-stages [aria-current] .step-label')?.textContent === ${JSON.stringify(current)}`, current)
+  return p.js(`
+    await document.fonts.ready
+    const issues = []
+    const box = el => el.getBoundingClientRect()
+    const mid = r => (r.left + r.right) / 2
+    const steps = [...document.querySelectorAll('.flow-stages .step-label')]
+    const buttons = [...document.querySelectorAll('.flow-buttons button')]
+    const panel = box(document.querySelector('.flow-buttons'))
+    const rects = buttons.map(box)
+    if (steps.map(el => el.innerText).join() !== 'Connect,Sign,Share') issues.push('steps')
+    if (buttons.map(el => el.innerText).join() !== ${JSON.stringify(labels.join())}) issues.push('actions')
+    if (document.querySelectorAll('.wallet').length !== 1) issues.push('duplicated wallet')
+    if (Math.abs(mid(box(steps[1].parentElement)) - mid(panel)) > 1) issues.push('Sign off center')
+    if (steps.some(el => box(el).bottom > panel.top)) issues.push('labels overlap actions')
+    if (rects.some(r => r.top !== panel.top || r.height !== 44 || Math.abs(r.width - rects[0].width) > 1)) issues.push('button alignment')
+    if (rects[0].left !== panel.left || rects.at(-1).right !== panel.right) issues.push('outer edges')
+    if (document.documentElement.scrollWidth > innerWidth || buttons.some(b => b.scrollWidth > b.clientWidth + 1)) issues.push('overflow')
+    return { issues, top: panel.top }
+  `)
+}
+
+ui('Phone actions stay aligned from connect to copy and a recipient can forward without a wallet', async () => {
+  const tx: Tx = { chainId: SIMPLE_CHAIN_IDS[0], safe: sb.team, nonce: 0, to: sb.team, value: '0', data: '0x', operation: 0 }
+  const link = app + '#' + await encodeBatch({ title: '', created: Date.now(), txs: [tx], labels: {}, src: null, signing: 'link' })
+  const p = await chrome.page()
+  await p.cdp('Emulation.setTouchEmulationEnabled', { enabled: true })
+  await resize(p, 390)
+  await p.go(link)
+  await p.until(p.button('Copy link'), 'a loaded unsigned link')
+  const start = await phoneFlow(p, ['Connect wallet', 'Copy link'], 'Connect')
+  expect(start.issues).toEqual([])
+  await p.click('Connect wallet')
+  await p.until(p.button('Sign transaction'), 'one transaction to sign')
+  expect(await phoneFlow(p, ['Sign transaction', 'Copy link'], 'Sign')).toEqual(start)
+  await p.click('Sign transaction')
+  await p.until(p.button('Copy signed link'), 'the updated link')
+  expect(await phoneFlow(p, ['Copy signed link'], 'Share')).toEqual(start)
+  await p.click('Copy signed link')
+  const signed = await p.copied()
+  expect(signed).not.toBe(link)
+  expect(await p.js("return document.querySelector('.share-action').innerText")).toBe('Signed link copied')
+  const recipient = await chrome.page()
+  await resize(recipient, 320)
+  await recipient.go(signed)
+  await recipient.until(recipient.button('Copy signed link'), 'the received signature')
+  for (const width of [320, 351, 375, 390, 430, 680]) {
+    await resize(recipient, width)
+    const { issues } = await phoneFlow(recipient, ['Connect wallet', 'Copy signed link'], 'Connect')
+    expect({ width, issues }).toEqual({ width, issues: [] })
+  }
+  await recipient.click('Copy signed link')
+  expect(await recipient.copied()).toBe(signed)
+  expect(await recipient.js("return !!document.querySelector('header .account')")).toBe(false)
+}, 30_000)
+
 ui('The compact file controls import a payload, reopen a batch and add signatures without replacing it', async () => {
   const p = await load()
   await resize(p, 320)
@@ -435,18 +493,24 @@ ui('The compact file controls import a payload, reopen a batch and add signature
   await p.cdp('Emulation.setTouchEmulationEnabled', { enabled: true })
   for (const width of [320, 351, 390, 680, 681, 1280]) {
     await resize(p, width)
+    await p.until(`document.querySelector('${width <= 680 ? '.flow-stages' : '.flow'}')`, 'workflow at ' + width)
     expect(await p.js(`
-      const button = document.querySelector('.share-action'), label = document.querySelector('.share-step .step-label')
+      const button = document.querySelector('.share-action'), label = document.querySelector('.share-step .step-label, .flow-stages li:last-child .step-label')
       const b = button.getBoundingClientRect(), l = label.getBoundingClientRect()
       return button.innerText === 'Copy signed link' && b.width > 0 && l.height < 24 &&
-        (innerWidth > 680 ? l.bottom < b.top : l.right < b.left) && document.documentElement.scrollWidth === innerWidth
+        l.bottom < b.top && document.documentElement.scrollWidth === innerWidth
     `)).toBe(true)
   }
-  await resize(p, 320)
   await p.click('More sharing options')
   expect(await p.js("return document.activeElement.matches('.share-more [role=menuitem]')")).toBe(true)
   await keys(p, 'Escape', 27)
   expect(await p.js("return document.activeElement.matches('.share-more > button') && !document.querySelector('.share-more .menu')")).toBe(true)
+  await resize(p, 320)
+  await p.click('Batch details')
+  expect(await p.js("return document.querySelector('.fingerprint').innerText")).toBe(fingerprint)
+  expect(await p.text()).toContain('Copy signatures only')
+  await p.click('Batch details')
+  expect(await p.text()).not.toContain('Copy signatures only')
   const left = await p.js("return document.querySelector('.share-action').getBoundingClientRect().left")
   await p.click('Copy signed link')
   const signed = await p.copied()

@@ -120,7 +120,8 @@ its nonce is current. Deleting a message cannot revoke a copy.
 
 - **Collect signatures.** Open each signer's link in the same browser or use **Add signatures** (+).
   Safe Sync merges signatures in any order and counts each current owner once per transaction.
-  For a one-click batch, **More sharing options** (•••) lets you copy just the signature data.
+  For a one-click batch, you can copy just the signature data from **Batch details** on phones
+  or **More sharing options** (•••) on larger screens.
 - **Large batches.** Safe Sync counts the full signing link against
   [Telegram's 4,096-character message limit](https://core.telegram.org/bots/api#sendmessage).
   When every transaction has the same number of signatures, Safe Sync can omit repeated row numbers
@@ -148,7 +149,8 @@ Executed transactions are public.
 
 Open Safe Sync at a trusted address. Check the chain, Safe, nonce, targets, amounts and calls against
 what the group agreed to. A whole unsigned link can be replaced with another valid proposal. The link
-alone cannot identify its sender. For an independent check, open **Verify batch** on the signing page.
+alone cannot identify its sender. For an independent check, open **Verify batch** on the signing page
+(**Batch details** for a link batch on a phone).
 Click the fingerprint to copy its full value and compare it with the proposer through a trusted channel. The displayed
 fingerprint is the first 128 bits of the full 256-bit value. It covers the ordered transactions and
 collection method. Older links show a longer fingerprint here than in older releases.

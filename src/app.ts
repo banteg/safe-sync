@@ -112,6 +112,7 @@ const keyOf = (f: { chainId: number; safe: string }) => `${f.chainId}:${f.safe}`
 
 const dark = matchMedia('(prefers-color-scheme: dark)')
 const motion = matchMedia('(prefers-reduced-motion: reduce)')
+const narrow = matchMedia('(max-width: 680px)')
 const markUrl = document.querySelector<HTMLLinkElement>('link[rel=icon]')!.href
 const sandbox = (window as any).__SANDBOX__ as { fast?: boolean; rpcs: Record<string, string>; settings?: ReturnType<typeof settingsFrom> } | undefined
 // Local fixtures have their own finite set of chains. Discovery in the sandbox stays local, even if a default is down.
@@ -162,6 +163,13 @@ function applyAppearance() {
 }
 applyAppearance()
 dark.addEventListener('change', applyAppearance)
+// On phones the wallet and sharing tools live in different places. Close any menu
+// anchored to the old layout, without restarting the batch or its pending requests.
+narrow.addEventListener('change', () => {
+  if (S.mode !== 'batch' || S.settingsOpen) return
+  S.menu = false
+  update()
+})
 
 // A sticky action can reveal a field well outside the viewport. Let the browser bring focus into view.
 const focusAfterRender = (selector: string) => queueMicrotask(() => document.querySelector<HTMLElement>(selector)?.focus())
@@ -3203,71 +3211,76 @@ type StepAt = 'todo' | 'now' | 'done'
 const stepMark = (n: number, state: StepAt) => html`<span class=${`step-n ${state}`} aria-hidden="true">${state === 'done' ? '✓' : n}</span>`
 const SHARE_TIP = 'Signing sends nothing: your signature is only in this link and this browser. Send the link to the other signers, privately if the batch is private.'
 
-/**
- * Everything needed to pass a link batch on fits in one toolbar. For someone who signs here the toolbar is the last of
- * three steps across the card (connect, sign, share the link), each with its action beneath it (`flow`: where each step
- * is, the sign step's action, and what goes under the steps): a signer used to the Safe service expects signing to be
- * the end. Who has signed, and adding signatures sent here, head the Safes below (`signersHead`).
- */
 type Flow = { connect: StepAt; sign: StepAt; share: StepAt; signing: unknown; under: unknown }
-/** Once a link batch has every signature it needs, two steps: connect, execute. Passing the link on is a tool beside them. */
 type ExecFlow = { connect: StepAt; execute: StepAt; action: unknown }
+type FlowStep = { name: 'Connect' | 'Sign' | 'Share' | 'Execute'; state: StepAt; action: unknown }
+
+// Use the same steps and actions at every width. On a phone, keep just the next
+// action beside the complete link. A recipient can forward it without a wallet.
+function workflow(steps: FlowStep[], tools: TemplateResult, long: boolean) {
+  const execute = steps.length === 2
+  if (narrow.matches) {
+    const active = steps.find(s => s.state === 'now' && s.name !== 'Share')
+    return html`<ol aria-label="Progress" class="flow-stages">
+      ${steps.map((s, i) => html`<li class=${s.state} aria-current=${s.state === 'now' ? 'step' : nothing}>
+        ${stepMark(i + 1, s.state)}<span class="step-label">${s.name}</span>${s.state === 'done' ? html`<span class="sr-only"> complete</span>` : nothing}
+      </li>`)}
+    </ol>
+    <div class="flow-buttons">
+      ${active ? html`<div class="flow-act">${active.action}</div>` : nothing}
+      ${tools}
+    </div>`
+  }
+  return html`<div class=${execute ? 'flow exec-flow' : 'flow'}>
+    ${steps.map((s, i) => html`<div class=${`flow-step ${s.name === 'Share' ? 'share-step ' : ''}${s.state}`}>
+      <div class="flow-head">${stepMark(i + 1, s.state)}<span class="step-label">${s.name}</span>
+        ${s.name === 'Share' ? info(long ? LONG_TIP : SHARE_TIP) : i + 1 < steps.length
+          ? html`<i class=${s.state === 'done' ? 'flow-line done' : 'flow-line'} aria-hidden="true"></i>` : nothing}
+      </div>
+      <div class="flow-act">${s.action}</div>
+    </div>`)}
+    ${execute ? html`<div class="flow-tools">${tools}</div>` : nothing}
+  </div>`
+}
+
+const heldSignatures = () => S.rows.reduce((n, r) => n + Object.keys(r.sigs).length, 0)
+function signaturesOnly(held: number) {
+  if (!held || S.privatePage) return nothing
+  return html`<button class="ghost" role=${narrow.matches ? nothing : 'menuitem'} ?disabled=${!shareReady()}
+    @click=${() => { if (S.menu === 'share') closeMenu(); void copyShare(true) }}>
+    ${icon('signature')}${held === 1 ? 'Copy signature only' : 'Copy signatures only'}
+  </button>`
+}
+
 function signaturePanel(needsSignature: boolean, flow?: Flow, exec?: ExecFlow) {
-  const share = flow?.share
-  const rows = S.rows, held = rows.reduce((n, r) => n + Object.keys(r.sigs).length, 0)
-  const blocked = !shareReady(), long = S.urlReady && S.urlLength > MAX_MESSAGE
+  const held = heldSignatures(), long = S.urlReady && S.urlLength > MAX_MESSAGE
   const label = long ? (held ? 'Save signed file' : 'Save as file') : (held ? 'Copy signed link' : 'Copy link')
   const confirmation = long ? (held ? 'Signed file saved' : 'File saved') : (held ? 'Signed link copied' : 'Link copied')
   const complete = S.shareCopied === (long ? 'file' : 'link')
   const hint = long ? LONG_TIP : S.bar === 'behind' ? "Copy here to include everything. The address bar can't hold this batch." : nothing
   const more = S.menu === 'share'
-  // Keep the entire link easy to find, even when the next step is to sign or execute.
-  const next = exec ? false : share ? share === 'now' : !!S.account && !needsSignature && held > 0
+  const next = exec ? false : flow ? flow.share === 'now' : !!S.account && !needsSignature && held > 0
   const tools = html`<div class="signature-copy">
     <button class=${complete ? 'share-action good' : next ? 'share-action glint' : 'share-action'} aria-label=${label}
-      data-tip=${complete ? nothing : hint} ?disabled=${blocked} @click=${long ? saveSigned : () => void copyShare(false)}>
+      data-tip=${complete ? nothing : hint} ?disabled=${!shareReady()} @click=${long ? saveSigned : () => void copyShare(false)}>
       ${icon(complete ? 'check' : long ? 'download' : 'link')}<span data-alt=${complete ? label : confirmation}>${complete ? confirmation : label}</span>
     </button>
-    ${held && !S.privatePage ? html`<span class="share-more" data-menu="share">
+    ${!narrow.matches && held && !S.privatePage ? html`<span class="share-more" data-menu="share">
       <button class="ghost tool" aria-label="More sharing options" data-tip=${more ? nothing : 'More sharing options'}
         aria-haspopup="menu" aria-expanded=${more} @click=${() => toggleMenu('share')}>${icon('more')}</button>
-      ${more ? html`<span class="menu" role="menu" aria-label="More sharing options">
-        <button class="ghost" role="menuitem" ?disabled=${blocked} @click=${() => { closeMenu(); void copyShare(true) }}>
-          ${icon('signature')}${held === 1 ? 'Copy signature only' : 'Copy signatures only'}
-        </button>
-      </span>` : nothing}
+      ${more ? html`<span class="menu" role="menu" aria-label="More sharing options">${signaturesOnly(held)}</span>` : nothing}
     </span>` : nothing}
   </div>`
+  const steps: FlowStep[] = [], connect = flow?.connect ?? exec?.connect
+  if (connect) steps.push({ name: 'Connect', state: connect, action: walletButton('card') })
+  if (flow) steps.push({ name: 'Sign', state: flow.sign, action: flow.signing }, { name: 'Share', state: flow.share, action: tools })
+  if (exec) steps.push({ name: 'Execute', state: exec.execute, action: exec.action })
   return html`<div class="signature-panel">
     ${S.privatePage?.error ? html`<div class="errors" role="alert">Could not encrypt the updated link. Keep this tab open. <button @click=${syncUrl}>Try again</button></div>` : nothing}
-    ${flow ? html`<div class="flow">
-      <div class=${`flow-step ${flow.connect}`}>
-        <div class="flow-head">${stepMark(1, flow.connect)}<span class="step-label">Connect</span><i class=${flow.connect === 'done' ? 'flow-line done' : 'flow-line'} aria-hidden="true"></i></div>
-        <div class="flow-act">${walletButton('card')}</div>
-      </div>
-      <div class=${`flow-step ${flow.sign}`}>
-        <div class="flow-head">${stepMark(2, flow.sign)}<span class="step-label">Sign</span><i class=${flow.sign === 'done' ? 'flow-line done' : 'flow-line'} aria-hidden="true"></i></div>
-        <div class="flow-act">${flow.signing}</div>
-      </div>
-      <div class=${`flow-step share-step ${flow.share}`}>
-        <div class="flow-head">${stepMark(3, flow.share)}<span class="step-label">Share</span>${info(long ? LONG_TIP : SHARE_TIP)}</div>
-        <div class="flow-act">${tools}</div>
-      </div>
-    </div>${flow.under}`
-    : exec ? html`<div class="flow exec-flow">
-      <div class=${`flow-step ${exec.connect}`}>
-        <div class="flow-head">${stepMark(1, exec.connect)}<span class="step-label">Connect</span><i class=${exec.connect === 'done' ? 'flow-line done' : 'flow-line'} aria-hidden="true"></i></div>
-        <div class="flow-act">${walletButton('card')}</div>
-      </div>
-      <div class=${`flow-step ${exec.execute}`}>
-        <div class="flow-head">${stepMark(2, exec.execute)}<span class="step-label">Execute</span></div>
-        <div class="flow-act">${exec.action}</div>
-      </div>
-      <div class="flow-tools">${tools}</div>
-    </div>`
-    : tools}
+    ${steps.length ? workflow(steps, tools, long) : tools}
+    ${flow?.under}
     <span class=${S.shareCopied === 'signature' ? 'small good' : 'sr-only'} role="status">${complete ? confirmation : S.shareCopied === 'signature' ? 'Signature data copied' : ''}</span>
-    ${rows.some(r => r.unsaved && Object.keys(r.sigs).length) ? html`<span class="small warn">Storage unavailable. ${long ? 'Save the file' : 'Copy the link'} before closing.</span>` : nothing}
+    ${S.rows.some(r => r.unsaved && Object.keys(r.sigs).length) ? html`<span class="small warn">Storage unavailable. ${long ? 'Save the file' : 'Copy the link'} before closing.</span>` : nothing}
   </div>`
 }
 
@@ -3327,6 +3340,7 @@ function progressView() {
   const progress = [signs.length && `${signedWord} ${signed} of ${signs.length}`, proposals.length && `proposed ${proposed} of ${proposals.length}`].filter(Boolean).join(', ')
   const working = both ? 'Signing and proposing' : proposals.length ? 'Proposing' : signing
   const finished = both ? `Signed ${signs.length}, proposed ${proposals.length}` : `${proposals.length ? 'Proposed' : signedWord.replace(/^./, c => c.toUpperCase())} all ${yours.length}`
+  const signLabel = narrow.matches && S.rows.length === 1 ? 'Sign transaction' : action
   const confirming = S.rows.filter(approving).length
   const involved = !!S.account && S.rows.some(r => isOwner(r, S.account) || isDelegate(r, S.account!))
   const reading = S.rows.filter(loadingRow).length, read = S.rows.length - reading
@@ -3371,9 +3385,10 @@ function progressView() {
     share: !yours.length || remaining ? 'todo' : owed() ? 'now' : 'done',
     signing: !S.account || undecided ? html`<button disabled>Sign</button>`
       : S.signing ? html`<b>${working} ${Math.min(done + 1, yours.length)} of ${yours.length}</b><button @click=${() => stop()}>Pause</button>`
-      : remaining ? html`<button class="glint" @click=${signAll} ?disabled=${busy}>${icon('signature')}${S.waiting ? 'Waiting for wallet…' : action}</button>${done ? html`<span class="muted small">You ${progress}</span>` : nothing}`
+      : remaining ? html`<button class="glint" @click=${signAll} ?disabled=${busy}>${icon('signature')}${S.waiting ? 'Waiting for wallet…' : signLabel}</button>${done ? html`<span class="muted small">You ${progress}</span>` : nothing}`
       : html`<span class="done-msg">${finished}</span>`,
-    under: !S.account ? nothing : S.signing ? html`${bar}${signingNow}` : remaining || yours.length ? bar : nothing,
+    under: !S.account ? nothing : S.signing ? html`${bar}${signingNow}`
+      : narrow.matches && done > 1 && !remaining ? html`<span class="small muted" role="status">${finished}</span>` : bar,
   }
   // Fully signed: executing is what's left, for anyone with a wallet and gas. The step stands for every Safe that can go
   // now; one at a time, each on its own network.
@@ -3461,25 +3476,33 @@ function batchView() {
   </section>`
   if (!S.batch) return html`<section class="card">${busyLine('Checking batch…')}</section>`
   const b = S.batch, mode = signingOf(b), app = mode === 'service'
+  const compact = narrow.matches && mode === 'link'
+  const about = S.privatePage ? PROTECTED_TIP : app ? SIGNING_TEXT[mode].about : SIGNING_TEXT[mode].signer
   const url = mode === 'link' ? '' : `${base()}#${S.encoded}`
   const fingerprintTip = 'Copy full fingerprint'
   const own = !fullySigned() || S.rows.filter(x => status(x).kind === 'ready').length >= 2
   return html`
-  <section class="card batch">
+  <section class=${compact ? 'card batch compact' : 'card batch'}>
     <div class="title-row">
       <h1 tabindex="-1">${titleFor(b.txs)}</h1>
       <button class="ghost text-btn review-jump" @click=${reviewCalls}>Review calls${icon('jump')}</button>
     </div>
     <div class="batch-meta">
-      <span class="method small">${how(mode, !!S.privatePage)}${app ? SIGNING_TEXT[mode].label : SIGNING_TEXT[mode].status}${info(S.privatePage ? PROTECTED_TIP : app ? SIGNING_TEXT[mode].about : SIGNING_TEXT[mode].signer)}</span>
+      <span class="method small">${compact && !S.privatePage ? nothing : how(mode, !!S.privatePage)}${app ? SIGNING_TEXT[mode].label : SIGNING_TEXT[mode].status}${compact ? nothing : info(about)}</span>
       <button class="ghost verify-toggle" aria-expanded=${S.showFingerprint} aria-controls="batch-verification"
-        @click=${() => { S.showFingerprint = !S.showFingerprint; update() }}>${icon('fingerprint')}Verify batch${icon('down')}</button>
+        @click=${() => { S.showFingerprint = !S.showFingerprint; if (compact) S.showCode = false; update() }}>
+        ${compact ? 'Batch details' : html`${icon('fingerprint')}Verify batch`}${icon('down')}</button>
       <div id="batch-verification" ?hidden=${!S.showFingerprint}>
         <span class="small muted">Batch fingerprint</span>
         <button class="ghost fingerprint" aria-label=${`Copy full fingerprint for ${S.id}`} data-tip=${fingerprintTip}
           @click=${copyClick(batchKey(b), fingerprintTip)}>${S.id}${icon('copy')}</button>
+        ${compact && S.showFingerprint ? html`
+          <p class="small muted">${about}</p>
+          <p class="small muted">${S.urlReady && S.urlLength > MAX_MESSAGE ? LONG_TIP : SHARE_TIP}</p>
+          ${S.privatePage ? accessTools(S.privatePage.access) : signaturesOnly(heldSignatures())}
+        ` : nothing}
       </div>
-      ${S.privatePage ? accessTools(S.privatePage.access) : nothing}
+      ${S.privatePage && !compact ? accessTools(S.privatePage.access) : nothing}
       ${!url ? nothing : url.length > MAX_MESSAGE
         ? html`<button class="ghost text-btn batch-copy" data-tip=${LONG_TIP} @click=${() => saveFile(url, S.id)}>${icon('download')}Save as file</button>`
         : html`<button class="ghost text-btn batch-copy" @click=${copyClick(url, 'Copy signing link')}>${icon('link')}Copy link</button>`}
@@ -3831,12 +3854,16 @@ function home(e: MouseEvent) {
 function view(): TemplateResult {
   const wide = !S.settingsOpen && (S.mode === 'batch' || S.mode === 'compose' && S.stage === 3)
   const welcome = !S.settingsOpen && S.mode === 'compose' && S.stage === 1 && initial()
+  const phone = narrow.matches && !S.settingsOpen && S.mode === 'batch' && !!S.batch
+  const inPanel = phone && !S.account && S.rows.some(r => status(r).kind !== 'executed')
+  const settings = S.settingsOpen ? nothing : html`<button class="ghost icon-btn" aria-label="Settings" data-tip="Settings" @click=${openSettings}>${icon('settings')}</button>`
   return html`
-  <header><div class="topbar">
+  <header><div class=${phone ? 'topbar batch-bar' : 'topbar'}>
     <a class="brand" href=${location.pathname + location.search} @click=${home}><img src=${markUrl} width="34" height="34" alt="">Safe Sync</a>
     <span class="grow"></span>
-    ${S.settingsOpen ? nothing : html`<button class="ghost icon-btn" aria-label="Settings" data-tip="Settings" @click=${openSettings}>${icon('settings')}</button>`}
-    ${S.mode === 'batch' && !S.batch ? nothing : walletButton()}
+    ${phone ? nothing : settings}
+    ${(S.mode === 'batch' && !S.batch) || inPanel ? nothing : walletButton()}
+    ${phone ? settings : nothing}
   </div></header>
   ${S.walletError ? html`<div class="wallet-error" role="alert">${icon('alert')}<span class="grow">${S.walletError}</span>
     <button class="ghost icon-btn" aria-label="Dismiss wallet error" @click=${() => { S.walletError = ''; update() }}>${icon('close')}</button></div>` : nothing}

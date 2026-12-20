@@ -279,14 +279,51 @@ a.count:hover { color: var(--accent); background: var(--active); }
   .calls li { gap: 6px; }
   .calls .n { min-width: 14px; }
   .review-calls:has(.calls .n) .calls.single { padding-left: 20px; }
-  .flow { grid-template-columns: minmax(0, 1fr); gap: 6px; }
-  .flow-line { display: none; }
-  .flow-step { grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 5px; }
-  .flow-tools { min-height: 0; }
-  .flow-act { justify-content: flex-end; }
-  .share-step .flow-act { flex-direction: column; align-items: flex-end; gap: 3px; }
-  .share-step.now { margin: -4px -6px; padding: 4px 6px; }
-  .flow-act .menu { left: auto; right: 0; }
+  /* The header owns the connected account. Keep Settings in the same corner throughout. */
+  .batch-bar { height: 52px; }
+  .batch-bar .icon-btn { width: 44px; min-height: 44px; margin-right: -8px; }
+  .batch-bar .account { min-height: 44px; border-color: transparent; padding-inline: 2px; }
+  .batch-bar .wallet .menu { right: -42px; }
+
+  /* Join the two regions into one panel, keeping the review jump and wallet focus targets. */
+  .batch.compact { gap: 0; padding-block: 0; border-bottom: 0; border-radius: var(--radius) var(--radius) 0 0; }
+  .compact .title-row, .compact .batch-meta { gap: 0 6px; justify-content: space-between; margin: 0; }
+  .compact .review-jump, .compact .verify-toggle { min-height: 42px; margin: 0; padding-inline: 0; gap: 4px; }
+  .compact .verify-toggle { margin-left: auto; font-weight: 470; }
+  .compact #batch-verification:not([hidden]) { padding: 10px; margin-bottom: 10px; }
+  .compact #batch-verification p { margin-top: 5px; }
+  .compact #batch-verification button { min-height: 40px; }
+  .compact #batch-verification > button:last-child { padding-inline: 5px; margin-left: -6px; }
+  .compact .errors { margin-block: 6px 10px; }
+  .batch.compact + .sticky {
+    margin-top: calc(-1 * var(--gap)); border-top: 0; border-radius: 0 0 var(--radius) var(--radius);
+    padding-block: 0 var(--pad); grid-template-columns: minmax(0, 1fr);
+  }
+  .compact + .sticky::before { content: ""; border-top: 1px solid var(--line); margin-bottom: 7px; }
+  .signature-panel { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  /* Equal outer tracks centre Sign exactly over the space between the two actions. */
+  .flow-stages {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); gap: 8px;
+    list-style: none; padding: 0; margin: 0 0 4px; font-size: 12.5px;
+  }
+  .flow-stages:has(li:nth-child(2):last-child) { grid-template-columns: 1fr auto; }
+  .flow-stages li { display: flex; align-items: center; gap: 6px; }
+  .flow-stages .step-n { width: 21px; height: 20px; }
+  .flow-stages li:not(.now) .step-label { color: var(--muted); font-weight: 500; }
+  .flow-stages li:first-child::after, .flow-stages li:nth-child(3)::before { content: ""; flex: 1; height: 1px; background: var(--edge); }
+  .flow-stages li:first-child.done::after, .flow-stages li:nth-child(3):not(.todo)::before { background: var(--selected); }
+  .flow-buttons { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; align-items: start; }
+  .flow-act { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; }
+  .flow-act > b { order: 1; font-size: 12.5px; }
+  .flow-act > .busy:has(+ button) { order: 1; }
+  .signature-copy:only-child { grid-column: 1 / -1; }
+  .flow-buttons .flow-act > button, .flow-buttons .wallet > .connect, .signature-copy .share-action {
+    width: 100%; min-height: 44px; font-size: 12.5px; padding: 5px; white-space: normal; letter-spacing: -.03em;
+  }
+  .flow-buttons:has(.flow-act) > .signature-copy .icon, .flow-buttons .flow-act > button .icon,
+  .flow-buttons .wallet > .connect .icon, .share-action span::after { display: none; }
+  .flow-act .wallet .menu { left: 0; right: auto; }
+  .signature-panel .glint::before { display: none; }
   .signers { order: 1; flex-basis: 100%; }
   .checklist { padding-block: 8px; gap: 6px; }
   .share-review { margin-left: auto; flex-wrap: wrap; justify-content: flex-end; }
@@ -307,22 +344,21 @@ a.count:hover { color: var(--accent); background: var(--active); }
   .share-review button { grid-column: 1 / -1; }
   .share-review .code-fallback { grid-column: 1 / -1; }
   .fingerprint { font-size: 12px; }
-  .share-action { padding-inline: 8px; font-size: 12.5px; }
   .batch-meta { gap: 6px 12px; }
 }
 @media (max-width: 380px) {
   .review-calls .tap { font-size: 12px; }
-  .flow-head { gap: 5px; font-size: 13px; }
-  .flow-act .account { padding: 6px; gap: 5px; }
-  .flow-act .account .avatar, .flow-act .connect .icon { display: none; }
-  .share-action { gap: 4px; padding-inline: 6px; font-size: 12px; }
   .transactions tr:not(.details) { gap: 1px 5px; grid-template-columns: 18px minmax(0, 1fr) auto var(--actions); }
   .transactions tr .addr .mono { font-size: 12px; }
   .transactions tr td:nth-child(4) { font-size: 12.5px; }
 }
 
-@media (max-width: 350px) {
-  .share-step:has(.share-more) .info { display: none; }
+@media (max-width: 360px) {
+  .compact h1 { font-size: 15px; }
+  .compact .review-jump, .compact .verify-toggle, .compact .method, .flow-stages { font-size: 12px; gap: 3px; }
+  .flow-stages li { gap: 5px; }
+  .flow-buttons { gap: 6px; }
+  .flow-buttons .flow-act > button, .flow-buttons .wallet > .connect, .signature-copy .share-action { font-size: 12px; }
 }
 @media (pointer: coarse) {
   .verify-toggle, .fingerprint { min-height: 34px; }
