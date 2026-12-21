@@ -2825,6 +2825,55 @@ test.skipIf(!enabled)('a viewer sees one non-owner notice for the entire batch i
   }
 }, 30_000)
 
+test.skipIf(!enabled)('pending and cached proposer access stay with Safe API when switching signing links in one tab', async () => {
+  const p = await chrome.page(), txs = await Promise.all(SIMPLE_CHAIN_IDS.map(id => noop(id)))
+  const service = { ...signingFixture(txs[0]), txs, signing: undefined }
+  const deferLookup = () => p.js(`
+    const send = window.fetch
+    window.fetch = (url, init) => {
+      if (!String(url).startsWith('${sb.service.url(TWO)}/api/v2/delegates/')) return send(url, init)
+      window.fetch = send
+      return new Promise(resolve => { window.failLookup = () => resolve(new Response('unavailable', { status: 400 })) })
+    }`)
+  const failLookup = () => p.js('window.failLookup(); delete window.failLookup; await new Promise(requestAnimationFrame)')
+  const switchTo = async (signing: Batch['signing']) => {
+    const batch = { ...service, signing }
+    await p.js(`location.hash = ${JSON.stringify(await encodeBatch(batch))}`)
+    await p.until(`document.querySelector('.fingerprint')?.textContent === '${batchId(batch)}' &&
+      document.querySelectorAll('.transactions .count').length === 3`, 'the next batch with three loaded Safes')
+    if (!signing) await p.until(`${p.button('Propose 1 of 3')} && !document.querySelector('.transactions .ico.load')`, 'proposer access on the second network only')
+    expect((await p.text()).match(/Not an owner/g)).toHaveLength(signing ? 1 : 2)
+    expect(await p.js("return !!document.querySelector('.batch.viewer')")).toBe(signing === 'link')
+    expect(await p.js("return !!document.querySelector('.transactions .ico.load')")).toBe(false)
+    expect(await p.text()).not.toMatch(/Checking proposer access|Nothing left for you/)
+  }
+  sb.service.delegates.push({ chainId: TWO, safe: sb.team, delegate: EXECUTOR.address, delegator: A0.address, label: '', expiryDate: null })
+  try {
+    await p.go(app + '#' + await encodeBatch(service))
+    await deferLookup()
+    await connect(p, EXECUTOR)
+    await p.until("window.failLookup && document.querySelector('.transactions [aria-label^=\"Checking whether you can propose\"]')", 'a pending proposer check')
+    await switchTo('link')
+    await switchTo('onchain')
+    await failLookup()
+    expect(await p.text()).not.toContain("Couldn't check whether you're a proposer")
+    await switchTo(undefined)
+    const requests = sb.service.requests.length
+    await switchTo('link')
+    await switchTo('onchain')
+    expect(sb.service.requests.length).toBe(requests)
+    await switchTo(undefined)
+    await deferLookup()
+    await p.click('Refresh')
+    await p.until("window.failLookup", 'a fresh proposer check')
+    await failLookup()
+    expect(await p.text()).toContain("Couldn't check whether you're a proposer")
+  } finally {
+    sb.service.delegates.pop()
+    await leave(p)
+  }
+}, 30_000)
+
 test.skipIf(!enabled)('a non-owner can forward the original link and changing accounts restores the right step', async () => {
   const tx = await noop(THREE), b = signingFixture(tx)
   const proofs = await Promise.all([A0, A1].map(a => ownerProof(tx, a)))

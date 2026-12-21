@@ -1758,11 +1758,22 @@ function postProposal(r: Row, from: Address, sig: Hex) {
 // Proposers are the delegates an owner named in Safe{Wallet}: they propose signed, and their signature never counts.
 // Anyone else only views the link. Looked up once per account and chain, only where the account might propose.
 const needsDelegations = (r: Row, a: Address) => r.svc === 'ok' && (!r.proposed || r.trusted === false) && !isOwner(r, a) && needsWork(r)
+const delegationFor = (r: Row, a: Address) => r.mode === 'service' ? S.delegations[`${a}:${r.tx.chainId}`] : undefined
+function checkingDelegation(r: Row) {
+  if (!S.account) return false
+  const lookup = delegationFor(r, S.account)
+  return !!lookup && !lookup.data && needsDelegations(r, S.account)
+}
 function lookupDelegations(chainId: number, account: Address): DelegationLookup {
   const key = `${account}:${chainId}`
   if (S.delegations[key]) return S.delegations[key]
   const lookup: DelegationLookup = {
     promise: svc.delegations(chainId, account).then(data => { lookup.data = data }, e => {
+      if (S.delegations[key] !== lookup) return
+      if (!onPage() || S.account !== account || !S.rows.some(r => delegationFor(r, account) === lookup && needsDelegations(r, account))) {
+        delete S.delegations[key]
+        return
+      }
       lookup.data = []; S.notice = `Couldn't check whether you're a proposer on ${chainName(chainId)}: ${msg(e)}`
     }).finally(update),
   }
@@ -1775,7 +1786,7 @@ function findDelegations() {
   for (const r of S.rows) if (needsDelegations(r, a)) lookupDelegations(r.tx.chainId, a)
 }
 // As the service decides: for this Safe or all of the delegator's, named by a current owner, not expired.
-const isDelegate = (r: Row, a: Address) => !!S.delegations[`${a}:${r.tx.chainId}`]?.data?.some(d =>
+const isDelegate = (r: Row, a: Address) => !!delegationFor(r, a)?.data?.some(d =>
   (!d.safe || d.safe.toLowerCase() === r.tx.safe.toLowerCase()) && isOwner(r, d.delegator) && (!d.expiryDate || Date.parse(d.expiryDate) > Date.now()))
 
 const isOwner = (r: Row, a?: Address | null) => !!a && !!r.owners?.some(o => o.toLowerCase() === a.toLowerCase())
@@ -3778,7 +3789,7 @@ function rowIcon(r: Row, st: ReturnType<typeof status>) {
   if (r.uploadError) return mark('pending failed', r.uploadError)
   if (r.error) return mark('warn', r.error, '!')
   if (loadingRow(r)) return mark('load', 'Reading this Safe…')
-  if (S.account && !isOwner(r, S.account) && S.delegations[`${S.account}:${r.tx.chainId}`] && !S.delegations[`${S.account}:${r.tx.chainId}`].data) return mark('load', 'Checking whether you can propose this…')
+  if (checkingDelegation(r)) return mark('load', 'Checking whether you can propose this…')
   if (!S.account) return nothing
   if (r.proposing || (mine(r) && r.sigs[S.account.toLowerCase()].uploading)) return mark('pending', 'Uploading to the Safe service…')
   if (approving(r)) return r.unconfirmed?.[S.account.toLowerCase()] ? mark('pending failed', `Approval sent, not confirmed: ${r.unconfirmed[S.account.toLowerCase()]}`)
@@ -3983,7 +3994,7 @@ function progressView(role: 'participant' | 'viewer' | undefined) {
   const finished = confirming ? `You submitted ${signed} of ${S.rows.length} approvals`
     : S.rows.length > 1 ? `You ${progress}` : proposals.length ? 'Proposed' : signedWord.replace(/^./, c => c.toUpperCase())
   const reading = S.rows.filter(loadingRow).length, read = S.rows.length - reading
-  const lookingUp = S.account && S.rows.some(r => { const lookup = S.delegations[`${S.account}:${r.tx.chainId}`]; return lookup && !lookup.data })
+  const lookingUp = S.rows.some(checkingDelegation)
   const waitText = reading ? `Reading ${read} of ${S.rows.length} Safes` : lookingUp ? 'Checking proposer access…' : ''
   // Nothing found for you yet, and still reading: too early to say there's nothing, so the card shows the reading line alone.
   const undecided = !yours.length && !!waitText
