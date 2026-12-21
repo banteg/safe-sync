@@ -146,6 +146,14 @@
 .owner-value { min-width: 0; }
 .owner-value .tap { font-size: 12px; min-height: 24px; }
 .previous-owner { flex-basis: 100%; }
+.difference-note, .difference-values, .variant, .threshold { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 8px; min-width: 0; }
+.difference-note button.text-btn { color: var(--warn); padding: 0; }
+.difference-values { gap: 5px 12px; }
+.variant { padding: 2px 7px; border-radius: var(--control); background: var(--caution); color: var(--warn); }
+.variant b { min-width: 0; overflow-wrap: anywhere; font: 650 12.5px/1.5 var(--mono); }
+.variant-label { font: 550 12px/1.5 var(--sans); }
+.difference:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.calls .difference .n { color: var(--warn); border-color: var(--warn); }
 .calls > li:has(.owner-change) + li:has(.owner-change) { border-top: 1px solid var(--line); padding-top: 7px; }
 @container (width < 830px) {
   .owner-change { grid-template-columns: minmax(0, 1fr) auto; }

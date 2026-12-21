@@ -375,6 +375,7 @@ test.skipIf(!enabled)('a missing draft Safe and a failed preflight both prevent 
   await p.confirmRpc('Simulate')
   await p.until("document.querySelector('.errors')?.innerText.includes('deselect')", 'a partial batch is blocked')
   expect(await p.text()).toContain('already an owner')
+  expect(await p.js("return [...document.querySelectorAll('.change .targets .chip')].map(el => el.dataset.tip)")).toEqual([`Chain ${ONE}`])
   expect(await p.js("return !!document.querySelector('.share-review')")).toBe(false)
   await p.js("document.querySelector('.stages .stage').click()")
   await p.until("document.querySelectorAll('.pick.network').length === 2", 'the two specified chains')
@@ -840,17 +841,23 @@ function ownerRecord(chainId: number, address: string, fields: string): Answer {
     : { body: { ...base, abi: ownerAbi, compilation: { name } } }
 }
 
-test.skipIf(!enabled)('a cold three-chain signing link shares identical owner calls with distinct verified sources', async () => {
-  const calls = [
+function ownerCalls(threshold = 3n) {
+  return [
     encodeFunctionData({ abi: ownerAbi, functionName: 'swapOwner', args: [A0.address, A1.address, ACCOUNTS[2].address] }),
     encodeFunctionData({ abi: ownerAbi, functionName: 'swapOwner', args: ['0x0000000000000000000000000000000000000001', A0.address, ACCOUNTS[3].address] }),
     encodeFunctionData({ abi: ownerAbi, functionName: 'addOwnerWithThreshold', args: [EXECUTOR.address, 2n] }),
-    encodeFunctionData({ abi: ownerAbi, functionName: 'changeThreshold', args: [3n] }),
+    encodeFunctionData({ abi: ownerAbi, functionName: 'changeThreshold', args: [threshold] }),
   ]
-  const data = packMultiSend(calls.map(data => ({ to: sb.team, value: 0n, data })))
-  const txs: Tx[] = await Promise.all(SIMPLE_CHAIN_IDS.map(async id => ({
-    ...await noop(id), to: '0x40A2aCCbd92BCA938b02010E17A5b8929b49130D' as Address, operation: 1 as const, data,
-  })))
+}
+async function ownerMultiSend(id: number, calls: Hex[]): Promise<Tx> {
+  return { ...await noop(id), to: '0x40A2aCCbd92BCA938b02010E17A5b8929b49130D', operation: 1,
+    data: packMultiSend(calls.map(data => ({ to: sb.team, value: 0n, data }))) }
+}
+
+test.skipIf(!enabled)('a cold three-chain signing link shares identical owner calls with distinct verified sources', async () => {
+  const calls = ownerCalls()
+  const txs = await Promise.all(SIMPLE_CHAIN_IDS.map(id => ownerMultiSend(id, calls)))
+  const data = txs[0].data
   const encoded = await encodeBatch({ ...signingFixture(txs[0]), txs })
   const p = await chrome.page(), seen = await observeRequests(p), asked = await fakeSourcify(p, ownerRecord)
   const storage = () => seen.filter(r => r.method === 'eth_getStorageAt').map(r => r.url)
@@ -935,6 +942,68 @@ test.skipIf(!enabled)('a cold three-chain signing link shares identical owner ca
   await p.until(complete, 'all refreshed Safes')
   expect(storage().slice(before).sort()).toEqual([sb.rpc[TWO] + '/', sb.rpc[THREE] + '/'].sort())
   expect(asked).toHaveLength(abis)
+  await leave(p)
+}, 30_000)
+
+test.skipIf(!enabled)('one different threshold stays at the right call with its networks, exact encodings and folded warning', async () => {
+  const p = await chrome.page()
+  await fakeSourcify(p, ownerRecord)
+  const open = async (extra = 0) => {
+    const txs = await Promise.all(SIMPLE_CHAIN_IDS.map(id => {
+      const calls = ownerCalls(id === THREE ? 4n : 3n)
+      return ownerMultiSend(id, [...Array(extra).fill(calls[0]), ...calls])
+    }))
+    await p.go(app + '#' + await encodeBatch({ ...signingFixture(txs[0]), txs }))
+    await p.until("document.querySelector('.difference') && document.querySelectorAll('.change').length === 1", 'one aligned list', 5000)
+    return txs
+  }
+  const txs = await open(), link = await here(p)
+  const values = `return [...document.querySelectorAll('.variant')].map(v =>
+    [v.querySelector('.variant-label').textContent, v.querySelector('b').textContent])`
+  const expected = [[`Chain ${ONE} + Chain ${TWO}`, '3'], [`Chain ${THREE}`, '4']]
+  expect(await p.js(values)).toEqual(expected)
+  expect(await p.js(`return [...document.querySelectorAll('.calls li')].map(li =>
+    [li.querySelector('.fn').innerText, li.classList.contains('difference')])`)).toEqual([
+    ['swapOwner', false], ['swapOwner', false], ['addOwnerWithThreshold', false], ['changeThreshold', true],
+  ])
+  expect(await p.js("return document.querySelector('.difference .verified').dataset.tip")).toContain('Argument values differ')
+  await p.click('Verified ABI for changeThreshold, call 4')
+  expect(await p.js("return [...document.querySelectorAll('.call-verification .argument-bytes .unknown-bytes')].map(el => el.textContent)"))
+    .toEqual([ownerCalls(3n)[3], ownerCalls(4n)[3]])
+  expect(await p.js("return [...document.querySelectorAll('.call-verification dd')].map(el => el.textContent)")).toEqual(['3', '4'])
+  await checkNoOverflow(p)
+  await p.click(`Details for Chain ${THREE}`)
+  expect(await p.js("return document.querySelector('.details .kv').textContent")).toContain(safeTxHash(txs[2]))
+  await p.click('View raw')
+  expect(await p.js("return [...document.querySelectorAll('.raw-payload .wrap')].map(el => el.textContent)")).toEqual([txs[0].data, txs[2].data])
+  expect(await p.js("return document.activeElement.querySelector('.raw-payload .wrap').textContent")).toBe(txs[2].data)
+  await p.click('View calls')
+  expect(await p.js(values)).toEqual(expected)
+  expect(await here(p)).toBe(link)
+  await open(13)
+  await p.click('Show fewer')
+  expect(await p.js("return document.querySelectorAll('.calls > li').length")).toBe(5)
+  expect(await p.js(values)).toEqual(expected)
+  await checkNoOverflow(p)
+  await p.click('Call 17 differs')
+  await p.until("document.activeElement.matches('.difference') && document.querySelectorAll('.calls > li').length === 17", 'the expanded difference')
+  expect(await p.js(values)).toEqual(expected)
+  await leave(p)
+}, 30_000)
+
+test.skipIf(!enabled)('different transfer values keep all uint256 digits and distinguish two nonces on the same network', async () => {
+  const abi = parseAbi(['function transfer(address recipient, uint256 amount)'])
+  const p = await chrome.page(), tx = await noop(ONE), max = (1n << 256n) - 1n
+  await fakeSourcify(p, (chainId, address) => ({ body: { chainId, address, runtimeMatch: 'exact_match', abi } }))
+  const txs = [max, max - 1n].map((amount, i) => ({
+    ...tx, nonce: tx.nonce + i, to: EXECUTOR.address, data: encodeFunctionData({ abi, args: [A0.address, amount] }),
+  }))
+  await p.go(app + '#' + await encodeBatch({ ...signingFixture(txs[0]), txs }))
+  await p.until("document.querySelectorAll('.difference .variant').length === 2", 'both exact transfer amounts', 5000)
+  expect(await p.js(`return [...document.querySelectorAll('.variant')].map(v =>
+    [v.querySelector('.variant-label').textContent, v.querySelector('b').textContent])`))
+    .toEqual(txs.map((t, i) => [`Chain ${ONE} · nonce ${t.nonce}`, String(max - BigInt(i))]))
+  await checkNoOverflow(p)
   await leave(p)
 }, 30_000)
 

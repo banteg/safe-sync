@@ -22,7 +22,7 @@ import {
   approvals, approveData, approvedSig, encodeSigs, fileText, fixedBatchEncoding, rawSignatureText, findSigned, keepOwners, MAX_FILE, MAX_MESSAGE, MAX_SIGS, mergeSigs, readFile, signaturesFor, signedBatchUrl, type Held, type Merge, type SignedItem,
 } from './sharing'
 import * as verified from './verified'
-import { groupReviews, ownerChange, reviewKeys, startsOwnerList, type Review } from './review'
+import { groupReviews, ownerChange, reviewKeys, startsOwnerList, type Difference, type Review } from './review'
 import { createAccess, openLink, openProof, PRIVATE, privateProofBudget, proofSlot, readAccess, sealLink, sealProof, type Access } from './private'
 
 // ---------------------------------------------------------------- state
@@ -2434,13 +2434,24 @@ function selectorView(s: Step, inline = false) {
   </div>`
 }
 
-/** The arguments belong to the shared call. Each transaction keeps its own sources. */
-function verification(s: Step, path: string, txs: Tx[], labels: Record<string, string>) {
+type DifferenceView = Difference & { scope: Tx[] }
+const variantScope = (txs: Tx[], d: DifferenceView) => txs.map(tx => transactionLabel(tx, d.scope, true)).join(' + ')
+function differenceValues(d: DifferenceView, labels: Record<string, string>) {
+  return html`<span class="difference-values">${d.variants.map(({ txs, step }) => {
+    const arg = step.args[d.arg]
+    return html`<span class="variant"><span class="variant-label">${variantScope(txs, d)}</span>
+      <b>${argView(arg.param, arg.value, { labels })}</b></span>`
+  })}</span>`
+}
+
+/** Show each differing encoding with its own values. Keep verification evidence on the transaction. */
+function verification(s: Step, path: string, txs: Tx[], labels: Record<string, string>, d?: DifferenceView) {
   const o = s.from
   if (!o) return {}
   const tx = txs[0], count = txs.length, single = S.mode === 'batch' && S.rows.length === 1
   const used = o.impl ?? o.called
-  const tip = count > 1 ? `Verified ABI · Function verified for all ${count} transactions. See each transaction for its source.`
+  const tip = d ? `Same verified function for all ${count} transactions. Argument values differ.`
+    : count > 1 ? `Verified ABI · Function verified for all ${count} transactions. See each transaction for its source.`
     : `Verified ABI · ${used.name || short(used.address)}${o.impl ? ' (implementation)' : ''}${o.onchain ? ' · Safe proxy resolved on-chain' : ''}`
   const open = inspectedCalls.get(tx) === path
   const toggle = () => {
@@ -2454,9 +2465,12 @@ function verification(s: Step, path: string, txs: Tx[], labels: Record<string, s
     mark: html`<button class="verified" aria-label=${`Verified ABI for ${s.fn}, call ${path}`} aria-expanded=${open}
       data-tip=${open ? nothing : tip} @click=${toggle}>✓${icon('down')}</button>`,
     details: open ? html`<div class="call-verification">
-      ${selectorView(s, true)}
       <div class="small">${s.op ? 'DELEGATECALL' : 'CALL'} · ${s.value.toString()} wei · ${s.mutability} · ${tapAddr(s.target, labels)}</div>
-      ${s.args.length ? argumentsView(s, { safe: path.includes('.') ? undefined : tx.safe, labels, full: true }) : nothing}
+      ${(d?.variants ?? [{ txs, step: s }]).map(({ txs, step }) => html`
+        ${d ? html`<b class="small variant-label">${variantScope(txs, d)}</b>` : nothing}
+        ${selectorView(step, true)}
+        ${step.args.length ? argumentsView(step, { safe: path.includes('.') ? undefined : txs[0].safe, labels, full: true }) : nothing}
+      `)}
       ${single ? originView(o, path) : nothing}
     </div>` : nothing,
   }
@@ -2497,10 +2511,10 @@ function argView(p: AbiParameter, v: unknown, c: ArgCtx): unknown {
   return html`<span class="mono wrap">${s}</span>`
 }
 
-function argumentsView(s: Step, c: ArgCtx) {
+function argumentsView(s: Step, c: ArgCtx, d?: DifferenceView) {
   return html`<dl class="args">${s.args.map((a, i) => !c.full && s.nested?.index === i ? nothing : html`
     <dt>${a.name}${c.full ? html` <span class="small">${a.param.type}</span>` : nothing}</dt>
-    <dd>${argView(a.param, a.value, c)}${!i && startsOwnerList(s, c.safe) ? html` <span class="muted owner-start">Start of owner list</span>` : nothing}</dd>`)}
+    <dd>${d?.arg === i ? differenceValues(d, c.labels) : argView(a.param, a.value, c)}${!i && startsOwnerList(s, c.safe) ? html` <span class="muted owner-start">Start of owner list</span>` : nothing}</dd>`)}
   </dl>
   ${s.predictedAddress ? html`<div class="prediction"><span class="muted">Predicted address</span> <span>${argView({ type: 'address' }, s.predictedAddress, c)}</span></div>` : nothing}`
 }
@@ -2614,7 +2628,7 @@ function nestedToggle(name: string, calls: Step[]) {
   </button>`
 }
 
-function ownerSummary(s: Step, name: NonNullable<ReturnType<typeof ownerChange>>, labels: Record<string, string>, mark: TemplateResult, showPrevious: boolean) {
+function ownerSummary(s: Step, name: NonNullable<ReturnType<typeof ownerChange>>, labels: Record<string, string>, mark: TemplateResult, showPrevious: boolean, d?: DifferenceView) {
   const owner = (i: number) => html`<span class="owner-value"><span class="sr-only">${s.args[i].name}</span>${tapAddr(String(s.args[i].value), labels)}</span>`
   const swap = name === 'swapOwner'
   return html`<div class="owner-change">
@@ -2622,22 +2636,22 @@ function ownerSummary(s: Step, name: NonNullable<ReturnType<typeof ownerChange>>
     <div class="owner-values">
       ${swap ? html`<div class="owner-swap">${owner(1)}<span class="muted" aria-hidden="true">→</span>${owner(2)}</div>`
         : html`${name === 'changeThreshold' ? nothing : owner(name === 'removeOwner' ? 1 : 0)}
-          <span class="threshold"><span class="muted">Threshold</span> <b>${String(s.args.at(-1)!.value)}</b></span>`}
+          <span class="threshold"><span class="muted">Threshold</span> ${d ? differenceValues(d, labels) : html`<b>${String(s.args.at(-1)!.value)}</b>`}</span>`}
       ${showPrevious && (swap || name === 'removeOwner') ? html`<span class="previous-owner"><span class="muted">prevOwner</span> ${owner(0)}</span>` : nothing}
     </div>
     ${mark}
   </div>`
 }
 
-function callSummary(s: Step, labels: Record<string, string>, safe: string | undefined, mark: TemplateResult | undefined, showPrevious: boolean) {
+function callSummary(s: Step, labels: Record<string, string>, safe: string | undefined, mark: TemplateResult | undefined, showPrevious: boolean, d?: DifferenceView) {
   const name = ownerChange(s, safe)
-  if (name && mark) return ownerSummary(s, name, labels, mark, showPrevious)
+  if (name && mark && (!d || s.args[d.arg].name === '_threshold')) return ownerSummary(s, name, labels, mark, showPrevious, d)
   const value = s.value ? html` <span class="muted">with</span> ${s.value.toString()} wei` : nothing
   const operation = s.op === 1 ? html`<b class="bad">Delegatecall</b> ` : nothing
   const c: ArgCtx = { safe, labels, showBytes: !!s.nestedError }
   const [arg] = s.args
   const stacked = S.mode === 'batch' && narrow.matches && arg?.param.type === 'address'
-  const expanded = s.args.length > 1 || !s.nested && arg && (stacked || arg.param.type.includes('[') || arg.param.type === 'tuple'
+  const expanded = !!d || s.args.length > 1 || !s.nested && arg && (stacked || arg.param.type.includes('[') || arg.param.type === 'tuple'
     || typeof arg.value === 'string' && arg.value.length > 66)
   const call = s.raw
     ? html`${decoding(s) ? busyLine(s.op === 1 ? 'Decoding delegatecall…' : 'Decoding…')
@@ -2649,23 +2663,25 @@ function callSummary(s: Step, labels: Record<string, string>, safe: string | und
     : html`${operation}<span class="fn">${s.fn}</span>${expanded ? nothing
         : arg ? html`(<span class="muted">${arg.name}</span> ${argView(arg.param, arg.value, c)})` : s.from ? '()' : nothing}`
   return html`${call}${value}${failurePolicy(s)}${mark}
-    ${s.nestedError ? html`<span class="warn">${s.nestedError}</span>` : nothing}${expanded ? argumentsView(s, c) : nothing}`
+    ${s.nestedError ? html`<span class="warn">${s.nestedError}</span>` : nothing}${expanded ? argumentsView(s, c, d) : nothing}`
 }
 
 /** Number children within their parent, independently of the signed outer list and its call count. */
-function callList(list: Step[], txs: Tx[], labels: Record<string, string>, sharedTarget: boolean, showPrevious: boolean, parent = ''): TemplateResult {
+function callList(list: Step[], txs: Tx[], labels: Record<string, string>, sharedTarget: boolean,
+  { parent = '', showPrevious = false, difference }: { parent?: string; showPrevious?: boolean; difference?: DifferenceView } = {}): TemplateResult {
   const numbered = !!parent || list.length > 1
   return html`<ol class=${parent ? 'inner-calls' : numbered ? 'calls' : 'calls single'}>${list.map((s, i) => {
     const path = parent + (i + 1)
-    const { mark, details } = verification(s, path, txs, labels)
-    return html`<li>
+    const d = difference?.index === i ? difference : undefined
+    const { mark, details } = verification(s, path, txs, labels, d)
+    return html`<li class=${d ? 'difference' : nothing} tabindex=${d ? '-1' : nothing}>
       ${numbered ? html`<span class="n" aria-hidden="true">${i + 1}</span>` : nothing}
       <div class="call">
-        <div class="call-line">${callSummary(s, labels, parent ? undefined : txs[0].safe, mark, showPrevious)}
+        <div class="call-line">${callSummary(s, labels, parent ? undefined : txs[0].safe, mark, showPrevious, d)}
           ${s.look?.state === 'error' ? html`<button class="ghost" @click=${() => txs.forEach(tx => void retryLookup(s, tx))}>Retry lookup</button>` : nothing}</div>
         ${sharedTarget ? nothing : html`<div class="on"><span class="muted">on</span> <span>${tapAddr(s.target, labels)}</span></div>`}
         ${details}
-        ${s.nested ? callList(s.nested.calls, txs, labels, s.fn === 'multicall', false, path + '.') : nothing}
+        ${s.nested ? callList(s.nested.calls, txs, labels, s.fn === 'multicall', { parent: path + '.' }) : nothing}
       </div>
     </li>`
   })}</ol>`
@@ -2772,8 +2788,9 @@ function reviewView(txs: Tx[], labels: Record<string, string>) {
   const checked = S.mode === 'batch' ? S.rows.filter(r => r.tx.operation === 1 && r.owners).map(r => r.tx) : txs.filter(tx => tx.operation === 1)
   const inspected = txs.map(tx => inspectedCalls.get(tx))
   const source = inspected[0] ? S.viewing : null
-  const calls = guard([labelSource, S.mode, S.raw, narrow.matches, ...inspected, source, source?.state, source?.pick, ...S.toggledCalls, ...reviewed, ...checked],
-    () => reviewContent(txs, labels, reviewed, new Set(checked)))
+  const partial = S.mode === 'compose' && txs.length < S.prepared.length
+  const calls = guard([labelSource, S.mode, S.raw, partial, narrow.matches, ...inspected, source, source?.state, source?.pick, ...S.toggledCalls, ...reviewed, ...checked],
+    () => reviewContent(txs, labels, reviewed, new Set(checked), partial))
   const view = (raw: boolean, label: string) => html`<button class=${S.raw === raw ? 'seg on' : 'seg'} aria-pressed=${S.raw === raw} @click=${() => { S.raw = raw; update() }}>${label}</button>`
   return html`<section class=${S.mode === 'batch' ? 'card review-calls' : 'review-calls'} aria-labelledby="calls-heading">
     <div class="title-row calls-title">
@@ -2786,7 +2803,7 @@ function reviewView(txs: Tx[], labels: Record<string, string>) {
     ${calls}
   </section>`
 }
-function reviewContent(txs: Tx[], labels: Record<string, string>, reviewed: ReturnType<typeof reviewOf>[], checked: Set<Tx>) {
+function reviewContent(txs: Tx[], labels: Record<string, string>, reviewed: ReturnType<typeof reviewOf>[], checked: Set<Tx>, partial: boolean) {
   const groups = groupReviews(txs, reviewed, S.raw)
   const targets = new Set<Address>()
   for (const [i, tx] of txs.entries()) {
@@ -2796,9 +2813,21 @@ function reviewContent(txs: Tx[], labels: Record<string, string>, reviewed: Retu
   reviewColors().reserve(targets)
   const safes = new Set(txs.map(tx => tx.safe))
   const repeated = new Set(txs.map(keyOf)).size < txs.length
+  const scoped = groups.length > 1 || safes.size > 1 || repeated || partial
   const groupViews = groups.map((g, gi) => {
     const n = g.list.length, one = n > 0 && g.list.every(s => s.target === g.list[0].target)
     const tx = g.txs[0], whole = n <= CALLS_FOLD || (S.mode === 'batch') !== S.toggledCalls.has(gi)
+    const difference = g.difference && { ...g.difference, scope: txs }
+    const folded = difference && !whole && difference.index >= CALLS_SHOWN
+    const toggle = () => {
+      if (S.toggledCalls.has(gi)) S.toggledCalls.delete(gi)
+      else S.toggledCalls.add(gi)
+      update()
+    }
+    const showDifference = () => {
+      if (folded) toggle()
+      queueMicrotask(() => focusReview(document.querySelector(`.change[data-transactions~="${reviewId(tx)}"] .difference`)))
+    }
     const target = S.raw ? tx.to : one ? g.list[0].target : undefined
     const operation = tx.operation === 1 ? `DELEGATECALL${g.txs.every(t => checked.has(t)) ? ' to MultiSendCallOnly' : ''}` : 'CALL'
     const hidden = !S.raw && !whole ? [...allSteps(g.list.slice(CALLS_SHOWN))] : []
@@ -2812,12 +2841,17 @@ function reviewContent(txs: Tx[], labels: Record<string, string>, reviewed: Retu
     return html`<div class="change" tabindex="-1" role="group" aria-label=${S.raw ? 'Raw transaction data' : plural(n, 'call')}
         data-transactions=${g.txs.map(reviewId).join(' ')}>
       ${g.conflict ? html`<strong class="warn">Different decodings</strong>` : nothing}
+      ${difference ? html`<div class="difference-note small">
+        <button class="ghost text-btn" @click=${showDifference}>Call ${difference.index + 1} differs${icon('jump')}</button>
+        ${folded ? html`<span class="fn">${g.list[difference.index].fn}</span>
+          <span class="muted">${g.list[difference.index].args[difference.arg].name}</span>${differenceValues(difference, labels)}` : nothing}
+      </div>` : nothing}
       ${S.raw && g.txs.some(t => reviewOf(t).unresolved) ? html`<div class="small warn">Unverified calls · ${g.txs.filter(t => reviewOf(t).unresolved).map(t => transactionLabel(t, txs)).join(', ')}</div>` : nothing}
-      ${S.mode === 'batch' && !target && groups.length === 1 && !repeated ? nothing : html`<div class="calls-head">
+      ${S.mode === 'batch' && !target && !scoped ? nothing : html`<div class="calls-head">
         <span class="grow">${!S.raw && groups.length === 1 && !repeated && target
           ? html`<span class="muted">Target</span> ${self ? 'Safe' : tapAddr(target, labels)}`
           : html`<b>${S.raw ? `${operation} · ${tx.value} wei` : plural(n, 'call')}</b>${self ? ' on Safe' : target ? html` <span class="muted">on</span> ${tapAddr(target, labels)}` : nothing}`}</span>
-        ${groups.length > 1 || repeated ? html`<div class="targets">${[...scopes].map(([safe, rows]) => html`
+        ${scoped ? html`<div class="targets">${[...scopes].map(([safe, rows]) => html`
           ${safes.size > 1 ? html`<span class="target-safe">${tapAddr(safe, labels)}</span>` : nothing}
           <span class="chips">${rows.map(tx => repeated ? html`<span>${chainChip(tx.chainId)} nonce ${tx.nonce}</span>` : chainChip(tx.chainId))}</span>
         `)}</div>` : nothing}
@@ -2828,9 +2862,9 @@ function reviewContent(txs: Tx[], labels: Record<string, string>, reviewed: Retu
       </div>` : nothing}
       ${S.raw ? html`<div class="calls raw-payload mono"><span class="wrap">${tx.data}</span>${copyButton(tx.data, 'Copy calldata')}</div>
         ${S.mode === 'batch' && S.batch && signingOf(S.batch) === 'service' ? html`<a class="small" href=${`https://safe.eth.sh/calldata-decoder?calldata=${encodeURIComponent(tx.data)}`} target="_blank" rel="noopener noreferrer">View on ETH.sh ↗</a>` : nothing}`
-        : keyed(tx, callList(whole ? g.list : g.list.slice(0, CALLS_SHOWN), g.txs, labels, one, groups.length > 1))}
+        : keyed(tx, callList(whole ? g.list : g.list.slice(0, CALLS_SHOWN), g.txs, labels, one, { showPrevious: groups.length > 1, difference }))}
       ${unverified ? html`<span class="small warn">${unverified} unverified in hidden calls</span>` : hidden.some(decoding) ? busyLine('Decoding hidden calls…') : nothing}
-      ${!S.raw && n > CALLS_FOLD ? html`<button class="more-calls" aria-expanded=${whole} @click=${() => { S.toggledCalls.has(gi) ? S.toggledCalls.delete(gi) : S.toggledCalls.add(gi); update() }}>${icon('down')}${whole ? 'Show fewer' : `Show ${n - CALLS_SHOWN} more calls`}</button>` : nothing}
+      ${!S.raw && n > CALLS_FOLD ? html`<button class="more-calls" aria-expanded=${whole} @click=${toggle}>${icon('down')}${whole ? 'Show fewer' : `Show ${n - CALLS_SHOWN} more calls`}</button>` : nothing}
     </div>`
   })
   return html`

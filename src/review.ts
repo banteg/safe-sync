@@ -38,9 +38,41 @@ export function reviewKeys(tx: Tx, list: Step[]): Review {
   return { list, key, payload, complete: !unresolved && !pending, unresolved, pending }
 }
 
+export type Difference = { index: number; arg: number; variants: { txs: Tx[]; step: Step }[] }
+type Group = { txs: Tx[]; list: Step[]; conflict: boolean; difference?: Difference }
+
+// Only align flat calls with verified data. A call with no data is already fully described by its fields.
+// The wrapper, every position, operation, target, native value, argument meaning and owner annotation must agree.
+function sequence(tx: Tx, list: Step[]) {
+  if (!list.length || list.some(s => (!s.from && s.data !== '0x') || s.op || s.nested || s.nestedError || s.predictedAddress || s.allowFailure !== undefined)) return
+  return JSON.stringify([tx.operation, tx.to, tx.value, list.map(s => [
+    s.target, s.value.toString(), s.data.slice(0, 10), s.fn, s.mutability, s.args.map(a => [a.name, a.param]),
+    ownerChange(s, tx.safe), startsOwnerList(s, tx.safe),
+  ])])
+}
+
+// Each argument has already been decoded and checked against its canonical encoding. Compare exact bytes
+// everywhere except one changed call, then require a single scalar difference in that call's full inputs.
+function aligned(groups: Group[]): Group | undefined {
+  if (groups.length < 2) return
+  const first = groups[0]
+  const changed = first.list.map((s, i) => groups.some(g => g.list[i].data !== s.data))
+  const index = changed.indexOf(true)
+  if (index < 0 || changed.lastIndexOf(true) !== index) return
+  const step = first.list[index]
+  if (first.list.some((s, i) => i !== index && s.target === step.target && s.data.slice(0, 10) === step.data.slice(0, 10))) return
+  const variants = groups.map(g => ({ txs: g.txs, step: g.list[index] }))
+  const different = step.args.map((a, i) => variants.some(v => v.step.args[i].value !== a.value))
+  const arg = different.indexOf(true)
+  if (arg < 0 || different.lastIndexOf(true) !== arg) return
+  const { name, param } = step.args[arg]
+  if (name === 'prevOwner' || !/^(?:u?int\d*|address|bool|bytes\d+)$/.test(param.type)) return
+  return { ...first, txs: groups.flatMap(g => g.txs), difference: { index, arg, variants } }
+}
+
 /** Raw groups only the exact outer payload, including the MultiSend envelope. Decoded groups must also agree
  * on interpretation. Distinct transactions can share a display while keeping separate verification details. */
-export function groupReviews(txs: Tx[], reviews: Review[], raw: boolean) {
+export function groupReviews(txs: Tx[], reviews: Review[], raw: boolean): Group[] {
   const groups = new Map<string, { txs: Tx[]; review: Review }>()
   const interpretations = new Map<string, string>(), conflicts = new Set<string>()
   for (const [i, tx] of txs.entries()) {
@@ -53,5 +85,24 @@ export function groupReviews(txs: Tx[], reviews: Review[], raw: boolean) {
     if (group) group.txs.push(tx)
     else groups.set(id, { txs: [tx], review })
   }
-  return [...groups.values()].map(({ txs, review }) => ({ txs, list: review.list, conflict: conflicts.has(review.payload) }))
+  const exact: Group[] = [], candidates = new Map<string, Group[]>()
+  for (const { txs, review } of groups.values()) {
+    const group = { txs, list: review.list, conflict: conflicts.has(review.payload) }
+    exact.push(group)
+    if (raw || groups.size < 2 || group.conflict || !review.complete) continue
+    const signature = sequence(txs[0], group.list)
+    if (!signature) continue
+    if (!candidates.has(signature)) candidates.set(signature, [])
+    candidates.get(signature)!.push(group)
+  }
+  if (!candidates.size) return exact
+  const order = new Map(txs.map((tx, index) => [tx, index]))
+  const merged = new Map<Group, Group[]>()
+  for (const candidatesForSequence of candidates.values()) {
+    const single = aligned(candidatesForSequence)
+    if (!single) continue
+    single.txs.sort((a, b) => order.get(a)! - order.get(b)!)
+    candidatesForSequence.forEach((group, i) => merged.set(group, i ? [] : [single]))
+  }
+  return exact.flatMap(g => merged.get(g) ?? [g])
 }

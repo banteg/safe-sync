@@ -145,6 +145,41 @@ test('only a verified direct self-call with the exact Safe ABI gets an owner sum
   ]) expect(ownerChange({ ...step, ...override }, SAFE)).toBeUndefined()
 })
 
+test('one independently verified scalar can differ without hiding any other change or repeating the sequence', () => {
+  const at = (n: bigint) => encodeFunctionData({ abi: SAFE_ABI, functionName: 'changeThreshold', args: [n] })
+  const self = (data: Hex) => ({ to: SAFE, value: 0n, data })
+  const tx = (...data: Hex[]) => call(packMultiSend(data.map(self)), { to: MULTISEND, operation: 1 })
+  const a = tx(swap, swap, at(3n)), b = { ...a, chainId: 10 }, c = { ...tx(swap, swap, at(4n)), chainId: 8453 }
+  const explain = knows(fns(SAFE_ABI), proxy)
+  const together = (txs: Tx[], raw = false) => groupReviews(txs, txs.map(t => reviewKeys(t, describe(t, explain))), raw)
+  const groups = together([a, b, c])
+  expect(groups).toHaveLength(1)
+  expect(groups[0].difference).toMatchObject({ index: 2, arg: 0 })
+  expect(groups[0].difference!.variants.map(v => [v.txs, v.step.args[0].value])).toEqual([[[a, b], 3n], [[c], 4n]])
+  expect(together([a, c, b])[0].txs).toEqual([a, c, b])
+  expect(together([tx('0x', at(3n)), tx('0x', at(4n))])[0].difference?.index).toBe(1)
+  expect(together([a, b, c], true).map(g => g.txs)).toEqual([[a, b], [c]])
+  expect(together([a, b])[0].difference).toBeUndefined()
+  // No inferred correspondence between repeated or reordered functions or a change to the linked list.
+  const changedPrevious = encodeFunctionData({ abi: SAFE_ABI, functionName: 'swapOwner', args: [VAULT, OLD, NEW] })
+  const pairs: [Tx, Tx][] = [
+    [a, tx(at(4n), swap, swap)], [a, tx(swap, changedPrevious, at(4n))], [a, { ...c, value: '1' }],
+    [a, { ...c, to: VAULT }], [a, { ...c, operation: 0 }], [tx(swap, at(3n)), tx(changedPrevious, at(3n))],
+    [tx(at(1n), at(2n)), tx(at(1n), at(3n))], [tx(swap, threshold), tx(threshold, swap)],
+    [a, { ...c, data: packMultiSend([self(swap), self(swap), { ...self(at(4n)), value: 1n }]) }],
+    [a, { ...c, data: packMultiSend([self(swap), self(swap), { ...self(at(4n)), to: VAULT }]) }],
+    [a, tx(swap, '0x12345678', at(4n))],
+  ]
+  for (const pair of pairs) expect(together(pair)).toHaveLength(2)
+  const missing = [a, c].map(t => reviewKeys(t, describe(t, t === a ? explain : undefined)))
+  expect(groupReviews([a, c], missing, false)).toHaveLength(2)
+  const wrongName = knows(fns(parseAbi(['function changeThreshold(uint256 fee)'])), proxy)
+  const direct = [call(at(3n), { to: SAFE }), call(at(4n), { to: SAFE })]
+  expect(groupReviews(direct, direct.map((t, i) => reviewKeys(t, describe(t, i ? wrongName : explain))), false)).toHaveLength(2)
+  const nested = [call(wrap([configure])), call(wrap([encodeFunctionData({ abi: ABI, functionName: 'configureReserve', args: [SAFE, 1n] })]))]
+  expect(groupReviews(nested, nested.map(t => reviewKeys(t, describe(t, decode))), false)).toHaveLength(2)
+})
+
 test('multicall decodes exact children in order, with their own ABI provenance, and keeps the original arguments', () => {
   const extra = concat([configure, '0x01'])
   const data = encodeFunctionData({ abi: wrappers, functionName: 'multicall', args: [123n, [wrap([configure, extra]), '0x12345678']] })

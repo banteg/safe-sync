@@ -574,6 +574,9 @@ ui('Signing rows keep different Safe addresses and copy controls aligned', async
   }))
   await p.go(app + '#' + await encodeBatch({ title: '', created: Date.now(), txs, labels: {}, src: null, signing: 'link' }))
   await p.until("document.querySelectorAll('.transactions .count').length === 3", 'all signature counts', 3500)
+  expect(await p.js(`return [...document.querySelectorAll('.change .target-safe')].map(el =>
+    [el.querySelector('.tap').textContent, el.nextElementSibling.querySelector('.chip').dataset.tip])`))
+    .toEqual(txs.map(t => [t.safe, `Chain ${t.chainId}`]))
   await checkTable(p, true, false)
 }, 30_000)
 
