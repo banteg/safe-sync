@@ -479,12 +479,14 @@ async function retry(p: Pick) {
 const isSelected = (f: Pick) => f.selected && !!f.state
 const requestedTargets = () => S.d.requested?.filter(t => !S.d.excluded.includes(keyOf(t))) ?? []
 const missingRequested = () => requestedTargets().some(t => !S.found.some(f => keyOf(f) === keyOf(t) && isSelected(f)))
-/** Selected Safes, in the order their addresses were entered (lookups finish in any order). */
-function selected() {
+/** Display order follows entered addresses, regardless of which lookup finishes first. */
+function orderedSafes(includeExcluded = false) {
   const order = new Map<Address, number>()
   S.d.safes.forEach((s, i) => { const a = addressIn(s); if (a && !order.has(a)) order.set(a, i) })
-  return S.found.filter(isSelected).sort((a, b) => (order.get(a.safe) ?? -1) - (order.get(b.safe) ?? -1))
+  return S.found.filter(f => f.state && (includeExcluded || f.selected)).sort((a, b) => (order.get(a.safe) ?? -1) - (order.get(b.safe) ?? -1))
 }
+
+const selected = () => orderedSafes()
 
 /** Include missing targets and any Safes explicitly added in the picker. */
 function draftScope() {
@@ -2913,14 +2915,89 @@ function safesBody() {
   return html`${S.d.safes.map(block)}${reason ? html`<p class="reference-reason small muted">${reason}</p>` : nothing}`
 }
 
+/** Keep focus on a single option while browsing. Only activating it replaces draft edits. */
+function referencePicker(references: Pick[], current: Pick | undefined, reason: string, choose: (f: Pick) => void) {
+  // Expand colliding abbreviations, while the same address on several networks stays compact.
+  const addresses = new Map<string, Address | null>()
+  for (const { safe } of references) {
+    const label = short(safe).toLowerCase()
+    addresses.set(label, addresses.has(label) && addresses.get(label) !== safe ? null : safe)
+  }
+  const menu = () => document.getElementById('reference-options')!
+  const close = (restore = true) => {
+    const list = menu()
+    if (!list || list.hidden) return
+    const button = list.previousElementSibling as HTMLButtonElement
+    button.setAttribute('aria-expanded', 'false')
+    list.hidden = true
+    if (restore) button.focus({ preventScroll: true })
+  }
+  const move = (key = '') => {
+    const list = menu(), button = list.previousElementSibling as HTMLButtonElement
+    const options = [...list.querySelectorAll<HTMLButtonElement>('[role=option]')]
+    const active = options.indexOf(document.activeElement as HTMLButtonElement)
+    let i = active < 0 ? Math.max(0, references.findIndex(f => f === current)) : active
+    if (list.hidden) {
+      const { top, bottom } = button.getBoundingClientRect(), below = innerHeight - bottom
+      list.hidden = false
+      button.setAttribute('aria-expanded', 'true')
+      const above = below < Math.min(list.scrollHeight, 320) + 12 && top > below
+      list.classList.toggle('above', above)
+      list.style.maxHeight = `min(320px, ${Math.max(84, (above ? top : below) - 12)}px)`
+    }
+    if (key === 'Home') i = 0
+    else if (key === 'End') i = options.length - 1
+    else if (key.length === 1) {
+      for (let n = 1; n <= options.length; n++) {
+        const next = (i + n) % options.length
+        if (networkName(references[next].chainId).toLowerCase().startsWith(key.toLowerCase())) { i = next; break }
+      }
+    } else if (active >= 0) i = (i + (key === 'ArrowUp' ? -1 : 1) + options.length) % options.length
+    options[i].focus({ preventScroll: true })
+    options[i].scrollIntoView({ block: 'nearest' })
+  }
+  const keydown = (e: KeyboardEvent) => {
+    if (e.key === 'Escape' || e.key === 'Tab') {
+      if (e.key === 'Escape') e.preventDefault()
+      close()
+    } else if (['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key) || (!e.ctrlKey && !e.metaKey && /^[a-z0-9]$/i.test(e.key))) {
+      e.preventDefault(); move(e.key)
+    }
+  }
+  const choice = (f: Pick) => html`<span class="reference-choice">
+    ${logo(f.chainId)}
+    <span class="grow">
+      <span>${networkName(f.chainId)}${f.selected ? '' : ' (excluded)'}</span>
+      <span class="mono muted">${addresses.get(short(f.safe).toLowerCase()) ? short(f.safe) : f.safe}</span>
+    </span>
+    <span class="small muted nowrap">${f.state!.threshold} of ${f.state!.owners.length}</span>
+  </span>`
+  return html`<span class="reference-picker" @keydown=${keydown}
+    @focusout=${(e: FocusEvent) => { if (!(e.currentTarget as HTMLElement).contains(e.relatedTarget as Node | null)) close(false) }}>
+    <button class="select field reference-select" aria-label="Reference Safe" ?disabled=${!references.length}
+      aria-describedby=${reason ? 'reference-value reference-reason' : 'reference-value'}
+      aria-haspopup="listbox" aria-controls="reference-options" aria-expanded="false"
+      @mousedown=${(e: MouseEvent) => e.preventDefault()} @click=${() => menu().hidden ? move() : close()}>
+      <span class="grow" id="reference-value">${current ? choice(current) : S.looking.size ? 'Loading reference…' : S.d.startedFrom ? 'Saved reference (unavailable)' : 'Choose a Safe'}</span>
+      ${icon('down')}
+    </button>
+    <span id="reference-options" role="listbox" aria-label="Reference Safe" hidden>
+      ${references.map(f => html`<button role="option" tabindex="-1" aria-selected=${f === current}
+        aria-label=${`${networkName(f.chainId)}, ${f.safe}, ${f.state!.threshold} of ${f.state!.owners.length}${f.selected ? '' : ', excluded'}`}
+        @mousedown=${(e: MouseEvent) => e.preventDefault()} @click=${() => { close(); choose(f) }}>
+        ${choice(f)}${icon('check')}
+      </button>`)}
+    </span>
+  </span>`
+}
+
 function ownersEditor() {
-  const t = targetOwners(), references = S.found.filter(f => f.state), current = references.find(f => keyOf(f) === S.d.startedFrom)
+  const t = targetOwners(), references = orderedSafes(true), current = references.find(f => keyOf(f) === S.d.startedFrom)
   const reason = referenceReason(current)
   const { rows, threshold } = ownerIssues(t)
   const changed = () => { S.previousTarget = null; S.errors = []; edited() }
-  const changeReference = (e: Event) => {
-    const f = references.find(f => keyOf(f) === (e.target as HTMLSelectElement).value)
-    if (!f || f === current) return
+  const changeReference = (f: Pick) => {
+    if (f === current) return
     const { owners, threshold, startedFrom, manualReference } = S.d
     S.previousTarget = { owners, threshold, startedFrom, manualReference }
     S.errors = []; S.ownerCheck = false; setReference(f, true); edited()
@@ -2971,20 +3048,7 @@ function ownersEditor() {
     <div class="reference">
       <div>
         <div class="field-name">Reference Safe${info('Copies the owners and threshold into your draft. The default uses the most common owner set, then its most common threshold. Ties go to the first listed Safe.')}</div>
-        <span class="select field reference-select">
-          <span class="reference-choice" aria-hidden="true">${current ? html`
-            ${logo(current.chainId)}
-            <span class="grow">
-              <span>${networkName(current.chainId)}${current.selected ? '' : ' (excluded)'}</span>
-              <span class="mono muted">${short(current.safe)}</span>
-            </span>
-            <span class="small muted nowrap">${current.state!.threshold} of ${current.state!.owners.length}</span>`
-          : S.looking.size ? 'Loading reference…' : S.d.startedFrom ? 'Saved reference (unavailable)' : 'Choose a Safe'}</span>
-          <select aria-label="Reference Safe" aria-describedby=${reason ? 'reference-reason' : nothing} ?disabled=${!references.length} @change=${changeReference}>
-            ${!current ? html`<option value=${S.d.startedFrom} selected disabled>${S.looking.size ? 'Loading reference…' : S.d.startedFrom ? 'Saved reference (unavailable)' : 'Choose a Safe'}</option>` : nothing}
-            ${references.map(f => html`<option value=${keyOf(f)} .selected=${keyOf(f) === S.d.startedFrom}>${networkName(f.chainId)} · ${short(f.safe)} · ${fmt([f.state!.threshold, f.state!.owners.length])}${f.selected ? '' : ' (excluded)'}</option>`)}
-          </select>${icon('down')}
-        </span>
+        ${referencePicker(references, current, reason, changeReference)}
       </div>
       <label class="check">
         <span class="field-name">Threshold</span>

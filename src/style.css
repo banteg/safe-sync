@@ -183,8 +183,8 @@ input[aria-invalid=true], .field.invalid, select[aria-invalid=true] { border-col
 .select > .logo { position: absolute; left: 12px; pointer-events: none; width: 19px; height: 19px; }
 .select > .logo + select { padding-left: 40px; }
 /* Keep native menus over compact labels. A long option can widen both the control and the page in WebKit. */
-.reference-select, .pick-nonce { overflow: hidden; }
-.reference-select select, .pick-nonce select {
+.pick-nonce { overflow: hidden; }
+.pick-nonce select {
   position: absolute; inset: 0; height: 100%; padding: 0; opacity: 0; overflow: hidden; cursor: pointer;
 }
 button, .button {

@@ -140,7 +140,23 @@ span.choice-label, .field-name { display: inline-flex; align-items: center; font
 .reference { display: grid; grid-template-columns: minmax(0, 1fr) 140px; gap: 12px; }
 .reference > div, .reference label { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; align-items: stretch; gap: 4px; }
 .reference .check select { align-self: stretch; }
+.reference-picker { display: grid; position: relative; grid-template-columns: minmax(0, 1fr); }
+.reference-picker button { min-width: 0; text-align: left; }
 .reference-select { padding: 6px 32px 6px 10px; min-height: 35px; }
+.reference-select[aria-expanded=true] { border-color: var(--accent); }
+.reference-select[aria-expanded=true] > .icon { transform: rotate(180deg); }
+#reference-options {
+  z-index: 5; position: absolute; inset: calc(100% + 5px) 0 auto; padding: 4px;
+  border: 1px solid var(--edge); border-radius: var(--radius); background: var(--card);
+  box-shadow: var(--float); overflow-y: auto; overscroll-behavior: contain; scroll-padding: 4px;
+}
+#reference-options.above { inset-block: auto calc(100% + 5px); }
+#reference-options button { display: flex; width: 100%; min-height: 40px; padding: 7px; border-color: transparent; }
+#reference-options button:hover { background: var(--chip); }
+#reference-options button[aria-selected=true] { background: var(--active); }
+#reference-options button:focus-visible { outline-offset: -2px; }
+#reference-options button > .icon { color: var(--accent); stroke-width: 2.5; }
+#reference-options button[aria-selected=false] > .icon { visibility: hidden; }
 .reference-choice { display: flex; align-items: center; gap: 8px; flex: 1; font-weight: 520; color: var(--fg); }
 .reference-choice .logo { width: 18px; height: 18px; }
 .reference-choice .grow { display: flex; gap: 1px 12px; align-items: baseline; flex-wrap: wrap; }

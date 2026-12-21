@@ -202,7 +202,8 @@ ui('Discovery distinguishes a threshold-only change, supports bulk selection and
   expect(await p.js("return document.activeElement.textContent.trim()")).toBe('Undo')
   await click(p, '[data-undo="0"]')
   expect(await p.js(owners)).toEqual(initial)
-  await p.js("const select = document.querySelector('.reference-select select'); select.selectedIndex = 2; select.dispatchEvent(new Event('change'))")
+  await click(p, '.reference-select')
+  await click(p, '#reference-options [role=option]:nth-child(3)')
   expect(await p.js("return document.querySelector('select[aria-label=Threshold]').value")).toBe('1')
   await click(p, '.undo-reference button')
   expect(await p.js(owners)).toEqual(initial)
@@ -216,6 +217,52 @@ ui('Discovery distinguishes a threshold-only change, supports bulk selection and
   expect(await p.text()).toContain('Already in the owner list.')
   await keys(p, 'Escape', 27)
   expect(await p.js('return document.activeElement.dataset.swap')).toBe('0')
+}, 30_000)
+
+ui('Reference picker supports keyboard and pointer selection, dismisses cleanly and keeps edits on reselect', async () => {
+  const p = await load()
+  await click(p, '.network:nth-child(2)')
+  await p.click('Continue with 2 Safes')
+  const active = () => p.js("return document.activeElement.ariaLabel")
+  const edited = () => p.js("return [...document.querySelectorAll('input[data-owner]')].map(el => el.value)")
+  const before = await edited()
+  expect(before).toHaveLength(2)
+  await p.js("document.querySelector('.reference-select').focus()")
+  await keys(p, 'ArrowDown', 40)
+  expect(await active()).toContain(`Chain ${SIMPLE_CHAIN_IDS[0]}`)
+  await keys(p, 'ArrowDown', 40)
+  expect(await active()).toContain('excluded')
+  await keys(p, 'End', 35)
+  expect(await active()).toContain('1 of 2')
+  await keys(p, 'Home', 36)
+  expect(await active()).toContain('2 of 2')
+  await keys(p, 'ArrowUp', 38)
+  expect(await active()).toContain('1 of 2')
+  await keys(p, 'Escape', 27)
+  expect(await active()).toBe('Reference Safe')
+  expect(await edited()).toEqual(before)
+  await keys(p, 'Enter', 13)
+  await keys(p, 'Enter', 13)
+  expect(await edited()).toEqual(before)
+  expect(await p.js("return document.querySelector('.undo-reference') === null")).toBe(true)
+  await keys(p, ' ', 32)
+  expect(await p.js("return document.querySelector('.reference-select').ariaExpanded")).toBe('true')
+  await keys(p, 'Tab', 9)
+  expect(await active()).toBe('Threshold')
+  expect(await p.js("return document.querySelector('.reference-select').ariaExpanded")).toBe('false')
+  const pointer = async (selector: string) => {
+    const pos = await p.js(`const r = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }`)
+    for (const type of ['mousePressed', 'mouseReleased']) await p.cdp('Input.dispatchMouseEvent', { type, ...pos, button: 'left', clickCount: 1 })
+  }
+  await pointer('.reference-select')
+  expect(await p.js("return document.querySelector('.reference-select').ariaExpanded")).toBe('true')
+  await pointer('h1')
+  expect(await p.js("return document.querySelector('#reference-options').hidden")).toBe(true)
+  await pointer('.reference-select')
+  await pointer('#reference-options [role=option]:last-child')
+  expect(await active()).toBe('Reference Safe')
+  expect(await p.js("return document.querySelector('select[aria-label=Threshold]').value")).toBe('1')
+  expect(await edited()).toHaveLength(0)
 }, 30_000)
 
 ui('The reference compares owner sets before thresholds, breaks ties in display order and respects an override', async () => {
@@ -255,7 +302,8 @@ ui('The reference compares owner sets before thresholds, breaks ties in display 
   await click(p, '.network:nth-child(2)')
   await p.click('Continue with 3 Safes')
   expect(await reason()).toBe(explanation)
-  await p.js("const select = document.querySelector('.reference-select select'); select.selectedIndex = 2; select.dispatchEvent(new Event('change'))")
+  await click(p, '.reference-select')
+  await click(p, '#reference-options [role=option]:nth-child(3)')
   expect(await reason()).toBeUndefined()
   await p.click('← Back')
   await p.until("document.querySelector('.comparison')", 'comparison with the chosen Safe')
@@ -264,8 +312,9 @@ ui('The reference compares owner sets before thresholds, breaks ties in display 
 }, 30_000)
 
 ui('discovery saves the group together and picks the first entered Safe on a tie, even if it finishes last', async () => {
-  const p = await load(), first = ACCOUNTS[2].address
-  const safes = [first, sb.team, ACCOUNTS[3].address]
+  const p = await load(), first = '0x1234' + '5'.repeat(32) + '6789'
+  // First and last collide when abbreviated.
+  const safes = [first, sb.team, '0x1234' + '6'.repeat(32) + '6789']
   await p.js(`localStorage.setItem('safesync:draft', JSON.stringify({ safes: ${JSON.stringify(safes)}, signing: 'service' }))`)
   // Give all three addresses the sandbox Safe's state. Hold the first until the others are on screen.
   await p.cdp('Page.addScriptToEvaluateOnNewDocument', { source: `
@@ -291,6 +340,23 @@ ui('discovery saves the group together and picks the first entered Safe on a tie
   expect(saved.startedFrom).toBe(`${SIMPLE_CHAIN_IDS[0]}:${first}`)
   expect(saved.threshold).toBe(2)
   expect(await p.js('return window.draftWrites')).toBeLessThanOrEqual(2)
+  await p.click('Continue with 9 Safes')
+  for (const width of [320, 561, 1280]) {
+    await resize(p, width)
+    await click(p, '.reference-select')
+    const options = await p.js(`
+      const menu = document.querySelector('#reference-options')
+      const r = menu.getBoundingClientRect()
+      if (r.left < 0 || r.right > innerWidth || r.top < 0 || r.bottom > innerHeight || menu.scrollHeight <= menu.clientHeight || menu.scrollWidth > menu.clientWidth) return false
+      return [...menu.querySelectorAll('[role=option]')].map(o => [o.ariaSelected, !!o.querySelector('.logo'), o.querySelector('.mono').innerText])
+    `)
+    expect(options).toEqual(safes.flatMap((safe, i) => SIMPLE_CHAIN_IDS.map((_, j) => [String(!i && !j), true, safe === sb.team ? short(safe) : safe])))
+    await keys(p, 'End', 35)
+    expect(await p.js("return document.activeElement.getBoundingClientRect().bottom <= document.querySelector('#reference-options').getBoundingClientRect().bottom")).toBe(true)
+    await keys(p, 'Escape', 27)
+  }
+  await p.click('← Back')
+  await p.until(p.button('Continue with 9 Safes'), 'original selection')
   await p.type('[data-address="2"]', 'eth:' + first.toLowerCase())
   expect(await p.text()).toContain('This address is already listed.')
   expect(await p.js("return document.querySelector('.footer .primary').disabled")).toBe(true)
