@@ -1062,9 +1062,15 @@ ui('The compact file controls import a payload, reopen a batch and add signature
   await p.until(p.button('Sign 3'), 'the three local calls', 5000)
   await p.click('Sign 3')
   await p.confirmRpc('Sign')
-  await p.until("document.body.innerText.includes('Signed all 3')", 'a signature on every Safe', 5000)
+  await p.until("document.body.innerText.includes('You signed 3 of 3')", 'a signature on every Safe', 5000)
   // The lower threshold on the final Safe puts Execute next to only that count.
   await p.until(p.button('Execute'), 'the single ready row', 5000)
+  expect(await p.js("return [...document.querySelectorAll('.transactions .count')].map(el => el.ariaLabel)"))
+    .toEqual(['1 of 2 signatures', '1 of 2 signatures', '1 of 1 signatures'])
+  expect(await p.js("return !!document.querySelector('.sticky [role=progressbar]')")).toBe(false)
+  expect(await p.js("return document.querySelector('.status-jump').innerText")).toContain('ready to execute')
+  await click(p, '.status-jump')
+  expect(await p.js("return !!document.activeElement.querySelector('.exec')")).toBe(true)
   await checkTable(p, true)
   await p.cdp('Emulation.setTouchEmulationEnabled', { enabled: true })
   for (const width of [320, 351, 390, 680, 681, 1280]) {

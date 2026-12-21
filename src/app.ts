@@ -2539,8 +2539,10 @@ function reviewId(tx: Tx) {
   if (!reviewIds.has(tx)) reviewIds.set(tx, String(++nextReviewId))
   return reviewIds.get(tx)!
 }
-function transactionLabel(tx: Tx, scope: Tx[]) {
-  const multiple = scope.some(t => t.chainId === tx.chainId && t.safe !== tx.safe)
+function transactionLabel(tx: Tx, scope: Target[], compact = false) {
+  const chain = scope.filter(t => t.chainId === tx.chainId)
+  if (compact && chain.length === 1) return chainName(tx.chainId)
+  const multiple = chain.some(t => t.safe !== tx.safe)
   return `${networkName(tx.chainId)}${multiple ? ' · ' + tx.safe : ''} · nonce ${tx.nonce}`
 }
 function focusReview(target: HTMLElement | null) {
@@ -3635,7 +3637,7 @@ function preparationRow(p: Prep, labels: Record<string, string>, shared: boolean
     ${shared ? nothing : html`<td class="safe-cell">${safeAddr(p.chainId, p.safe, labels, S.d.signing === 'service')}</td>`}
     <td class="nonce-cell">${queuedAhead(p) ? nonceSelect(p) : p.tx ? nonceText(p.tx.nonce) : nothing}</td>
     ${note === undefined ? nothing : html`<td class="grow-cell small">${note}</td>`}
-    <td class="row-actions">${p.tx ? disclose(open, `Details for ${chainName(p.chainId)}`, toggle) : nothing}</td>
+    <td class="row-actions">${p.tx ? disclose(open, `Details for ${transactionLabel(p.tx, S.prepared, true)}`, toggle) : nothing}</td>
   </tr>
   ${open ? html`<tr class="details"><td colspan=${(note === undefined ? 5 : 6) - Number(shared)}>
     ${k !== 'ready' && !lookupAllowed() && p.tx!.data.length >= 10 ? lookupChoice() : nothing}
@@ -3770,11 +3772,12 @@ const queueLink = (tx: { chainId: number; safe: string }) => { const s = chainOf
  */
 function sigCount(r: Row, st: ReturnType<typeof status>) {
   const n = validSigs(r).length, t = r.threshold!, queue = r.mode === 'service' && queueLink(r.tx)
+  const tally = `${n} of ${t} ${r.mode === 'onchain' ? 'approvals' : 'signatures'}`
   const cls = n === 0 && r.proposed ? 'count proposed' : n >= t ? 'count full' : 'count', style = `--t: ${t}`
   const body = html`${st.text}<span class="dashes" aria-hidden="true">${Array.from({ length: t }, (_, i) => html`<i class=${i < n ? 'on' : ''}></i>`)}</span>`
   return queue
-    ? html`<a class=${cls} style=${style} href=${queue} target="_blank" rel="noopener" data-tip=${st.detail ?? nothing} @click=${(e: Event) => e.stopPropagation()}>${body}</a>`
-    : html`<span class=${cls} style=${style} data-tip=${st.detail ?? nothing}>${body}</span>`
+    ? html`<a class=${cls} aria-label=${`Open queue · ${tally}`} style=${style} href=${queue} target="_blank" rel="noopener" data-tip=${st.detail ?? nothing} @click=${(e: Event) => e.stopPropagation()}>${body}</a>`
+    : html`<span class=${cls} role="img" aria-label=${tally} style=${style} data-tip=${st.detail ?? nothing}>${body}</span>`
 }
 
 
@@ -3923,6 +3926,48 @@ function nonOwnerWhileCollecting() {
     S.rows.every(r => r.svc !== 'loading' && r.owners?.length && !isOwner(r, S.account) && status(r).kind === 'collecting')
 }
 
+function outsideAction(r: Row) {
+  if (!S.account || canSign(r) || canPropose(r)) return
+  const st = status(r)
+  if (st.kind !== 'collecting') return st.text
+  if (approving(r)) return 'Confirming approval'
+  if (mine(r)) return r.mode === 'onchain' ? 'You approved' : 'You signed'
+  if (proposedByMe(r)) return 'You proposed'
+  return r.proposed ? 'Already proposed' : 'Not an owner'
+}
+
+/** Jump to the actual record. Inspecting a row never changes which transactions the wallet can sign. */
+function transactionShortcuts(b: Batch) {
+  const rows = S.rows
+  if (rows.length < 2) return nothing
+  const jump = (label: string, r: Row, tone = '') => {
+    const id = `transaction-${reviewId(r.tx)}`
+    return html`<button class=${`ghost text-btn status-jump ${tone}`} aria-controls=${id}
+      @click=${() => focusReview(document.getElementById(id))}>${label}${icon('jump')}</button>`
+  }
+  const label = (r: Row) => transactionLabel(r.tx, b.txs)
+  const outside = !S.account || S.signing ? [] : rows.filter(outsideAction)
+  const partial = outside.length > 0 && outside.length < rows.length
+  const stopped = rows.filter(r => status(r).kind === 'blocked')
+  const unknown = rows.filter(r => reviewOf(r.tx).unresolved)
+  const failed = rows.filter(wouldRevert)
+  const ready = rows.filter(r => status(r).kind === 'ready')
+  const waiting = !partial && rows.find(r => status(r).kind === 'collecting' && (mine(r) || proposedByMe(r)))
+  const point = (list: Row[], message: string, tone = '') =>
+    jump(`${list.length === 1 ? label(list[0]) + ' ·' : list.length} ${message}`, list[0], tone)
+  const state = failed.length ? point(failed, 'would revert', 'bad')
+    : stopped.length ? point(stopped, 'blocked', 'bad')
+    : unknown.length ? point(unknown, 'unverified', 'warn')
+    : ready.length ? point(ready, 'ready to execute', 'good')
+    : waiting ? jump(signingOf(b) === 'onchain' ? 'Waiting for approvals' : 'Waiting for signatures', waiting)
+    : nothing
+  const shown = failed.length ? failed : stopped.length ? stopped : unknown.length ? unknown : ready
+  const redundant = (shown === ready || shown === stopped) && outside.length === shown.length && outside.every((r, i) => r === shown[i])
+  const excluded = !partial || redundant ? nothing
+    : jump(outside.length === 1 ? `Excluded · ${label(outside[0])} · ${outsideAction(outside[0])}` : `${outside.length} excluded`, outside[0])
+  return html`${state}${excluded}`
+}
+
 function progressView() {
   // An owner's work is signing (or approving on-chain: sent counts as done, the chain confirms it); a proposer's is
   // proposing what nobody has proposed yet.
@@ -3935,13 +3980,15 @@ function progressView() {
   const signed = signs.filter(isDone).length, proposed = proposals.filter(proposedByMe).length
   const done = signed + proposed, remaining = yours.length - done
   const both = signs.length > 0 && proposals.length > 0
-  const action = [signs.length - signed && `${sign} ${signs.length - signed}`, proposals.length - proposed && `propose ${proposals.length - proposed}`].filter(Boolean).join(', ').replace(/^./, c => c.toUpperCase())
-  const progress = [signs.length && `${signedWord} ${signed} of ${signs.length}`, proposals.length && `proposed ${proposed} of ${proposals.length}`].filter(Boolean).join(', ')
+  const scope = remaining < S.rows.length ? ` of ${S.rows.length}` : ''
+  const action = [signs.length - signed && `${sign} ${signs.length - signed}`, proposals.length - proposed && `propose ${proposals.length - proposed}`].filter(Boolean).join(', ').replace(/^./, c => c.toUpperCase()) + scope
+  const progress = [signs.length && `${signedWord} ${signed} of ${both ? signs.length : S.rows.length}`,
+    proposals.length && `proposed ${proposed} of ${both ? proposals.length : S.rows.length}`].filter(Boolean).join(', ')
   const working = both ? 'Signing and proposing' : proposals.length ? 'Proposing' : signing
-  const finished = both ? `Signed ${signs.length}, proposed ${proposals.length}`
-    : (proposals.length ? 'Proposed' : signedWord.replace(/^./, c => c.toUpperCase())) + (yours.length > 1 ? ` all ${yours.length}` : '')
   const singleSign = S.rows.length === 1 && !S.waiting
   const confirming = S.rows.filter(approving).length
+  const finished = confirming ? `You submitted ${signed} of ${S.rows.length} approvals`
+    : S.rows.length > 1 ? `You ${progress}` : proposals.length ? 'Proposed' : signedWord.replace(/^./, c => c.toUpperCase())
   const involved = !!S.account && S.rows.some(r => isOwner(r, S.account) || isDelegate(r, S.account!))
   const reading = S.rows.filter(loadingRow).length, read = S.rows.length - reading
   const lookingUp = S.account && S.rows.some(r => { const lookup = S.delegations[`${S.account}:${r.tx.chainId}`]; return lookup && !lookup.data })
@@ -3964,8 +4011,6 @@ function progressView() {
   const wanted = S.rows.some(r => { const k = status(r).kind; return k === 'collecting' || ((k === 'loading' || k === 'unknown') && !Object.keys(r.sigs).length) })
   const execStep = fullySigned()
   const stepped = mode === 'link' && wanted && (S.account ? yours.length > 0 || undecided : true)
-  // One thing to sign needs no bar beside its step's mark.
-  const bar = !yours.length || stepped && yours.length < 2 ? nothing : progressBar(done, yours.length, 'Your progress')
   const ready = S.rows.filter(r => status(r).kind === 'ready').length
   const cur = S.current
   const signingNow = cur ? html`<div class="current">
@@ -3987,9 +4032,8 @@ function progressView() {
     signing: S.signing ? html`<button @click=${() => stop()}>Pause</button>`
       : html`<button class="glint" aria-label=${singleSign ? 'Sign transaction' : nothing} @click=${requestSign} ?disabled=${busy || undecided}>
         ${icon('signature')}${S.waiting ? 'Waiting for wallet…' : singleSign || undecided ? 'Sign' : action}</button>`,
-    under: !S.account ? nothing : S.signing ? html`<b>${working} ${Math.min(done + 1, yours.length)} of ${yours.length}</b>${bar}${signingNow}`
-      : !remaining && done > 1 ? html`<span class="small muted" role="status">${finished}</span>`
-      : html`${done && remaining ? html`<span class="muted small">You ${progress}</span>` : nothing}${bar}`,
+    under: !S.account ? nothing : S.signing ? html`<b>${working} ${Math.min(done + 1, yours.length)} of ${yours.length}</b>${signingNow}`
+      : done && S.rows.length > 1 ? html`<span class="small muted" role="status">You ${progress}</span>` : nothing,
   }
   // Fully signed: executing is what's left, for anyone with a wallet and gas. The step stands for every Safe that can go
   // now; one at a time, each on its own network.
@@ -4006,17 +4050,16 @@ function progressView() {
     ${!S.account && mode === 'link' ? nothing : !S.account ? html`<div class="row connect-row">
       <strong class="grow">${ready ? `${ready} ready to execute` : onchain ? 'On-chain approvals' : 'Signatures'}</strong>${walletButton('card')}</div>`
     : S.signing ? html`<div class="row"><b class="grow">${working} ${Math.min(done + 1, yours.length)} of ${yours.length}</b><button @click=${() => stop()}>Pause</button></div>
-      ${bar}
       ${signingNow}`
     : remaining ? html`<div class="row">
         <strong class="grow" role="status">You ${progress}</strong>
         <button class="glint" @click=${requestSign} ?disabled=${busy}>${icon('signature')}${S.waiting ? 'Waiting for wallet…' : action}</button>
-      </div>${bar}`
+      </div>`
     : yours.length ? html`<div class="row">
         <span class="done-msg grow">✓ ${finished}${(uploading && !notUploaded) || confirming ? html` <span class="muted small">${confirming ? 'confirming…' : 'uploading…'}</span>` : nothing}</span>
         ${notUploaded ? html`<button @click=${refresh}>Retry upload (${notUploaded})</button>` : nothing}
         ${manual.length ? html`<button aria-label="Copy signatures" @click=${() => copyAction('export')}>${copyLabel('export', 'Copy signatures', 'signature')}${manual.map(r => chainChip(r.tx.chainId))}</button>` : nothing}
-      </div>${bar}`
+      </div>`
     : undecided ? nothing
     : involved ? html`<div class="muted">Nothing left for you to ${sign}</div>`
     : nonOwnerWhileCollecting() ? html`<div class="muted small" role="status">Not an owner</div>` : nothing}
@@ -4113,6 +4156,7 @@ function batchView() {
     ${viewer ? signaturePanel({ viewerTitle: titleRow }) : titleRow}
     <div class="batch-meta">
       ${mode === 'link' ? html`<span class="method small">${how(mode, !!S.privatePage)}${method.label}</span>` : nothing}
+      ${transactionShortcuts(b)}
       ${transactionsJump()}
       <div id="batch-verification" ?hidden=${!S.showFingerprint}>
         <span class="small muted">Batch fingerprint</span>
@@ -4155,10 +4199,11 @@ function signingRecord(r: Row, b: Batch, own: boolean, compact: boolean, shared:
   const reading = loadingRow(r) && r !== S.current
   const conflict = !reading && r.others.some(o => !o.isExecuted) && needsWork(r)
   const conflictText = `Another transaction is queued at nonce ${r.tx.nonce}`
+  const identity = transactionLabel(r.tx, b.txs, true)
   const toggle = () => { r.open = !r.open; update() }
   const retry = compact && (st.kind === 'blocked' || st.kind === 'unknown' || st.kind === 'waiting' || conflict
     || (st.kind === 'ready' && S.account && gasOf(r).low))
-  const reread = html`<button class="ghost refresh" aria-label=${compact ? `Refresh ${chainName(r.tx.chainId)}` : `Read ${chainName(r.tx.chainId)} again`}
+  const reread = html`<button class="ghost refresh" aria-label=${compact ? `Refresh ${identity}` : `Read ${identity} again`}
     data-tip="Read this Safe again" ?disabled=${reading || S.signing || S.executing || S.waiting}
     @click=${(e: Event) => { e.stopPropagation(); refreshRow(r) }}>${icon('refresh')}${compact ? 'Refresh' : nothing}</button>`
   const network = networkCell(r.tx.chainId, compact, shared ? safeLink(r.tx, undefined, app) : undefined)
@@ -4212,15 +4257,18 @@ function signingRecord(r: Row, b: Batch, own: boolean, compact: boolean, shared:
   </div>`
   const row = compact ? html`<div class="transactions">
     ${signersHead(html`<div class="identity">${network}${safe}${nonce}</div>`, html`<div class="single-state">${state}</div>`)}
-  </div>` : html`<tr class=${`${multiple ? 'click' : ''} ${r === S.current ? 'active' : ''} ${st.kind === 'executed' ? 'done' : ''}`}
+  </div>` : html`<tr id=${`transaction-${reviewId(r.tx)}`} tabindex="-1"
+    class=${`${multiple ? 'click' : ''} ${r === S.current ? 'active' : ''} ${st.kind === 'executed' ? 'done' : ''}`}
     @click=${multiple ? toggle : nothing}>
     <td class="ico-cell">${rowIcon(r, st)}</td>
     <td>${network}</td>
     ${shared ? nothing : html`<td class="safe-cell">${safe}</td>`}
     <td class="nonce-cell" @click=${(e: Event) => e.stopPropagation()}>${nonce}</td>
     <td class="grow-cell">${state}</td>
-    ${multiple ? html`<td class="review-cell small">${reviewStatus(r.tx)}${simulated(r) ? html`<div class="good">Simulation passed</div>` : simulationNote(r)}</td>` : nothing}
-    <td class="row-actions">${reread}${multiple ? disclose(!!r.open, `Details for ${chainName(r.tx.chainId)}`, toggle) : nothing}</td>
+    ${multiple ? html`<td class="review-cell small">${reviewStatus(r.tx)}
+      ${st.kind === 'collecting' && outsideAction(r) ? html`<div class="muted">${outsideAction(r)}</div>` : nothing}
+      ${simulated(r) ? html`<div class="good">Simulation passed</div>` : simulationNote(r)}</td>` : nothing}
+    <td class="row-actions">${reread}${multiple ? disclose(!!r.open, `Details for ${identity}`, toggle) : nothing}</td>
   </tr>
   ${multiple && r.open ? html`<tr class="details"><td colspan=${shared ? 6 : 7}>${details}</td></tr>` : nothing}`
   return { row, footer }
