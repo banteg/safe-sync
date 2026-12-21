@@ -124,6 +124,7 @@
 .targets .chips { gap: 4px; }
 .calls-head .mono { font-size: 12px; }
 .calls, .inner-calls { margin: 0; padding: 0; list-style: none; display: grid; gap: 8px; font: 12.5px/1.55 var(--mono); letter-spacing: -.02em; }
+.raw-payload { grid-template-columns: minmax(0, 1fr) auto; align-items: start; }
 .calls li { display: flex; align-items: baseline; gap: var(--call-gap); }
 .calls .n { flex: none; min-width: var(--number-width); color: var(--dim); font-size: 12px; text-align: right; padding-right: calc(var(--call-gap) - 2px); user-select: none; border-right: 1px solid var(--edge); }
 .review-calls:has(.calls > li > .n) .calls.single { padding-left: calc(var(--number-width) + var(--call-gap)); }

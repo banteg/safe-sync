@@ -5,6 +5,7 @@ import { expect, test } from 'bun:test'
 import { concat, encodeFunctionData, encodePacked, parseAbi, size, toFunctionSelector, type AbiFunction, type Address, type Hex } from 'viem'
 import { allSteps, describe, packMultiSend, SAFE_ABI, unpackMultiSend, type Explainer, type Step, type Tx } from '../src/safe'
 import { exact, type Origin } from '../src/verified'
+import { groupReviews, reviewKeys } from '../src/review'
 
 const SAFE = '0x6d447e544D01a59cb0774763bf15526574CffFeD' as Address
 const VAULT = '0x2889302a794dA87fBF1D6Db415C1492194663D13' as Address
@@ -97,6 +98,39 @@ const wrappers = parseAbi([
 ])
 const wrap = (data: Hex[]) => encodeFunctionData({ abi: wrappers, functionName: 'multicall', args: [data] })
 const decode = knows([...fns(ABI), ...fns(wrappers)])
+
+test('display groups use the exact signed envelope and independent, matching interpretations', () => {
+  const a = call(swap, { to: SAFE }), b = { ...a, chainId: 10, nonce: 45 }
+  const [first] = describe(a, knows(fns(SAFE_ABI), proxy))
+  const [second] = describe(b, knows(fns(SAFE_ABI), {
+    called: { chainId: 10, address: SAFE, name: 'SafeProxy' }, onchain: { runtimeHash: '0xab', blockNumber: 100n },
+    impl: { ...contract(VAULT, 'SafeL2'), chainId: 10, asOf: 2 },
+  }))
+  const groups = (tx: Tx, step = second, raw = false) => groupReviews([a, tx], [reviewKeys(a, [first]), reviewKeys(tx, [step])], raw)
+  expect(groups(b)).toHaveLength(1)
+  expect(groups(b)[0].txs).toEqual([a, b])
+  expect(first.from?.impl?.name).toBe('Safe')
+  expect(second.from?.impl?.name).toBe('SafeL2')
+  expect(groups({ ...b, safe: VAULT })).toHaveLength(2) // the first argument is only a list marker for the Safe itself
+  for (const changed of [{ operation: 1 as const }, { value: '1' }, { to: VAULT }, { data: threshold }]) {
+    for (const raw of [true, false]) expect(groups({ ...b, ...changed }, second, raw)).toHaveLength(2)
+  }
+  const [unknown] = describe(b)
+  expect(groups(b, unknown).map(g => g.conflict)).toEqual([false, false])
+  for (const change of [
+    { fn: 'other' }, { target: VAULT }, { op: 1 }, { value: 1n }, { predictedAddress: NEW },
+    { mutability: 'payable' as const }, { allowFailure: false }, { data: threshold },
+    { args: second.args.map(arg => ({ ...arg, name: 'recipient' })) },
+    { args: second.args.map(arg => ({ ...arg, param: { type: 'uint160' } })) },
+  ]) {
+    expect(groups(b, { ...second, ...change }).map(g => g.conflict)).toEqual([true, true])
+    expect(groups(b, { ...second, ...change }, true)).toHaveLength(1)
+  }
+  const nested = (index: number, calls: Step[]) => reviewKeys(a, [{ ...first, nested: { index, calls } }])
+  const outer = nested(0, [first, second])
+  expect(nested(1, [first, second]).key).not.toBe(outer.key)
+  expect(nested(0, [second, unknown]).key).not.toBe(nested(0, [unknown, second]).key)
+})
 
 test('multicall decodes exact children in order, with their own ABI provenance, and keeps the original arguments', () => {
   const extra = concat([configure, '0x01'])

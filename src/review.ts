@@ -1,0 +1,43 @@
+// Display only. Every transaction keeps its original bytes, nonce, hash and independently verified sources.
+import { SENTINEL, type Step, type Tx } from './safe'
+
+/** Only the previous owner in a verified Safe self-call uses this address as a list marker. */
+export function startsOwnerList(s: Step, safe: string) {
+  if (!s.from || s.target.toLowerCase() !== safe.toLowerCase() || s.op !== 0 || s.args[0]?.name !== 'prevOwner' || s.args[0].value !== SENTINEL) return false
+  const types = s.args.map(a => a.param.type).join(',')
+  return (s.fn === 'swapOwner' && types === 'address,address,address')
+    || (s.fn === 'removeOwner' && types === 'address,address,uint256')
+}
+
+// Different implementations can supply the same verified interpretation. Compare every argument's name,
+// type (including tuple components) and exact value. An unresolved call cannot inherit another's evidence.
+function meaning(s: Step, safe: string): unknown {
+  return [s.target, s.op, s.value, s.data, s.fn, s.mutability, s.args, !!s.from, s.look?.state, s.look?.why, startsOwnerList(s, safe),
+    s.allowFailure, s.predictedAddress, s.nestedError, s.nested?.index, s.nested?.calls.map(child => meaning(child, safe))]
+}
+
+export type Review = { list: Step[]; payload: string; key: string; complete: boolean }
+export function reviewKeys(tx: Tx, list: Step[]): Review {
+  const payload = JSON.stringify([tx.operation, tx.to, tx.value, tx.data])
+  const key = payload + '\n' + JSON.stringify(list.map(s => meaning(s, tx.safe)), (_, v) => typeof v === 'bigint' ? v.toString() : v)
+  const decoded = (s: Step): boolean => (!!s.from || s.data === '0x') && !s.nestedError && (!s.nested || s.nested.calls.every(decoded))
+  return { list, key, payload, complete: list.every(decoded) }
+}
+
+/** Raw groups only the exact outer payload, including the MultiSend envelope. Decoded groups must also agree
+ * on interpretation. Distinct transactions can share a display while keeping separate verification details. */
+export function groupReviews(txs: Tx[], reviews: Review[], raw: boolean) {
+  const groups = new Map<string, { txs: Tx[]; review: Review }>()
+  const interpretations = new Map<string, string>(), conflicts = new Set<string>()
+  for (const [i, tx] of txs.entries()) {
+    const review = reviews[i], { payload, key, complete } = review
+    if (complete) {
+      if (interpretations.has(payload) && interpretations.get(payload) !== key) conflicts.add(payload)
+      interpretations.set(payload, key)
+    }
+    const id = raw ? payload : key, group = groups.get(id)
+    if (group) group.txs.push(tx)
+    else groups.set(id, { txs: [tx], review })
+  }
+  return [...groups.values()].map(({ txs, review }) => ({ txs, list: review.list, conflict: conflicts.has(review.payload) }))
+}

@@ -1411,6 +1411,7 @@ export type Arg = { name: string; param: AbiParameter; value: unknown }
  */
 export type Step = {
   target: Address; op: number; value: bigint; data: Hex; fn: string; args: Arg[]; raw?: Hex; from?: Origin; look?: Look
+  mutability?: AbiFunction['stateMutability']
   // The original argument stays intact for Raw and the technical view. Only the summary replaces it with its calls.
   nested?: { index: number; calls: Step[] }
   nestedError?: string
@@ -1486,7 +1487,7 @@ export function describe(tx: Pick<Tx, 'to' | 'value' | 'data' | 'operation' | 's
     if (data === '0x') return { ...at, fn: value ? 'send native' : '(empty call)', args: [] }
     const e = explain?.(to, data, op) ?? NOT_LOOKED_UP
     if (!('fn' in e)) return { ...at, fn: `unknown ${data.slice(0, 10)}`, args: [], raw: data, look: e }
-    const s: Step = { ...at, fn: e.fn.name, args: argsOf(e.fn, e.args), from: e.from }
+    const s: Step = { ...at, fn: e.fn.name, mutability: e.fn.stateMutability, args: argsOf(e.fn, e.args), from: e.from }
     // This factory passes the salt and initialization code through unchanged. A delegatecall
     // would execute CREATE2 in another account's context, even with the same verified ABI.
     if (op === 0 && same(to, IMMUTABLE_CREATE2_FACTORY) && !e.from.impl && toFunctionSignature(e.fn) === 'safeCreate2(bytes32,bytes)') {

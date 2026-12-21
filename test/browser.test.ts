@@ -824,21 +824,22 @@ const ownerAbi = parseAbi([
   'function addOwnerWithThreshold(address owner, uint256 _threshold)',
   'function changeThreshold(uint256 _threshold)',
 ])
-// The same ABI on all three local chains. Only ONE also has a Sourcify record for the proxy.
+// The same owner ABI on all three local chains. ONE has a verified proxy and a different implementation.
 function ownerRecord(chainId: number, address: string, fields: string): Answer {
   const base = { chainId: String(chainId), address, runtimeMatch: 'exact_match' }
   if (address === sb.team) {
     if (chainId !== ONE) return { status: 404, body: { ...base, match: null, runtimeMatch: null, creationMatch: null } }
     return fields === 'proxyResolution'
-      ? { body: { ...base, proxyResolution: { isProxy: true, implementations: [{ address: singleton130 }] } } }
+      ? { body: { ...base, proxyResolution: { isProxy: true, implementations: [{ address: A4.address }] } } }
       : { body: { ...base, abi: [], compilation: { name: 'SafeProxy' } } }
   }
-  if (address !== singleton130) return { status: 404 }
-  return fields === 'sources' ? { body: { ...base, sources: { 'SafeL2.sol': { content: 'contract SafeL2 {}' } } } }
-    : { body: { ...base, abi: ownerAbi, compilation: { name: 'SafeL2' } } }
+  if (address !== (chainId === ONE ? A4.address : singleton130)) return { status: 404 }
+  const name = chainId === ONE ? 'Safe' : 'SafeL2'
+  return fields === 'sources' ? { body: { ...base, sources: { [name + '.sol']: { content: `contract ${name} {}` } } } }
+    : { body: { ...base, abi: ownerAbi, compilation: { name } } }
 }
 
-test.skipIf(!enabled)('a cold three-chain signing link resolves missing Safe proxies and groups identical owner calls by ABI origin', async () => {
+test.skipIf(!enabled)('a cold three-chain signing link shares identical owner calls with distinct verified sources', async () => {
   const calls = [
     encodeFunctionData({ abi: ownerAbi, functionName: 'swapOwner', args: [A0.address, A1.address, ACCOUNTS[2].address] }),
     encodeFunctionData({ abi: ownerAbi, functionName: 'swapOwner', args: ['0x0000000000000000000000000000000000000001', A0.address, ACCOUNTS[3].address] }),
@@ -852,17 +853,20 @@ test.skipIf(!enabled)('a cold three-chain signing link resolves missing Safe pro
   const encoded = await encodeBatch({ ...signingFixture(txs[0]), txs })
   const p = await chrome.page(), seen = await observeRequests(p), asked = await fakeSourcify(p, ownerRecord)
   const storage = () => seen.filter(r => r.method === 'eth_getStorageAt').map(r => r.url)
-  const complete = "document.querySelectorAll('.change .verified').length === 8 && !document.querySelector('.change .busy')"
+  const complete = "document.querySelectorAll('.change').length === 1 && document.querySelectorAll('.change .verified').length === 4 && !document.querySelector('.change .busy')"
   await p.go(app + '#' + encoded)
   await p.until(complete, 'all twelve owner calls decoded through two different routes', 8000)
   const names = ['swapOwner', 'swapOwner', 'addOwnerWithThreshold', 'changeThreshold']
-  expect(await p.js("return [...document.querySelectorAll('.change')].map(g => [...g.querySelectorAll('.call .fn')].map(f => f.textContent))")).toEqual([names, names])
-  const groups = await summaries(p)
-  expect(groups.map(g => g.undecoded)).toEqual([false, false])
-  expect(groups[0].text).toContain(String(ONE))
-  for (const id of [TWO, THREE]) expect(groups[1].text).toContain(String(id))
+  expect(await p.js("return [...document.querySelectorAll('.change .call .fn')].map(f => f.textContent)")).toEqual(names)
+  expect(await p.js("return document.querySelector('.change .verified').dataset.tip")).toContain('all 3 transactions')
+  expect(await p.js("return document.querySelector('.review-jump').innerText")).toBe('4 calls on 3 Safes')
+  await p.click('Raw')
+  expect(await p.js("return [...document.querySelectorAll('.raw-payload .wrap')].map(el => el.textContent)")).toEqual([data])
+  await p.click('Copy calldata')
+  expect(await p.copied()).toBe(data)
+  await p.click('Decoded')
   expect(storage().sort()).toEqual([sb.rpc[TWO] + '/', sb.rpc[THREE] + '/'].sort())
-  const expected = SIMPLE_CHAIN_IDS.flatMap(id => [`${id} ${sb.team} abi,compilation.name`, `${id} ${singleton130} abi,compilation.name`])
+  const expected = SIMPLE_CHAIN_IDS.flatMap(id => [`${id} ${sb.team} abi,compilation.name`, `${id} ${id === ONE ? A4.address : singleton130} abi,compilation.name`])
   expected.push(`${ONE} ${sb.team} proxyResolution`)
   expect(asked.map(askedFor).sort()).toEqual(expected.sort())
   const privateData = [encoded, data.slice(2), ...calls.map(c => c.slice(2)), ...txs.map(t => safeTxHash(t).slice(2))]
@@ -877,10 +881,17 @@ test.skipIf(!enabled)('a cold three-chain signing link resolves missing Safe pro
   await p.click('Source for SafeL2')
   await p.until("document.querySelector('.origin pre')?.textContent === 'contract SafeL2 {}'", 'the verified implementation source')
   expect(askedFor(asked.at(-1)!)).toBe(`${TWO} ${singleton130} sources`)
+  await p.click(`Details for Chain ${ONE}`)
+  await p.click(`Details for Chain ${THREE}`)
+  expect(await p.js("return [...document.querySelectorAll('tr.details')].map(d => d.querySelector('.abi-origin .contract-ref').getAttribute('aria-description'))"))
+    .toEqual([A4.address, singleton130, singleton130])
+  await p.click('Source for Safe')
+  await p.until("document.querySelector('.origin pre')?.textContent === 'contract Safe {}'", 'the other verified implementation')
+  expect(askedFor(asked.at(-1)!)).toBe(`${ONE} ${A4.address} sources`)
   await p.click(`Read Chain ${TWO} again`)
   await p.until(complete, 'the refreshed Safe')
   expect(storage().slice(2)).toEqual([sb.rpc[TWO] + '/'])
-  expect(asked).toHaveLength(expected.length + 1)
+  expect(asked).toHaveLength(expected.length + 2)
   // On-chain approval batches offer an additional refresh for the whole batch.
   await p.go(app + '#' + await encodeBatch({ ...signingFixture(txs[0]), txs, signing: 'onchain' }))
   await p.until(complete, 'the new batch')
@@ -889,6 +900,27 @@ test.skipIf(!enabled)('a cold three-chain signing link resolves missing Safe pro
   await p.until(complete, 'all refreshed Safes')
   expect(storage().slice(before).sort()).toEqual([sb.rpc[TWO] + '/', sb.rpc[THREE] + '/'].sort())
   expect(asked).toHaveLength(abis)
+  await leave(p)
+}, 30_000)
+
+test.skipIf(!enabled)('identical bytes with different argument meanings or missing verification stay separate in Decoded', async () => {
+  const p = await chrome.page()
+  const txs = await Promise.all(SIMPLE_CHAIN_IDS.map(id => thresholdTx(id, 3n)))
+  const other = parseAbi(['function changeThreshold(uint256 fee)'])
+  await fakeSourcify(p, (chainId, address) => chainId === THREE ? { status: 404 } :
+    { body: { chainId, address, runtimeMatch: 'exact_match', abi: chainId === ONE ? ownerAbi : other } })
+  await p.go(app + '#' + await encodeBatch({ ...signingFixture(txs[0]), txs }))
+  await p.until("document.querySelectorAll('.change .verified').length === 2 && document.querySelector('.change .undecoded')", 'two interpretations and an unresolved network')
+  const groups = await summaries(p)
+  expect(groups.map(g => g.verified)).toEqual([1, 1, 0])
+  expect(groups[0].text).toContain('Different decodings')
+  expect(groups[0].text).toContain(String(ONE))
+  expect(groups[1].text).toContain('fee')
+  expect(groups[1].text).toContain(String(TWO))
+  expect(groups[2].text).toContain(String(THREE))
+  expect(groups[2].text).toContain('Unknown call')
+  await p.click('Raw')
+  expect(await p.js("return [...document.querySelectorAll('.raw-payload .wrap')].map(el => el.textContent)")).toEqual([txs[0].data])
   await leave(p)
 }, 30_000)
 
@@ -2318,9 +2350,9 @@ test.skipIf(!enabled)('a signing link puts the workflow and signature status bef
   const more = `document.querySelector('.more-calls')`
   expect(await p.js(`return [${more}.innerText.trim(), ${more}.getAttribute('aria-expanded'), !!${more}.querySelector('svg')]`)).toEqual(['Show fewer', 'true', true])
   await p.until(`document.querySelectorAll('.calls > li').length === 12 && document.querySelectorAll('.calls .verified').length === 12`, 'every call')
-  // As bytes: what each call sends, in full, to check against another source.
+  // Raw is the signed MultiSend envelope with every byte of the wrapper.
   await p.click('Raw')
-  expect(await p.js(`return ${rows}`)).toEqual(calls.map((c, i) => `${i + 1} ${c.data}`))
+  expect(await p.js("return document.querySelector('.raw-payload .wrap').textContent")).toBe(tx.data)
   await p.click('Decoded')
   await p.click('Show fewer')
   await p.until(`document.querySelectorAll('.calls > li').length === 5`, 'the list folded again')
