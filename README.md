@@ -3,6 +3,9 @@
 Paste a Safe address into [Safe Sync](https://safe-sync.wavey.info) to see where it's deployed
 and what differs across chains.
 
+Safe Sync requires no backend of its own. It compresses calldata in your browser and embeds
+transactions and collected signatures directly in the URL, making private signing links self-contained.
+
 ## Features
 
 - Sync owners and signing thresholds across chains, skipping Safes that already match.
