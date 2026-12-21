@@ -1269,7 +1269,9 @@ test.skipIf(!enabled)('one on-chain transaction keeps its nonce passive and line
       expect(await p.copied()).toBe(A0.address)
       expect(await p.js(`return [...document.querySelectorAll('.args .tap')].map(el =>
         [el.classList.contains('ok'), getComputedStyle(el).outlineStyle === 'dashed'])`)).toEqual([[true, false], [false, true]])
+      expect(await p.js("return getComputedStyle(document.querySelector('.args .tap.ok'), '::after').content")).toContain('Copied!')
       await p.until("!document.querySelector('.tap.ok, [data-matched]')", 'touch copy and its matching outlines to clear', 4000)
+      expect(await p.js("return getComputedStyle(document.querySelector('.args .tap'), '::after').content")).toBe('none')
       await p.cdp('Emulation.setTouchEmulationEnabled', { enabled: false })
     }
   }
@@ -1346,6 +1348,68 @@ test.skipIf(!enabled)('address colors and dashed hover follow exact matches with
   expect(await outlined()).toEqual([])
   await p.click('Copy ' + a)
   expect(await p.copied()).toBe(a)
+  await leave(p)
+}, 30_000)
+
+test.skipIf(!enabled)('address copy confirms the clicked value in place only after success, including repeat clicks and keyboard use', async () => {
+  const p = await chrome.page(), tx = await ownerMultiSend(ONE, ownerCalls())
+  await fakeSourcify(p, ownerRecord)
+  await p.go(app + '#' + await encodeBatch(signingFixture(tx)))
+  const button = "document.querySelector('.owner-swap .tap')"
+  await p.until(button, 'a verified swap')
+  await p.cdp('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] })
+  const at = await p.js(`
+    await document.fonts.ready
+    const el = ${button}
+    el.scrollIntoView({ block: 'center' })
+    const r = el.getBoundingClientRect()
+    window.writes = []
+    navigator.clipboard.writeText = text => new Promise((resolve, reject) => window.writes.push({ text, resolve, reject }))
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 }`)
+  const layout = () => p.js("return [...document.querySelectorAll('.calls .tap, .calls li')].map(el => el.getBoundingClientRect().toJSON())")
+  const feedback = () => p.js(`return [...document.querySelectorAll('.review-calls .tap')].flatMap(el => {
+    const after = getComputedStyle(el, '::after')
+    return after.content.includes('Copied!') ? [[el.textContent, after.animationName, after.position, after.pointerEvents]] : []
+  })`)
+  const click = async () => {
+    for (const type of ['mousePressed', 'mouseReleased']) await p.cdp('Input.dispatchMouseEvent', { type, ...at, button: 'left', clickCount: 1 })
+  }
+  await p.cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', ...at })
+  expect(await p.js(`return getComputedStyle(${button}).cursor`)).toBe('pointer')
+  const before = await layout()
+  await click()
+  expect(await p.js("return window.writes[0].text")).toBe(A1.address)
+  expect(await feedback()).toEqual([])
+  await p.js("window.writes[0].resolve()")
+  await p.until(`${button}.classList.contains('ok')`, 'the completed clipboard write')
+  const animated = [[A1.address, 'copy-confirm', 'absolute', 'none']]
+  expect(await feedback()).toEqual(animated)
+  expect(await layout()).toEqual(before)
+  // A late success for the second click cannot mask a rejection from the third.
+  await click()
+  await click()
+  expect(await feedback()).toEqual([])
+  await p.js("window.writes[2].reject(new DOMException('blocked')); window.writes[1].resolve()")
+  await p.until(`${button}.classList.contains('failed')`, 'the rejected write')
+  expect(await feedback()).toEqual([])
+  expect(await p.js("return [document.querySelector('.copy-status').textContent, document.querySelector('.tip.on').innerText]"))
+    .toEqual(["Couldn't copy", "Couldn't copy"])
+  expect(await layout()).toEqual(before)
+  await p.cdp('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] })
+  await p.js(`${button}.focus()`)
+  for (const type of ['keyDown', 'keyUp']) await p.cdp('Input.dispatchKeyEvent', {
+    type, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: type === 'keyDown' ? '\r' : undefined,
+  })
+  expect(await p.js("return window.writes[3].text")).toBe(A1.address)
+  await p.js("window.writes[3].resolve()")
+  await p.until(`${button}.classList.contains('ok')`, 'the keyboard copy')
+  expect(await feedback()).toEqual([[A1.address, 'none', 'absolute', 'none']])
+  expect(await p.js(`return [document.activeElement === ${button}, document.querySelector('.copy-status').textContent, !!document.querySelector('.tip.on')]`))
+    .toEqual([true, 'Copied!', false])
+  expect(await layout()).toEqual(before)
+  await p.until(`!${button}.classList.contains('ok')`, 'the confirmation to clear', 10000)
+  expect(await feedback()).toEqual([])
+  expect(await layout()).toEqual(before)
   await leave(p)
 }, 30_000)
 
