@@ -3960,46 +3960,12 @@ function nonOwnerWhileCollecting() {
     S.rows.every(r => r.svc !== 'loading' && r.owners?.length && !isOwner(r, S.account) && status(r).kind === 'collecting')
 }
 
-function outsideAction(r: Row) {
+function signerNote(r: Row) {
   if (!S.account || canSign(r) || canPropose(r)) return
-  const st = status(r)
-  if (st.kind !== 'collecting') return st.text
   if (approving(r)) return 'Confirming approval'
   if (mine(r)) return r.mode === 'onchain' ? 'You approved' : 'You signed'
   if (proposedByMe(r)) return 'You proposed'
   return r.proposed ? 'Already proposed' : 'Not an owner'
-}
-
-/** Jump to the actual record. Inspecting a row never changes which transactions the wallet can sign. */
-function transactionShortcuts(b: Batch) {
-  const rows = S.rows
-  if (rows.length < 2) return nothing
-  const jump = (label: string, r: Row, tone = '') => {
-    const id = `transaction-${reviewId(r.tx)}`
-    return html`<button class=${`ghost text-btn status-jump ${tone}`} aria-controls=${id}
-      @click=${() => focusReview(document.getElementById(id))}>${label}${icon('jump')}</button>`
-  }
-  const label = (r: Row) => transactionLabel(r.tx, b.txs)
-  const outside = !S.account || S.signing ? [] : rows.filter(outsideAction)
-  const partial = outside.length > 0 && outside.length < rows.length
-  const stopped = rows.filter(r => status(r).kind === 'blocked')
-  const unknown = rows.filter(r => reviewOf(r.tx).unresolved)
-  const failed = rows.filter(wouldRevert)
-  const ready = rows.filter(r => status(r).kind === 'ready')
-  const waiting = !partial && rows.find(r => status(r).kind === 'collecting' && (mine(r) || proposedByMe(r)))
-  const point = (list: Row[], message: string, tone = '') =>
-    jump(`${list.length === 1 ? label(list[0]) + ' ·' : list.length} ${message}`, list[0], tone)
-  const state = failed.length ? point(failed, 'would revert', 'bad')
-    : stopped.length ? point(stopped, 'blocked', 'bad')
-    : unknown.length ? point(unknown, 'unverified', 'warn')
-    : ready.length ? point(ready, 'ready to execute', 'good')
-    : waiting ? jump(signingOf(b) === 'onchain' ? 'Waiting for approvals' : 'Waiting for signatures', waiting)
-    : nothing
-  const shown = failed.length ? failed : stopped.length ? stopped : unknown.length ? unknown : ready
-  const redundant = (shown === ready || shown === stopped) && outside.length === shown.length && outside.every((r, i) => r === shown[i])
-  const excluded = !partial || redundant ? nothing
-    : jump(outside.length === 1 ? `Excluded · ${label(outside[0])} · ${outsideAction(outside[0])}` : `${outside.length} excluded`, outside[0])
-  return html`${state}${excluded}`
 }
 
 function progressView() {
@@ -4188,20 +4154,16 @@ function batchView() {
   return html`
   <section class=${viewer ? 'card batch viewer' : 'card batch'} @keydown=${escapeDetails}>
     ${viewer ? signaturePanel({ viewerTitle: titleRow }) : titleRow}
-    <div class="batch-meta">
+    <div id="batch-verification" ?hidden=${!S.showFingerprint}>
       ${mode === 'link' ? html`<span class="method small">${how(mode, !!S.privatePage)}${method.label}</span>` : nothing}
-      ${transactionShortcuts(b)}
-      ${transactionsJump()}
-      <div id="batch-verification" ?hidden=${!S.showFingerprint}>
-        <span class="small muted">Batch fingerprint</span>
-        <button class="ghost fingerprint" aria-label=${`Copy full fingerprint for ${S.id}`} data-tip="Copy full fingerprint"
-          @click=${copyClick(batchKey(b))}>${S.id}${icon('copy')}${icon('check')}</button>
-        ${mode === 'link' && S.showFingerprint ? html`
-          <p class="small muted">${about}</p>
-          <p class="small muted">${S.urlReady && S.urlLength > MAX_MESSAGE ? LONG_TIP : SHARE_TIP}</p>
-          ${S.privatePage ? accessTools(S.privatePage.access) : signaturesOnly(heldSignatures())}
-        ` : nothing}
-      </div>
+      <span class="small muted">Batch fingerprint</span>
+      <button class="ghost fingerprint" aria-label=${`Copy full fingerprint for ${S.id}`} data-tip="Copy full fingerprint"
+        @click=${copyClick(batchKey(b))}>${S.id}${icon('copy')}${icon('check')}</button>
+      ${mode === 'link' && S.showFingerprint ? html`
+        <p class="small muted">${about}</p>
+        <p class="small muted">${S.urlReady && S.urlLength > MAX_MESSAGE ? LONG_TIP : SHARE_TIP}</p>
+        ${S.privatePage ? accessTools(S.privatePage.access) : signaturesOnly(heldSignatures())}
+      ` : nothing}
     </div>
     ${manualLink('batch', url)}
     ${S.rejectedProofs ? html`<div class="errors" role="alert">Excluded signatures that don't match this transaction or its current owners.</div>` : nothing}
@@ -4212,7 +4174,7 @@ function batchView() {
 
   ${reviewView(b.txs, b.labels)}
 
-  <section id="transactions-heading" tabindex="-1" aria-label="Transactions" class=${compact ? 'card checklist single-link' : 'card checklist'}>
+  <section aria-label="Transactions" class=${compact ? 'card checklist single-link' : 'card checklist'}>
     ${compact ? records[0].row : html`
       ${mode === 'link' ? signersHead(html`<h2>Transactions</h2>`) : html`<h2>${plural(S.rows.length, 'transaction')}</h2>`}
       <div class="scroll"><table class=${`list transactions${shared ? ' shared-safe' : ''}${multiple ? ' has-review' : ''}`} aria-label="Transactions by Safe">
@@ -4234,6 +4196,7 @@ function signingRecord(r: Row, b: Batch, own: boolean, compact: boolean, shared:
   const conflict = !reading && r.others.some(o => !o.isExecuted) && needsWork(r)
   const conflictText = `Another transaction is queued at nonce ${r.tx.nonce}`
   const identity = transactionLabel(r.tx, b.txs, true)
+  const eligibility = multiple && st.kind === 'collecting' && signerNote(r)
   const toggle = () => { r.open = !r.open; update() }
   const retry = compact && (st.kind === 'blocked' || st.kind === 'unknown' || st.kind === 'waiting' || conflict
     || (st.kind === 'ready' && S.account && gasOf(r).low))
@@ -4291,8 +4254,7 @@ function signingRecord(r: Row, b: Batch, own: boolean, compact: boolean, shared:
   </div>`
   const row = compact ? html`<div class="transactions">
     ${signersHead(html`<div class="identity">${network}${safe}${nonce}</div>`, html`<div class="single-state">${state}</div>`)}
-  </div>` : html`<tr id=${`transaction-${reviewId(r.tx)}`} tabindex="-1"
-    class=${`${multiple ? 'click' : ''} ${r === S.current ? 'active' : ''} ${st.kind === 'executed' ? 'done' : ''}`}
+  </div>` : html`<tr class=${`${multiple ? 'click' : ''} ${r === S.current ? 'active' : ''} ${st.kind === 'executed' ? 'done' : ''}`}
     @click=${multiple ? toggle : nothing}>
     <td class="ico-cell">${rowIcon(r, st)}</td>
     <td>${network}</td>
@@ -4300,7 +4262,7 @@ function signingRecord(r: Row, b: Batch, own: boolean, compact: boolean, shared:
     <td class="nonce-cell" @click=${(e: Event) => e.stopPropagation()}>${nonce}</td>
     <td class="grow-cell">${state}</td>
     ${multiple ? html`<td class="review-cell small">${reviewStatus(r.tx)}
-      ${st.kind === 'collecting' && outsideAction(r) ? html`<div class="muted">${outsideAction(r)}</div>` : nothing}
+      ${eligibility ? html`<div class="muted">${eligibility}</div>` : nothing}
       ${simulated(r) ? html`<div class="good">Simulation passed</div>` : simulationNote(r)}</td>` : nothing}
     <td class="row-actions">${reread}${multiple ? disclose(!!r.open, `Details for ${identity}`, toggle) : nothing}</td>
   </tr>

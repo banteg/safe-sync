@@ -588,6 +588,8 @@ ui('Review and signing keep columns aligned, and blocked clipboard access leaves
   await p.confirmRpc('Simulate')
   await p.until("document.querySelector('.share-review a')", 'the signing link')
   expect(await p.js("return document.querySelector('.summary').innerText")).toContain('All simulated')
+  await click(p, '.summary .transactions-jump')
+  expect(await p.js("return document.activeElement.matches('table#transactions-heading')")).toBe(true)
   expect(await p.js("return document.querySelectorAll('.transactions .grow-cell').length")).toBe(0)
   expect(await p.js("return [...document.querySelectorAll('.prepared')].map(el => el.dataset.tip)"))
     .toEqual(Array(3).fill(expect.stringContaining('Estimated gas')))
@@ -879,8 +881,22 @@ ui('Phone actions stay aligned from connect to copy and a recipient can forward 
     const header = document.querySelector('.batch')
     const jump = header.querySelector('h1 button[aria-controls="calls-heading"]')
     const details = header.querySelector('button[aria-label="Batch details"]')
-    return [jump.innerText.trim(), jump.ariaLabel, details.ariaExpanded, header.querySelector('.method').innerText.trim(), header.querySelector('.transactions-jump').innerText.trim()]
-  `)).toEqual(['1 call', '1 call. Review calls', 'false', 'Private via URL', 'Transactions'])
+    return [jump.innerText.trim(), jump.ariaLabel, details.ariaExpanded, header.querySelector('#batch-verification').hidden,
+      !!header.querySelector('.batch-meta, .status-jump, .transactions-jump'),
+      header.querySelector('.title-row').getBoundingClientRect().bottom === document.querySelector('.sticky').getBoundingClientRect().top]
+  `)).toEqual(['1 call', '1 call. Review calls', 'false', true, false, true])
+  await p.js("document.querySelector('.review-jump').focus()")
+  await keys(p, 'Tab', 9)
+  expect(await p.js("return document.activeElement.matches('.verify-toggle')")).toBe(true)
+  await keys(p, 'Enter', 13)
+  expect(await p.js("return document.querySelector('#batch-verification .method').innerText.trim()")).toBe('Private via URL')
+  await keys(p, 'Tab', 9)
+  expect(await p.js("return document.activeElement.matches('.fingerprint')")).toBe(true)
+  await keys(p, 'Escape', 27)
+  expect(await p.js("return document.activeElement.matches('.verify-toggle') && document.querySelector('#batch-verification').hidden")).toBe(true)
+  await keys(p, 'Tab', 9)
+  expect(await p.js("return document.activeElement.matches('.workflow .connect')")).toBe(true)
+  expect(await p.js("return location.href")).toBe(link)
   await p.click('Connect wallet')
   await p.until(p.button('Sign transaction'), 'one transaction to sign')
   expect(await phoneFlow(p, ['Sign', 'Copy link'], 'Sign')).toEqual(start)
@@ -968,6 +984,8 @@ ui('Desktop signing keeps one wallet, aligned actions, and one expandable tally 
         const all = selector => [...document.querySelectorAll(selector)]
         if (all('.wallet').length !== 1 || !document.querySelector('${labels[0] === 'Connect' ? '.workflow .connect' : 'header .account .avatar'}')) issues.push('wallet')
         if (all('.checklist table, .checklist .count').length || all('.batch .method').length !== 1 || all('.signature-counts').length !== 1) issues.push('duplicate summary')
+        if (all('.batch-meta, .status-jump, .transactions-jump').length ||
+            rect(document.querySelector('.batch .title-row')).bottom !== rect(document.querySelector('.batch')).bottom) issues.push('space below title')
         const buttons = all('.flow-buttons button')
         if (buttons.map(b => b.innerText).join() !== ${JSON.stringify(labels.join())}) issues.push('wrong actions')
         if (!aligned([...buttons, ...all('.flow-stages .step-n')])) issues.push('step alignment')
@@ -1071,9 +1089,8 @@ ui('The compact file controls import a payload, reopen a batch and add signature
   expect(await p.js("return [...document.querySelectorAll('.transactions .count')].map(el => el.ariaLabel)"))
     .toEqual(['1 of 2 signatures', '1 of 2 signatures', '1 of 1 signatures'])
   expect(await p.js("return !!document.querySelector('.sticky [role=progressbar]')")).toBe(false)
-  expect(await p.js("return document.querySelector('.status-jump').innerText")).toContain('ready to execute')
-  await click(p, '.status-jump')
-  expect(await p.js("return !!document.activeElement.querySelector('.exec')")).toBe(true)
+  expect(await p.js("return !!document.querySelector('.batch-meta, .status-jump, .transactions-jump')")).toBe(false)
+  expect(await p.js("return !!document.querySelector('.transactions tr:last-child .exec:enabled')")).toBe(true)
   await checkTable(p, true)
   await p.cdp('Emulation.setTouchEmulationEnabled', { enabled: true })
   for (const width of [320, 351, 390, 680, 681, 1280]) {

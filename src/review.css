@@ -14,7 +14,7 @@
 .call-sources, .call-sources > div, .delegate { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 10px; }
 .call-sources > div { flex: 1 1 322px; min-width: 0; row-gap: 4px; }
 .delegate > span { text-wrap: balance; }
-.summary, .review-method, .method, .batch-meta, .summary > span, .share-review { display: flex; align-items: center; flex-wrap: wrap; }
+.summary, .review-method, .method, .summary > span, .share-review { display: flex; align-items: center; flex-wrap: wrap; }
 .summary { gap: 5px 16px; font-weight: 510; margin-top: -4px; }
 .summary > span { gap: 6px; }
 .summary .icon { width: 16px; height: 16px; stroke-width: 2.2; }
@@ -23,11 +23,7 @@
 .share-review { gap: 7px; }
 /* The title and sticky actions look like one panel until the title scrolls away. */
 .batch { gap: 0; padding-block: 0; }
-.batch-meta { gap: 4px 12px; padding-bottom: 6px; }
-.batch-meta > #batch-verification { flex-basis: 100%; }
 .transactions-jump { margin-inline-start: auto; }
-.batch-meta .status-jump { min-width: 0; max-width: 100%; white-space: normal; text-align: left; overflow-wrap: anywhere; }
-.transactions tr:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .batch:has(+ .sticky > *) { border-bottom: 0; border-radius: var(--radius) var(--radius) 0 0; }
 .batch:has(+ .sticky > .executed), .sticky:has(> .executed) { border-color: var(--selected); }
 .batch .title-row { min-height: 50px; gap: 4px; flex-wrap: nowrap; }
@@ -106,16 +102,16 @@
 .batch-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; }
 .verify-toggle { flex: none; padding: 0; }
 #batch-verification:not([hidden]) {
-  flex-basis: 100%; display: flex; align-items: center; flex-wrap: wrap; gap: 5px 10px;
+  display: flex; align-items: center; flex-wrap: wrap; gap: 5px 10px;
   padding: 9px 11px; margin-bottom: 10px; background: var(--soft); border: 1px solid var(--line); border-radius: var(--control);
 }
-#batch-verification p { flex-basis: 100%; }
+#batch-verification p, #batch-verification .method { flex-basis: 100%; }
 #batch-verification > button:last-child { padding-inline: 5px; margin-left: -6px; }
 .batch .errors { margin-block: 6px 10px; }
 .fingerprint { font-size: 12.5px; min-height: 28px; padding: 3px 6px; max-width: 100%; color: var(--fg); margin-left: -6px; text-align: left; overflow-wrap: anywhere; text-wrap: balance; }
 .fingerprint .icon { color: var(--muted); }
-.batch-meta .ok { color: var(--good); background: var(--active); }
-.batch-meta .failed { color: var(--bad); }
+#batch-verification .ok { color: var(--good); background: var(--active); }
+#batch-verification .failed { color: var(--bad); }
 .review-calls { --number-width: 24px; --call-gap: 10px; display: grid; gap: 8px; }
 .review-card .review-calls { border-top: 1px solid var(--line); padding-top: var(--gap); }
 .change { display: grid; gap: 6px; padding: 9px 12px; border-radius: var(--control); background: var(--soft); border: 1px solid var(--line); }

@@ -1883,10 +1883,12 @@ test.skipIf(!enabled)('equal participants: each address bar holds every signatur
     const before = await here(p)
     const action = n === 2 ? 'Sign 2' : 'Sign 1 of 2'
     await p.until(p.button(action), 'the eligible signing scope')
-    if (n === 1) expect(await p.js("return document.querySelectorAll('.status-jump').length")).toBe(1)
+    expect(await p.js("return !!document.querySelector('.batch-meta, .status-jump, .transactions-jump')")).toBe(false)
+    if (n === 1) expect(await p.js("return document.querySelector('.transactions .review-cell').innerText")).toContain('Not an owner')
     await p.click(action)
     await p.confirmRpc('Sign')
     await p.until(`document.querySelector('.flow-stages li:nth-child(2).done') && /You signed ${n} of 2/.test(document.body.innerText) && location.href !== ${JSON.stringify(before)}`, 'signed, in the address bar')
+    expect(await p.js("return !!document.querySelector('.batch-meta, .status-jump, .transactions-jump')")).toBe(false)
   }
 
   // Alice signs in one tab. Another tab of her browser, on the original link, has them too; there A4 (Carol, at her desk)
@@ -1914,11 +1916,10 @@ test.skipIf(!enabled)('equal participants: each address bar holds every signatur
     expect(await signerCounts(slow)).toBe('1 signer')
     expect(await slow.text()).toContain('Owner check pending · 1 signature')
     await connect(slow, A1)
-    expect(await slow.js("return document.querySelector('.batch-meta .status-jump').innerText")).toContain(`Excluded · Chain ${THREE} · nonce ${(await noop(THREE)).nonce} · owner check pending`)
-    const beforeJump = await here(slow)
-    await slow.js("document.querySelector('.status-jump').click()")
-    expect(await slow.js(`return document.activeElement.matches('.transactions tr') && document.activeElement.innerText.includes('${THREE}')`)).toBe(true)
-    expect(await here(slow)).toBe(beforeJump)
+    expect(await slow.js(`const row = document.querySelector('.transactions tbody tr:last-child')
+      return [row.querySelector('.chain-name').textContent.trim(), row.querySelector('.grow-cell').innerText.trim()]`))
+      .toEqual([`Chain ${THREE}`, 'owner check pending'])
+    expect(await slow.js("return !!document.querySelector('.batch-meta, .status-jump, .transactions-jump')")).toBe(false)
     await slow.click('Sign 1 of 2')
     expect(await slow.js("return [...document.querySelectorAll('dialog bdi')].map(el => el.textContent)")).toEqual([new URL(sb.rpc[TWO]).host])
     await slow.confirmRpc('Sign')
@@ -2483,8 +2484,9 @@ test.skipIf(!enabled)('a signing link puts all expanded calls before transaction
       })`)
     expect({ width, aligned }).toEqual({ width, aligned: true })
   }
-  await p.click('Transactions')
-  await p.until("document.activeElement.id === 'transactions-heading' && document.activeElement.getBoundingClientRect().top < innerHeight && scrollY + innerHeight >= document.documentElement.scrollHeight - 1", 'visible transactions after the long review')
+  expect(await p.js("return !!document.querySelector('.batch-meta, .status-jump, .transactions-jump')")).toBe(false)
+  await p.js("document.querySelector('.transaction-toggle').focus()")
+  await p.until("document.activeElement.matches('.transaction-toggle') && document.activeElement.getBoundingClientRect().bottom <= innerHeight", 'visible transaction details after the long review')
   await p.click('Transaction details')
   await p.click('View calls')
   await p.until("document.activeElement.matches('.change') && document.activeElement.getBoundingClientRect().top < innerHeight && document.activeElement.getBoundingClientRect().top >= document.querySelector('.sticky').getBoundingClientRect().bottom", 'the correct call list above the sticky action', 2500)
@@ -2551,7 +2553,7 @@ const checkNoOverflow = async (p: Page, widths = [320, 390, 720, 1260]) => {
   for (const width of widths) {
     await p.cdp('Emulation.setDeviceMetricsOverride', { width, height: 780, deviceScaleFactor: 1, mobile: false })
     const over = await p.js(`await document.fonts.ready
-      return [...document.querySelectorAll('html, .rpc-consent, .rpc-list, .rpc-destination, .verify-batch, .code-fallback, .review-method, .share-review, .review-card .footer, .review-calls, .batch-meta, .change, .call, .unknown-bytes, .review-calls .tap')]
+      return [...document.querySelectorAll('html, .rpc-consent, .rpc-list, .rpc-destination, .verify-batch, .code-fallback, .review-method, .share-review, .review-card .footer, .review-calls, .batch, #batch-verification, .change, .call, .unknown-bytes, .review-calls .tap')]
         .filter(el => el.scrollWidth > el.clientWidth + 1 && el.clientWidth > 0).map(el => [el.className || el.tagName, el.scrollWidth, el.clientWidth])`)
     expect({ width, over }).toEqual({ width, over: [] })
   }
