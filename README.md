@@ -1,10 +1,17 @@
 # Safe Sync
 
-Paste a Safe address into [Safe Sync](https://safe-sync.wavey.info) to compare owners and signing
-thresholds across chains. Choose a target owner list and threshold. Safe Sync prepares only the
-changes each Safe needs.
+Paste a Safe address into [Safe Sync](https://safe-sync.wavey.info) to see where it's deployed
+and what differs across chains.
 
-You can also manage proposers or repeat a Transaction Builder batch across Safes.
+## Features
+
+- Sync owners and signing thresholds across chains, skipping Safes that already match.
+- Sign transactions privately by link, with an optional access code.
+- Add or remove proposers across multiple Safes.
+- Repeat a Transaction Builder batch on multiple chains.
+- Review decoded calls and simulate transactions without connecting a wallet.
+- Track proposals in Safe{Wallet} or approve transactions on-chain.
+
 The [agent guide](https://safe-sync.wavey.info/llms.txt) shows how to prepare unsigned drafts for review.
 
 <picture>
@@ -14,9 +21,8 @@ The [agent guide](https://safe-sync.wavey.info/llms.txt) shows how to prepare un
 
 ## Review and sign
 
-Share one signing link for the batch. Owners can review and simulate each transaction before
-connecting a wallet. Check the chain, Safe, nonce, targets, amounts and calls. Use trusted RPCs
-for simulation because they receive the transaction data.
+Share one signing link for the batch. Check the chain, Safe, nonce, targets, amounts and calls
+for each transaction. Use trusted RPCs for simulation because they receive the transaction data.
 
 With **Private via URL** (the default), each owner signs and shares the updated link. This skips
 the Safe service queue, so coordinate nonces with the other owners. Anyone with the link can read
