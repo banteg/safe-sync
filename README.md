@@ -27,7 +27,8 @@ The [agent guide](https://safe-sync.wavey.info/llms.txt) shows how to prepare un
 Share one signing link for the batch. Check the chain, Safe, nonce, targets, amounts and calls
 for each transaction. Use trusted RPCs for simulation because they receive the transaction data.
 
-With **Private via URL** (the default), each owner signs and shares the updated link. This skips
+**Manage owners** defaults to **Safe API** and **Build transaction** defaults to **Private via URL**.
+With **Private via URL**, each owner signs and shares the updated link. This skips
 the Safe service queue, so coordinate nonces with the other owners. Anyone with the link can read
 it unless you require a separate code. Anyone with enough signatures can execute each transaction
 independently when its nonce is current.

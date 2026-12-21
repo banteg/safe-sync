@@ -65,14 +65,16 @@ type Gas = { low?: boolean; gas?: bigint; need?: bigint; have?: bigint }
 type OwnerRow = { from?: string; to: string | null; at?: number } // at: when it was replaced, so replacements keep that order
 // Copied once from a Safe, then edited independently of discovery and chain selection.
 type PickTarget = { owners: OwnerRow[]; threshold: number | null; startedFrom: string; manualReference?: boolean }
+type Editor = 'owners' | 'replicate'
 type Draft = PickTarget & {
-  safes: string[]; mode: 'owners' | 'replicate' // safes: one address per field, first is the main Safe
+  safes: string[]; mode: Editor // safes: one address per field, first is the main Safe
   excluded: string[] // "chainId:safe" of chains left out
   requested?: Target[] // An imported draft specifies its chains. Never broaden discovery or silently skip a missing Safe.
   source: string
   nonces: Record<string, NonceChoice> // "chainId:safe" → the queued transaction to replace there; after the queue unless chosen
   protect?: boolean // an explicit choice for a private batch, never part of the Safe transaction
   signing: Signing // chosen before Review, so preparing a link or on-chain batch never asks the Safe service what's queued
+  methods: Partial<Record<Editor, Signing>> // explicit choices and imports belong to their own action
   // The calls a source was read as, kept with it: a reload rebuilds from them without looking the source up again
   // (a Safe{Wallet} link is looked up in the Safe service, which a link or on-chain batch never asks).
   loaded?: { source: string; lines: string; note: string }
@@ -100,13 +102,20 @@ const store = {
   get: <T>(k: string, d: T): T => { try { return JSON.parse(localStorage.getItem(k) ?? '') ?? d } catch { return d } },
   set: (k: string, v: unknown): boolean => { try { localStorage.setItem(k, JSON.stringify(v)); return true } catch { storageOk = false; return false } },
 }
-const blank = (): Draft => ({ safes: [''], mode: 'owners', owners: [], threshold: null, startedFrom: '', excluded: [], source: '', nonces: {}, signing: DEFAULT_DRAFT_SIGNING })
+// Discovery stays private until the user enters an action, including after a private draft left its marker.
+const blank = (): Draft => ({ safes: [''], mode: 'owners', owners: [], threshold: null, startedFrom: '', excluded: [], source: '', nonces: {}, signing: DEFAULT_DRAFT_SIGNING, methods: {} })
 /** A draft from before the choice existed uses the Safe service. One this version doesn't know stays off it: fail closed. */
 const signingIn = (v: unknown): Signing => (v === undefined ? 'service' : SIGNINGS.includes(v as Signing) ? (v as Signing) : 'link')
 /** Reads a Safe address out of whatever was pasted: a plain address, chain:0x…, or a Safe{Wallet} link. */
 const addressIn = (s: string): Address | undefined => { const m = s.match(/0x[0-9a-fA-F]{40}(?![0-9a-fA-F])/); return m ? getAddress(m[0]) : undefined }
 /** Drafts saved by older versions kept all Safes in one text field. */
 const asDraft = (d: Omit<Partial<Draft>, 'safes'> & { safes?: unknown }): Draft => {
+  if (d.signing === 'link' && Object.keys(d).length === 1) return blank()
+  const mode = d.mode === 'replicate' ? 'replicate' : 'owners', signing = signingIn(d.signing)
+  // An older saved draft has just one method. Preserve it for the action it was saved with.
+  const methods: Draft['methods'] = {}
+  if (!d.methods || signing !== d.signing) methods[mode] = signing
+  else for (const m of ['owners', 'replicate'] as const) if (d.methods[m] !== undefined) methods[m] = signingIn(d.methods[m])
   const safes = typeof d.safes === 'string' ? (d.safes.match(/0x[0-9a-fA-F]{40}/g) ?? []) : Array.isArray(d.safes) ? d.safes.map(String) : []
   const list = <T>(v: unknown): T[] => (Array.isArray(v) ? v : [])
   // Only choices that name the queued transaction to replace: an older draft's plain 'replace' didn't say which.
@@ -114,7 +123,7 @@ const asDraft = (d: Omit<Partial<Draft>, 'safes'> & { safes?: unknown }): Draft 
   const l = d.loaded as Draft['loaded'] | undefined
   const loaded = l && typeof l.source === 'string' && typeof l.lines === 'string' && typeof l.note === 'string' ? { source: l.source, lines: l.lines, note: l.note } : undefined
   const requested = list<Target>(d.requested).filter(t => Number.isSafeInteger(t?.chainId) && typeof t.safe === 'string' && isAddress(t.safe))
-  return { ...blank(), ...d, mode: d.mode === 'replicate' ? 'replicate' : 'owners', safes: safes.length ? safes : [''], owners: list<OwnerRow>(d.owners), excluded: list<string>(d.excluded), requested, nonces, signing: signingIn(d.signing), loaded }
+  return { ...blank(), ...d, mode, safes: safes.length ? safes : [''], owners: list<OwnerRow>(d.owners), excluded: list<string>(d.excluded), requested, nonces, signing, methods, loaded }
 }
 const keyOf = (f: { chainId: number; safe: string }) => `${f.chainId}:${f.safe}`
 
@@ -372,9 +381,18 @@ function edited() {
 }
 // Private drafts stay in memory. Do not leave raw calldata in localStorage, including when switching from Safe API.
 function saveDraft() {
-  // Never autosave a decrypted import, even if the proposer switches collection methods.
-  const draft = S.protectedSource ? { ...S.d, source: '', loaded: undefined } : S.d
-  store.set('safesync:draft', S.d.signing === 'link' ? { signing: 'link' } : draft)
+  if (S.d.signing === 'link') {
+    if (S.d.mode === 'replicate' && S.d.source) S.protectedSource = true
+    store.set('safesync:draft', { signing: 'link' })
+    return
+  }
+  // Switching actions must never autosave a private payload or private owner edits.
+  const draft = { ...S.d }
+  if (S.protectedSource) { draft.source = ''; draft.loaded = undefined }
+  if (draft.mode === 'replicate' && draft.methods.owners === 'link') {
+    draft.owners = []; draft.threshold = null; draft.startedFrom = ''; draft.manualReference = undefined
+  }
+  store.set('safesync:draft', draft)
 }
 
 // Keep its progress separate from the results. Partial responses must never choose the reference Safe.
@@ -530,6 +548,11 @@ function ownerIssues(t: ReturnType<typeof targetOwners>) {
 
 // ---------------------------------------------------------------- compose: stages
 
+function chooseAction(mode: Editor) {
+  S.d.mode = mode
+  S.d.signing = S.d.methods[mode] ?? (mode === 'owners' ? 'service' : DEFAULT_DRAFT_SIGNING)
+}
+
 /** Action needs a selected Safe; Review also needs a complete change. */
 const reachable = (n: Stage) => n === 1 || (canContinue() && (n === 2 || !actionsFor().errors.length))
 
@@ -548,6 +571,7 @@ function goTo(n: Stage) {
   if (n > 1 && !canContinue()) return
   // Stepping back to the stage we came from is the browser's Back, so history doesn't fill with repeats.
   if (n < S.stage && history.state?.prev === n) return history.back()
+  if (S.stage === 1 && n > 1) { chooseAction(S.d.mode); saveDraft() }
   history.pushState({ stage: n, prev: S.stage }, '', location.pathname + location.search)
   if (n === 3 && S.stage !== 3) verified.beginReview()
   S.stage = n; S.errors = []
@@ -595,7 +619,7 @@ function openDraft({ targets, lines, signing, errors }: ReturnType<typeof parseD
     return update()
   }
   cancelSearches()
-  S.d = { ...blank(), safes: [...new Set(targets.map(t => t.safe))], requested: targets, mode: 'replicate', source: lines, signing }
+  S.d = { ...blank(), safes: [...new Set(targets.map(t => t.safe))], requested: targets, mode: 'replicate', source: lines, signing, methods: { replicate: signing } }
   S.previousTarget = null; S.ownerCheck = false; S.pasteError = -1; S.found = []; S.names = {}; S.open.clear()
   S.errors = []; S.importLink = ''; S.protectedSource = false
   // Consume the fragment once. Returning from Review must keep edits made after opening the link.
@@ -3273,10 +3297,10 @@ function leaveProposers(stage: 1 | 2, mode?: Draft['mode']) {
   const changed = !same || (mode && mode !== S.d.mode)
   if (!same) {
     cancelSearches(); S.previousTarget = null; S.ownerCheck = false
-    S.d = asDraft({ ...onlyOn(S.pSafes), mode: S.d.mode, signing: S.d.signing })
+    S.d = { ...blank(), ...onlyOn(S.pSafes) }
     S.found = []; S.lines = ''; S.sourceNote = ''; S.importLink = ''; S.protectedSource = false
   }
-  if (mode) S.d.mode = mode
+  if (mode) chooseAction(mode)
   S.errors = []
   if (changed) edited()
   if (stage === 2 && same && history.state?.proposers) return history.back()
@@ -3332,13 +3356,14 @@ function choicesView() {
   const pick = (m: Draft['mode']) => {
     if (proposers) return leaveProposers(2, m)
     if (S.d.mode !== m) {
-      S.d.mode = m; S.errors = []; edited() // the other editor's complaint doesn't carry over
+      chooseAction(m); S.errors = []; edited() // the other editor's complaint doesn't carry over
       // A source kept from before shows as read, as on a reload. Only the Safe API draft may look a link up.
       restoreSource()
     }
   }
   const set = (m: Signing) => {
-    if (S.d.signing === m) return
+    S.d.methods[S.d.mode] = m
+    if (S.d.signing === m) return saveDraft()
     S.d.signing = m; S.errors = []; edited(); resume()
     restoreSource()
   }
