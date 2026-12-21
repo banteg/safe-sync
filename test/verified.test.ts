@@ -33,7 +33,7 @@ beforeEach(() => {
   }
   answer = url => (url.searchParams.get('fields') === 'abi,compilation.name' ? { body: record(VAULT, { abi: ABI, compilation: { name: 'ReserveVault' } }) } : { status: 404 })
 })
-afterEach(() => { verified.events.changed = () => {} })
+afterEach(() => { verified.events.changed = () => {}; verified.events.active = () => true })
 const fields = () => asked.map(a => `${a.url.pathname.split('/').slice(-1)[0].slice(0, 6)} ${a.url.searchParams.get('fields')}`)
 
 test('a request names the chain, the contract and the fields: nothing of the call, no cookies, no referrer', async () => {
@@ -192,7 +192,104 @@ test('a proxy without the function: its one implementation, resolved on request,
   expect([asked.length, verified.explain(CHAIN, PROXY, data).hasOwnProperty('fn')]).toEqual([0, false])
 })
 
-test("misses are remembered briefly, failures until someone tries again, and a busy Sourcify is waited out", async () => {
+test('one automatic retry is shared by concurrent lookups and keeps temporary failures pending', async () => {
+  const data = configure(1n), waits: number[] = []
+  verified.net.wait = async delay => {
+    waits.push(delay)
+    expect(verified.explain(CHAIN, VAULT, data)).toMatchObject({ state: 'loading' })
+  }
+  for (const status of [408, 500, 502, 504]) {
+    verified.reset(); asked = []; waits.length = 0
+    answer = () => asked.length === 1 ? { status } : { body: record(VAULT, { abi: ABI }) }
+    await Promise.all(Array.from({ length: 20 }, () => verified.lookup(CHAIN, VAULT, data, true)))
+    expect(asked.map(r => r.init.cache)).toEqual(['default', 'no-cache'])
+    expect(waits).toHaveLength(1)
+    expect('fn' in verified.explain(CHAIN, VAULT, data)).toBe(true)
+  }
+  verified.reset(); asked = []
+  answer = () => ({ status: 502 })
+  await verified.lookup(CHAIN, VAULT, data, true)
+  expect(asked).toHaveLength(2)
+  expect(verified.explain(CHAIN, VAULT, data)).toMatchObject({ state: 'error' })
+  verified.beginReview()
+  answer = () => ({ body: record(VAULT, { abi: ABI }) })
+  await verified.lookup(CHAIN, VAULT, data, false)
+  expect(asked).toHaveLength(2)
+  expect(verified.explain(CHAIN, VAULT, data)).toMatchObject({ state: 'idle' })
+  await verified.lookup(CHAIN, VAULT, data, true)
+  expect(asked).toHaveLength(3)
+  expect('fn' in verified.explain(CHAIN, VAULT, data)).toBe(true)
+})
+
+test('another network’s rate limit does not spend the only transient retry for a cold lookup', async () => {
+  const data = configure(1n), waits: number[] = []
+  verified.net.wait = async delay => { waits.push(delay); clock += delay }
+  answer = () => ({ status: 429, headers: { 'retry-after': '65' } })
+  await verified.lookup(1, VAULT, data, true)
+  clock += 63_000
+  answer = () => asked.length === 2 ? { status: 502 } : { body: record(VAULT, { abi: ABI }) }
+  await verified.lookup(CHAIN, VAULT, data, true)
+  expect('fn' in verified.explain(CHAIN, VAULT, data)).toBe(true)
+  expect(asked).toHaveLength(3)
+  expect(waits).toEqual([2000, 350])
+})
+
+test('permission loss cancels pending retries, and a late proxy result cannot select the next review’s implementation', async () => {
+  const data = configure(1n)
+  let active = true
+  verified.events.active = () => active
+  verified.net.wait = async () => { active = false }
+  answer = () => ({ status: 502 })
+  await verified.lookup(CHAIN, VAULT, data, true)
+  expect(asked).toHaveLength(1)
+  expect(verified.explain(CHAIN, VAULT, data)).toMatchObject({ state: 'idle' })
+
+  active = true; asked = []
+  let release!: () => void, pending!: () => void
+  const held = new Promise<void>(resolve => { release = resolve })
+  const started = new Promise<void>(resolve => { pending = resolve })
+  let next = false
+  answer = async url => {
+    if (url.searchParams.get('fields') === 'proxyResolution') {
+      const address = next ? VAULT : IMPL
+      if (!next) { pending(); await held }
+      return { body: record(PROXY, { proxyResolution: { isProxy: true, implementations: [{ address }] } }) }
+    }
+    return { body: url.pathname.endsWith(PROXY) ? record(PROXY, { abi: [] }) : record(VAULT, { abi: ABI }) }
+  }
+  const previous = verified.lookup(CHAIN, PROXY, data, true)
+  await started
+  verified.beginReview(); next = true; release()
+  await previous
+  await verified.lookup(CHAIN, PROXY, data, false)
+  expect(asked).toHaveLength(2)
+  expect(verified.explain(CHAIN, PROXY, data)).toMatchObject({ state: 'idle' })
+  await verified.lookup(CHAIN, PROXY, data, true)
+  expect(asked).toHaveLength(4)
+  expect(asked.some(r => r.url.pathname.endsWith(IMPL))).toBe(false)
+  expect(verified.explain(CHAIN, PROXY, data)).toMatchObject({ from: { impl: { address: VAULT } } })
+})
+
+test('hard errors, malformed records and unverified calls never trigger an automatic retry', async () => {
+  const data = configure(1n)
+  for (const reply of [{ status: 400 }, { status: 404 }, { body: record(VAULT, { abi: ABI }, 1) },
+    { body: record(VAULT, { abi: 'invalid' }) }, { body: record(VAULT, { abi: ABI, runtimeMatch: null }) }]) {
+    verified.reset(); asked = []; answer = () => reply
+    await verified.lookup(CHAIN, VAULT, data, true)
+    verified.beginReview()
+    await verified.lookup(CHAIN, VAULT, data, true)
+    expect(asked).toHaveLength(1)
+    expect('fn' in verified.explain(CHAIN, VAULT, data)).toBe(false)
+  }
+  verified.reset()
+  let requests = 0
+  verified.net.fetch = async () => { requests++; return new Response('not JSON') }
+  await verified.lookup(CHAIN, VAULT, data, true)
+  expect(requests).toBe(1)
+  expect(verified.explain(CHAIN, VAULT, data)).toMatchObject({ state: 'error' })
+})
+
+test('misses are cached, persistent failures still allow manual recovery and busy responses respect Retry-After', async () => {
   const data = configure(1n)
   answer = () => ({ status: 404 })
   await verified.lookup(CHAIN, VAULT, data, true); await verified.lookup(CHAIN, VAULT, data, true)
@@ -204,10 +301,10 @@ test("misses are remembered briefly, failures until someone tries again, and a b
   verified.reset(); asked = []
   answer = () => ({ status: 500 })
   await verified.lookup(CHAIN, VAULT, data, true); await verified.lookup(CHAIN, VAULT, data, true)
-  expect([asked.length, verified.explain(CHAIN, VAULT, data)]).toEqual([1, { state: 'error', why: 'Sourcify: It answered 500' }])
+  expect([asked.length, verified.explain(CHAIN, VAULT, data)]).toEqual([2, { state: 'error', why: 'Sourcify: It answered 500' }])
   answer = () => ({ body: record(VAULT, { abi: ABI }) })
   await verified.lookup(CHAIN, VAULT, data, true, true)
-  expect([asked.length, 'fn' in verified.explain(CHAIN, VAULT, data)]).toEqual([2, true])
+  expect([asked.length, 'fn' in verified.explain(CHAIN, VAULT, data)]).toEqual([3, true])
 
   verified.reset(); asked = []
   const waits: number[] = []
@@ -220,18 +317,33 @@ test("misses are remembered briefly, failures until someone tries again, and a b
   await verified.lookup(CHAIN, VAULT, data, true)
   expect([asked.length, verified.explain(CHAIN, VAULT, data)]).toEqual([3, { state: 'error', why: 'Sourcify: Busy (429). Retry in 7 seconds' }])
   verified.reset(); asked = []
-  answer = () => ({ status: 429, headers: { 'retry-after': '180' } })
+  answer = () => ({ status: 503, headers: { 'retry-after': '180' } })
+  await verified.lookup(CHAIN, VAULT, data, true)
+  await verified.lookup(CHAIN, PROXY, data, true)
+  verified.beginReview()
   await verified.lookup(CHAIN, VAULT, data, true)
   await verified.lookup(CHAIN, PROXY, data, true)
   expect(asked).toHaveLength(1)
   clock += 180_001
-  await verified.lookup(CHAIN, PROXY, data, true, true)
-  expect(asked).toHaveLength(2)
+  verified.beginReview()
+  answer = url => ({ body: record(url.pathname.endsWith(PROXY) ? PROXY : VAULT, { abi: ABI }) })
+  await verified.lookup(CHAIN, VAULT, data, true)
+  await verified.lookup(CHAIN, PROXY, data, true)
+  expect(asked).toHaveLength(3)
 })
 
 test('no answer in time, an answer too large, and many contracts at once stay within bounds', async () => {
   const data = configure(1n)
   verified.net.timeoutMs = 20
+  let attempts = 0
+  verified.net.fetch = (_, init) => ++attempts === 1
+    ? new Promise((_, reject) => init.signal!.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError'))))
+    : Promise.resolve(Response.json(record(VAULT, { abi: ABI })))
+  await verified.lookup(CHAIN, VAULT, data, true)
+  expect(attempts).toBe(2)
+  expect('fn' in verified.explain(CHAIN, VAULT, data)).toBe(true)
+
+  verified.reset()
   verified.net.fetch = (_, init) => new Promise((_, reject) => init.signal!.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError'))))
   await verified.lookup(CHAIN, VAULT, data, true)
   expect(verified.explain(CHAIN, VAULT, data)).toEqual({ state: 'error', why: 'Sourcify: No answer in time' })

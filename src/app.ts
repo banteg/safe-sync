@@ -2320,6 +2320,7 @@ const SELECTOR_TIP = "Not decoded: no verified ABI explains these exact bytes. C
 
 // A link draft can still be protected at Review. Once opened, only access-code batches need consent.
 const lookupAllowed = () => S.allowLookup || (S.mode === 'batch' ? !S.privatePage : S.d.signing !== 'link')
+verified.events.active = () => lookupAllowed() && (S.mode === 'batch' ? onPage() : S.mode === 'compose' && S.stage === 3)
 // A transaction's payload is fixed once it reaches Review. A nonce change creates a new tx.
 // Wallet, signature and network progress mustn't unpack every MultiSend and re-decode every ABI.
 const reviews = new WeakMap<Tx, { list: Step[]; key: string; deferred: boolean; current: () => boolean }>()
@@ -4535,6 +4536,8 @@ function route() {
   if (h.startsWith('draft/')) return openDraft(parseDraftPath(h), true)
   if (h.startsWith('proposers')) return void openProposers(h)
   if (h) return void openBatch(h)
+  // Back and Forward can enter Review without goTo(). Closing Settings keeps the same review.
+  if (history.state?.stage === 3 && (S.mode !== 'compose' || S.stage !== 3)) verified.beginReview()
   S.mode = 'compose'; S.errors = file ? ['Drop your saved batch file on the page again to resume.'] : []
   S.stage = ([1, 2, 3].includes(history.state?.stage) ? history.state.stage : 1) as Stage
   update()

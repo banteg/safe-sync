@@ -10,11 +10,11 @@ export const repoLink = (chainId: number, address: string) => `https://repo.sour
 
 /** How requests go out, and the clock: replaced in tests. */
 export const net = { fetch: (url: string, init: RequestInit): Promise<Response> => fetch(url, init), timeoutMs: 15_000, now: () => Date.now(), wait: (ms: number) => new Promise<void>(r => setTimeout(r, ms)) }
-/** Called whenever something looked up arrives, so the review can show it. */
-export const events = { changed: () => {} }
+/** The page redraws when an answer arrives and can withdraw consent while a lookup is queued. */
+export const events = { changed: () => {}, active: () => true }
 
 const MAX_ABI_BYTES = 4 << 20, MAX_SOURCE_BYTES = 16 << 20, MAX_ITEMS = 5000, PARALLEL = 4
-const OK_TTL = 7 * 86_400_000, MISSING_TTL = 10 * 60_000, ROUTE_TTL = 10 * 60_000, MAX_RETRY_WAIT = 60_000, RETRIES = 2
+const OK_TTL = 7 * 86_400_000, MISSING_TTL = 10 * 60_000, ROUTE_TTL = 10 * 60_000, MAX_RETRY_WAIT = 60_000, BUSY_RETRIES = 2
 
 /** How Sourcify matched a contract's deployed code to its source: 'exact_match' includes the metadata hash, 'match' doesn't. */
 export type Match = 'match' | 'exact_match'
@@ -30,11 +30,15 @@ export type Origin = { called: Contract; impl?: Contract & { asOf: number } }
 export type Look = { state: 'idle' | 'deferred' | 'loading' | 'error' | 'final'; why: string }
 export type Explained = { fn: AbiFunction; args: readonly unknown[]; from: Origin } | Look
 
-type Entry<T> = { state: 'loading' } | { state: 'ok'; v: T } | { state: 'missing'; why: string; at: number } | { state: 'error'; why: string }
+type Entry<T> = { state: 'loading' } | { state: 'ok'; v: T } | { state: 'missing'; why: string; at: number } | { state: 'error'; why: string; temporary: boolean }
 type Route = { impls: { address: Address; name: string }[]; at: number; review: number }
 let review = 0
 /** An implementation can change between reviews even if both verified ABI records are still useful. */
-export function beginReview() { review++ }
+export function beginReview() {
+  review++
+  // Don't loop on redraws. A new review can try an exhausted temporary failure again.
+  for (const entries of [abis, routes]) for (const [k, e] of entries) if (e.state === 'error' && e.temporary) entries.delete(k)
+}
 const currentRoute = (r: Route) => r.review === review && net.now() - r.at < ROUTE_TTL
 const abis = new Map<string, Entry<Record>>(), routes = new Map<string, Entry<Route>>()
 const keyOf = (chainId: number, a: string) => `${chainId}:${a.toLowerCase()}`
@@ -53,6 +57,8 @@ async function slot<T>(f: () => Promise<T>): Promise<T> {
 }
 
 class Failed extends Error { constructor(m: string, readonly retryAfter?: number) { super(m) } }
+class Temporary extends Failed {}
+const superseded = Symbol()
 let busyUntil = 0
 const retryAfter = (h: string | null) => {
   const s = h && /^\d+$/.test(h.trim()) ? Number(h) * 1000 : h ? Date.parse(h) - net.now() : NaN
@@ -73,34 +79,57 @@ async function body(res: Response, max: number): Promise<any> {
 }
 /**
  * One GET of a contract's record: undefined when Sourcify has none. Only the chain id, the address and the fields go:
- * no cookies, no referrer, nothing of the page. Rate limits are waited out a couple of times; then it fails.
+ * no cookies, no referrer, nothing of the page. Give a transient lookup failure one retry inside the same
+ * shared request, keeping the call pending. Rate limits have their own backoff. Never retry malformed data.
  */
 async function get(chainId: number, address: Address, fields: string, max: number, fresh = false): Promise<any | undefined> {
   const url = `${SOURCIFY}/v2/contract/${chainId}/${address}?fields=${fields}`
-  for (let tries = 0; ; tries++) {
+  const generation = review, lookup = fields !== 'sources'
+  const check = () => { if (lookup && (generation !== review || !events.active())) throw superseded }
+  let retried = false, busyRetries = 0
+  for (;;) {
     try {
-      return await slot(async () => {
+      const result = await slot(async () => {
+        check()
         const remaining = busyUntil - net.now()
         if (remaining > 0) throw new Failed(`Rate limited. Retry in ${Math.ceil(remaining / 1000)} seconds`, remaining)
         const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), net.timeoutMs)
         try {
           const res = await net.fetch(url, {
             method: 'GET', mode: 'cors', credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error',
-            cache: fresh ? 'no-cache' : 'default', headers: { accept: 'application/json' }, signal: ctl.signal,
-          }).catch(e => { throw new Failed(ctl.signal.aborted ? 'No answer in time' : `Unreachable (${e?.message ?? e})`) })
+            cache: fresh || retried || busyRetries ? 'no-cache' : 'default', headers: { accept: 'application/json' }, signal: ctl.signal,
+          }).catch(e => { throw new Temporary(ctl.signal.aborted ? 'No answer in time' : `Unreachable (${e?.message ?? e})`) })
           if (res.status === 404) return undefined
           if (res.status === 429 || res.status === 503) {
             const delay = retryAfter(res.headers.get('retry-after'))
             busyUntil = Math.max(busyUntil, net.now() + delay)
             throw new Failed(`Busy (${res.status}). Retry in ${Math.ceil(delay / 1000)} seconds`, delay)
           }
+          if ([408, 500, 502, 504].includes(res.status)) {
+            const after = res.headers.get('retry-after')
+            throw new Temporary(`It answered ${res.status}`, after ? retryAfter(after) : undefined)
+          }
           if (!res.ok) throw new Failed(`It answered ${res.status}`)
-          return await body(res, max).catch(e => { throw e instanceof Failed ? e : new Failed(ctl.signal.aborted ? 'No answer in time' : 'Its answer is not readable') })
+          return await body(res, max).catch(e => {
+            if (e instanceof Failed) throw e
+            if (ctl.signal.aborted || e instanceof TypeError) throw new Temporary(ctl.signal.aborted ? 'No answer in time' : 'Its answer was interrupted')
+            throw new Failed('Its answer is not readable')
+          })
         } finally { clearTimeout(timer) }
       })
+      check()
+      return result
     } catch (e) {
-      if (!(e instanceof Failed) || e.retryAfter === undefined || tries >= RETRIES || e.retryAfter > MAX_RETRY_WAIT) throw e
-      await net.wait(e.retryAfter)
+      check()
+      if (!(e instanceof Failed)) throw e
+      let delay = e.retryAfter
+      if (e instanceof Temporary) {
+        if (!lookup || retried) throw e
+        retried = true
+        delay ??= 350
+      } else if (++busyRetries > BUSY_RETRIES) throw e
+      if (delay === undefined || delay > MAX_RETRY_WAIT) throw e
+      await net.wait(delay)
     }
   }
 }
@@ -249,11 +278,16 @@ function once(k: string, f: () => Promise<void>): Promise<void> {
 }
 const set = <T>(m: Map<string, Entry<T>>, k: string, e: Entry<T>) => { m.set(k, e); events.changed() }
 const wrong = (e: unknown) => (e instanceof Error ? e.message : String(e))
+function failed<T>(entries: Map<string, Entry<T>>, k: string, e: unknown) {
+  if (e === superseded) { entries.delete(k); events.changed(); return }
+  set(entries, k, e instanceof Unmatched ? { state: 'missing', why: e.message, at: net.now() }
+    : { state: 'error', why: `Sourcify: ${wrong(e)}`, temporary: e instanceof Temporary || e instanceof Failed && e.retryAfter !== undefined })
+}
 const fresh = (e: Entry<unknown> | undefined) => !!e && (e.state !== 'missing' || net.now() - e.at < MISSING_TTL) && (e.state !== 'ok' || net.now() - (e.v as Contract).at < OK_TTL)
 
 /** A contract's verified ABI: from memory, else this browser's cache, else (only if `allow`) Sourcify. */
 async function abi(chainId: number, address: Address, allow: boolean, retry: boolean): Promise<void> {
-  const k = keyOf(chainId, address)
+  const k = keyOf(chainId, address), generation = review
   // All callers can share the disk read. A click that grants network access while that read is pending
   // must still get a chance to fetch afterward, even if the first caller could only use the cache.
   if (!checked.has(k)) await once(`disk ${k}`, async () => {
@@ -261,7 +295,7 @@ async function abi(chainId: number, address: Address, allow: boolean, retry: boo
     checked.add(k)
     if (r) set(abis, k, { state: 'ok', v: r })
   })
-  if (!allow) return
+  if (!allow || generation !== review) return
   return once(`abi ${k}`, async () => {
     const had = abis.get(k)
     if (fresh(had) && !(retry && had!.state === 'error')) return
@@ -272,26 +306,21 @@ async function abi(chainId: number, address: Address, allow: boolean, retry: boo
       const r = recordOf(j, chainId, address)
       set(abis, k, { state: 'ok', v: r })
       diskPut(k, r)
-    } catch (e) {
-      set(abis, k, e instanceof Unmatched ? { state: 'missing', why: e.message, at: net.now() } : { state: 'error', why: `Sourcify: ${wrong(e)}` })
-    }
+    } catch (e) { failed(abis, k, e) }
   })
 }
 /** Which implementation Sourcify resolves a proxy to: kept in memory for minutes only, and read again when `refresh`. */
-function route(chainId: number, address: Address, allow: boolean, refresh: boolean): Promise<void> {
+function route(chainId: number, address: Address, refresh: boolean): Promise<void> {
   const k = keyOf(chainId, address)
   return once(`route ${k}`, async () => {
     const had = routes.get(k)
-    if (!allow) return
     if (had && !refresh && (had.state === 'loading' || had.state === 'error' || (had.state === 'ok' && currentRoute(had.v))
       || (had.state === 'missing' && net.now() - had.at < MISSING_TTL))) return
     if (had?.state !== 'ok') set(routes, k, { state: 'loading' }) // an older answer stays shown, as of its time, until the new one
     try {
       const j = await get(chainId, address, 'proxyResolution', MAX_ABI_BYTES, true)
       set(routes, k, j === undefined ? { state: 'missing', why: 'Not verified on Sourcify for this chain', at: net.now() } : { state: 'ok', v: routeOf(j, chainId, address) })
-    } catch (e) {
-      set(routes, k, e instanceof Unmatched ? { state: 'missing', why: e.message, at: net.now() } : { state: 'error', why: `Sourcify: ${wrong(e)}` })
-    }
+    } catch (e) { failed(routes, k, e) }
   })
 }
 
@@ -301,13 +330,13 @@ function route(chainId: number, address: Address, allow: boolean, refresh: boole
  * lookups are tried again and a proxy's implementation is read again. Never throws.
  */
 export async function lookup(chainId: number, to: Address, data: Hex, allow: boolean, force = false): Promise<void> {
-  const k = keyOf(chainId, to), sel = data.slice(0, 10).toLowerCase()
+  const k = keyOf(chainId, to), sel = data.slice(0, 10).toLowerCase(), generation = review
   await abi(chainId, to, allow, force)
   const a = abis.get(k)
-  if (a?.state !== 'ok' || selectors(a.v).has(sel)) return
-  await route(chainId, to, allow, force)
+  if (generation !== review || a?.state !== 'ok' || selectors(a.v).has(sel)) return
+  if (allow) await route(chainId, to, force)
   const r = routes.get(k)
-  if (r?.state === 'ok' && r.v.impls.length === 1) await abi(chainId, r.v.impls[0].address, allow, force)
+  if (generation === review && r?.state === 'ok' && currentRoute(r.v) && r.v.impls.length === 1) await abi(chainId, r.v.impls[0].address, allow, force)
 }
 /** lookup, in the background: for a render to call as often as it likes, since it starts nothing twice. */
 export function want(chainId: number, to: Address, data: Hex, allow: boolean) { void lookup(chainId, to, data, allow) }

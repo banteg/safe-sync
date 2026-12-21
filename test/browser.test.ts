@@ -749,6 +749,75 @@ async function expectNoReviewWideLookupUi(p: Page) {
   }`)).toEqual({ stray: 0, load: false, retry: 0, dialog: false })
 }
 
+test.skipIf(!enabled)('a cold Manage owners review recovers a transient proxy ABI, resolution and implementation failure without another click', async () => {
+  const p = await chrome.page(), implementation = ACCOUNTS[5].address
+  const abi = parseAbi([
+    'function changeThreshold(uint256 _threshold)',
+    'function addOwnerWithThreshold(address owner, uint256 _threshold)',
+    'function removeOwner(address prevOwner, address owner, uint256 _threshold)',
+    'function swapOwner(address prevOwner, address oldOwner, address newOwner)',
+  ])
+  const failures = new Map([
+    [`${ONE} ${sb.team} abi,compilation.name`, 502],
+    [`${TWO} ${sb.team} proxyResolution`, 504],
+    [`${THREE} ${implementation} abi,compilation.name`, 0],
+  ])
+  const expected = SIMPLE_CHAIN_IDS.flatMap(id => [`${id} ${sb.team} abi,compilation.name`, `${id} ${sb.team} proxyResolution`, `${id} ${implementation} abi,compilation.name`])
+  expected.push(...failures.keys())
+  const asked = await fakeSourcify(p, (chainId, address, fields) => {
+    const key = `${chainId} ${address} ${fields}`, status = failures.get(key)
+    if (failures.delete(key)) return status ? { status } : undefined
+    const base = { chainId, address, runtimeMatch: 'exact_match' }
+    return fields === 'proxyResolution'
+      ? { body: { ...base, proxyResolution: { isProxy: true, implementations: [{ address: implementation }] } } }
+      : { body: { ...base, abi: address === implementation ? abi : [] } }
+  })
+  await p.go(app + '#private/fixture')
+  await p.js("localStorage.removeItem('safesync:draft')")
+  await p.go(app)
+  await p.type('[data-address="0"]', sb.team)
+  await p.click('Continue with 3 Safes')
+  expect(await p.js("return document.querySelector('.signing .on').textContent.trim()")).toBe('Safe API')
+  await p.js(`const el = document.querySelector('select[aria-label=Threshold]'); el.value = '1'; el.dispatchEvent(new Event('change'))
+    window.unknown = false
+    new MutationObserver(() => { if (/Unknown call|Retry lookup/.test(document.querySelector('.review-calls')?.innerText)) window.unknown = true })
+      .observe(document.body, { subtree: true, childList: true, characterData: true })`)
+  await p.click('Review 3 Safes')
+  await p.confirmRpc('Simulate')
+  await p.until(`document.querySelector('.share-review a') && document.querySelector('.change') && !document.querySelector('.change .busy')`, 'the first owner review settled')
+  expect(await p.js('return window.unknown')).toBe(false)
+  const calls = await summaries(p)
+  expect(calls.every(c => c.verified > 0 && !c.undecoded && !c.retry)).toBe(true)
+  expect(calls.map(c => c.text).join(' ')).toContain('changeThreshold')
+  expect(asked.map(askedFor).sort()).toEqual(expected.sort())
+  expectPrivate(asked, [toFunctionSelector('changeThreshold(uint256)').slice(2)])
+  await leave(p)
+}, 30_000)
+
+test.skipIf(!enabled)('browser Forward starts a fresh review after exhausting temporary proxy retries', async () => {
+  const p = await chrome.page(), impl = ACCOUNTS[5].address
+  let offline = true
+  const asked = await fakeSourcify(p, (chainId, address, fields) => {
+    const base = { chainId, address, runtimeMatch: 'exact_match' }
+    if (fields === 'proxyResolution') return offline ? { status: 502 }
+      : { body: { ...base, proxyResolution: { isProxy: true, implementations: [{ address: impl }] } } }
+    return { body: { ...base, abi: address === impl ? parseAbi(['function changeThreshold(uint256 _threshold)']) : [] } }
+  })
+  await p.go(`${app}#draft/${TWO}:${sb.team}/threshold%201/signing%20service`)
+  await p.click('Review 1 Safe')
+  await p.confirmRpc('Simulate')
+  await p.until(p.button('Retry lookup'), 'the temporary error after one automatic retry')
+  const initial = [`${TWO} ${sb.team} abi,compilation.name`, `${TWO} ${sb.team} proxyResolution`, `${TWO} ${sb.team} proxyResolution`]
+  expect(asked.map(askedFor)).toEqual(initial)
+  await p.js('history.back()')
+  await p.until(p.button('Review 1 Safe'), 'the original draft')
+  offline = false
+  await p.js('history.forward()')
+  await p.until("document.querySelector('.change .verified')", 'the recovered owner change')
+  expect(asked.map(askedFor)).toEqual([...initial, `${TWO} ${sb.team} proxyResolution`, `${TWO} ${impl} abi,compilation.name`])
+  await leave(p)
+}, 30_000)
+
 test.skipIf(!enabled)('owner calls use the common verified ABI review and group by exact calldata', async () => {
   const safe = sb.team, implementation = A4.address
   const abi = parseAbi(['function swapOwner(address prevOwner, address oldOwner, address newOwner)'])
@@ -1224,8 +1293,9 @@ test.skipIf(!enabled)("before any wallet: calls decoded by their contracts' veri
   await p.until(settled, 'the verified calls, one unknown and one lookup failed')
   expect(await p.js(`return !!${p.button('Connect wallet')}`)).toBe(true)
   const text = await callText()
-  // One ABI request per contract however many calls it has: just the chain, the address and the fields, nothing else.
-  expect(asked.map(askedFor).sort()).toEqual([`1 ${VAULT} abi,compilation.name`, `10 ${IMPL} abi,compilation.name`, `10 ${PROXY} abi,compilation.name`, `10 ${PROXY} proxyResolution`, `42161 ${UNVERIFIED} abi,compilation.name`, `8453 ${OFFLINE} abi,compilation.name`].sort())
+  // Only the disconnected request gets one automatic retry. The unverified contract stays unresolved.
+  const offlineRequest = `8453 ${OFFLINE} abi,compilation.name`
+  expect(asked.map(askedFor).sort()).toEqual([`1 ${VAULT} abi,compilation.name`, `10 ${IMPL} abi,compilation.name`, `10 ${PROXY} abi,compilation.name`, `10 ${PROXY} proxyResolution`, `42161 ${UNVERIFIED} abi,compilation.name`, offlineRequest, offlineRequest].sort())
   expectPrivate(asked, [SAFE.slice(2), configure(372819n).slice(10, 40), safeTxHash(txs[0]).slice(2), link.split('#')[1].slice(0, 40)])
   // The exact values by name: the same contract's two calls, an array of tuples, a proxy's call by its one implementation.
   expect(text).toContain('configureReserve✓ reserve')
@@ -1268,8 +1338,8 @@ test.skipIf(!enabled)("before any wallet: calls decoded by their contracts' veri
   expect(marks[3].text).toContain(`1 call on ${OFFLINE}`)
   expect(marks[3].text).toContain(`configureReserve✓ reserve ${VAULT} limit 5`)
   // Asked again once for the contract that failed, nothing else.
-  expect(asked.filter(a => askedFor(a) === `8453 ${OFFLINE} abi,compilation.name`)).toHaveLength(2)
-  expect(asked).toHaveLength(7)
+  expect(asked.filter(a => askedFor(a) === offlineRequest)).toHaveLength(3)
+  expect(asked).toHaveLength(8)
 
   kv = await details('OP Mainnet')
   expect(kv).toContain(`rebalance on ${PROXY} amounts uint256[] [1, ${big}] to address ${SAFE}`)
@@ -1512,11 +1582,11 @@ test.skipIf(!enabled)('opening a draft that failed preflight still decodes its c
   expect(asked).toEqual([])
   await p.click('Decode with Sourcify')
   await p.until(`document.querySelector('tr.details')?.innerText.includes('Retry lookup')`, 'the expanded call tried its lookup')
-  expect(asked).toHaveLength(1)
+  expect(asked).toHaveLength(2)
   offline = false
   await p.click('Retry lookup')
   await p.until(`document.querySelector('tr.details .fn')?.textContent === 'approveHash'`, 'the failed draft decoded')
-  expect(asked).toHaveLength(2)
+  expect(asked).toHaveLength(3)
   expect(await p.js(`return !!document.querySelector('main .change')`)).toBe(false)
   await leave(p)
 }, 45_000)
@@ -2089,7 +2159,7 @@ test.skipIf(!enabled)('nested lookups honor private consent, retry the child tar
     toggle.click()
     return [toggle.innerText.trim(), !!toggle.querySelector('.warn'), toggle.closest('.call-line').querySelector('.verified').getClientRects().length]
   `)).toEqual(['aggregate3', false, 1])
-  expect(asked.slice(2).map(askedFor).sort()).toEqual([ONE, TWO, ONE].map(id => `${id} ${A1.address} abi,compilation.name`).sort())
+  expect(asked.slice(2).map(askedFor).sort()).toEqual([ONE, TWO, ONE, ONE].map(id => `${id} ${A1.address} abi,compilation.name`).sort())
   expectPrivate(asked, [access.code, data, child, encoded])
   await leave(p)
 }, 45_000)
