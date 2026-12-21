@@ -495,10 +495,9 @@ function draftScope() {
 /** Compare sets regardless of owner order, then thresholds within the winning set. */
 function baseOwners() {
   const sel = selected(), keys = sel.map(f => f.state!.owners.map(a => a.toLowerCase()).sort().join())
-  const top = mostCommon(keys), matches = sel.filter((_, i) => keys[i] === top)
+  const owners = mostCommon(keys), matches = sel.filter((_, i) => keys[i] === owners.value)
   const threshold = mostCommon(matches.map(f => f.state!.threshold))
-  const same = matches.filter(f => f.state!.threshold === threshold)
-  return { from: same[0], total: sel.length, owners: matches.length, both: same.length }
+  return { from: matches.find(f => f.state!.threshold === threshold.value), total: sel.length, owners, threshold }
 }
 
 /** The owner list every Safe should end up with, straight from the stored target. */
@@ -731,7 +730,7 @@ function proposerRows(): ProposerRow[] {
     if (!r.on.includes(f)) r.on.push(f)
     rows.set(d.delegate.toLowerCase(), r)
   }
-  return [...rows.values()].map(r => ({ ...r, label: mostCommon(r.labels.filter(Boolean)) ?? '', missing: read.filter(f => !r.on.includes(f)) }))
+  return [...rows.values()].map(r => ({ ...r, label: mostCommon(r.labels.filter(Boolean)).value ?? '', missing: read.filter(f => !r.on.includes(f)) }))
     .sort((a, b) => b.on.length - a.on.length || a.label.localeCompare(b.label))
 }
 
@@ -2567,12 +2566,15 @@ function callList(list: Step[], txs: Tx[], labels: Record<string, string>, share
 }
 
 /** Ties go to the first value encountered, including when selecting a reference Safe. */
-function mostCommon<T>(xs: T[]): T | undefined {
+function mostCommon<T>(xs: T[]) {
   const counts = new Map<T, number>()
   for (const x of xs) counts.set(x, (counts.get(x) ?? 0) + 1)
-  let best: T | undefined, count = 0
-  for (const [x, n] of counts) if (n > count) { best = x; count = n }
-  return best
+  let value: T | undefined, count = 0, tied = false
+  for (const [x, n] of counts) {
+    if (n > count) { value = x; count = n; tied = false }
+    else if (n === count) tied = true
+  }
+  return { value, count, tied }
 }
 
 /** The composer can fold long lists. Signers start with every call visible. */
@@ -2789,13 +2791,16 @@ function differences(f: Pick, reference?: Pick) {
 
 function referenceReason(reference?: Pick) {
   if (!reference || S.looking.size || S.d.manualReference) return ''
-  const { from, total, owners, both } = baseOwners()
+  const { from, total, owners, threshold } = baseOwners()
   if (reference !== from) return 'The draft keeps its original reference when the selection changes.'
   if (total < 2) return ''
   const name = networkName(reference.chainId)
-  if (both === total) return `All ${total} Safes match. ${name} is listed first.`
-  const threshold = both === owners ? '' : ` (${both} of ${owners})`
-  return `${name} is the first match for the most common owner set (${owners} of ${total} Safes) and its most common threshold${threshold}.`
+  const count = owners.count !== total ? `${owners.count} of ${total}` : total === 2 ? 'Both' : `All ${total}`
+  if (threshold.count === owners.count) return owners.tied
+    ? `Owner sets tie. ${name} has the first set listed.`
+    : `${count} selected Safes share the same owners and threshold. ${name} is the first match.`
+  const set = owners.tied ? 'Owner sets tie, so the first set listed takes priority.' : `${count} selected Safes share these owners.`
+  return threshold.tied ? `${set} Thresholds tie, so the first match is ${name}.` : `${set} ${name} is first with the most common threshold among them.`
 }
 
 function pickedChains(ok: Pick[], reference?: Pick) {
