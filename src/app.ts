@@ -4158,6 +4158,7 @@ function editRpc(id: number) {
 function rpcDialog(prompt: Consent) {
   const { action, targets } = prompt
   const review = action === 'review', preview = review || action === 'simulate'
+  const privateLink = (review ? S.d.signing : S.batch && signingOf(S.batch)) === 'link'
   const endpoints = [...new Set(targets.map(t => t.chainId))].map(id => {
     const url = chainOf(id)?.rpcs[0]
     // A URL can contain API keys. Only expose the hostname and non-default port.
@@ -4167,7 +4168,9 @@ function rpcDialog(prompt: Consent) {
   const verb = { review: 'Simulate', simulate: 'Simulate', sign: 'Sign', approve: 'Approve', propose: 'Propose', execute: 'Execute' }[action]
   const dest = endpoints.length === 1 ? 'This RPC' : 'Each RPC'
   const warning = prompt.warnings?.filter(wouldRevert) ?? []
-  const description = preview
+  const description = !privateLink
+    ? action === 'execute' ? `${dest} receives the signed Safe transaction for simulation and gas estimation before you confirm in your wallet.` : ''
+    : preview
     ? html`<strong>Privacy warning:</strong> A simulation will send calldata to the listed ${endpoints.length === 1 ? 'RPC' : 'RPCs'}. Providers can log calldata. Signatures are never sent.`
     : action === 'execute' ? `${dest} can log calldata and Safe signatures before you confirm in your wallet.`
     : `${dest} can log calldata during verification. No Safe signatures are sent.`
@@ -4186,9 +4189,9 @@ function rpcDialog(prompt: Consent) {
     })
     update()
   }
-  return html`<dialog class="rpc-consent" aria-labelledby="rpc-title" aria-describedby="rpc-note" @cancel=${cancelConsent}>
+  return html`<dialog class="rpc-consent" aria-labelledby="rpc-title" aria-describedby=${description ? 'rpc-note' : nothing} @cancel=${cancelConsent}>
     <h2 id="rpc-title">${title}?</h2>
-    <p id="rpc-note" class="warn">${description}</p>
+    ${description ? html`<p id="rpc-note" class=${privateLink ? 'warn' : 'muted'}>${description}</p>` : nothing}
     ${warning.length ? html`<div class="errors" role="alert">${revertSummary(warning)}</div>` : nothing}
     <div class="rpc-list">${endpoints.map(({ id, host }) => html`<div class="rpc-destination">
       ${logo(id)}<span>${networkName(id)}</span><bdi class="mono">${host || 'Not set'}</bdi>

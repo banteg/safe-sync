@@ -555,6 +555,7 @@ test.skipIf(!enabled)('approvals on-chain: per-chain counts from each Safe, noth
       return send(...args)
     }`)
   await p0.click('Approve 2')
+  expect(await p0.js("return !!document.querySelector('.rpc-consent[aria-describedby], .rpc-consent .warn')")).toBe(false)
   await p0.confirmRpc('Approve')
   await p0.until(`/Approved all 2/.test(document.body.innerText) && /confirming/.test(document.body.innerText)`, 'two approvals sent')
   const approval = await p0.js('return window.approval')
@@ -611,6 +612,8 @@ test.skipIf(!enabled)('approvals on-chain: per-chain counts from each Safe, noth
   await pe.go(link)
   await connect(pe, EXECUTOR)
   await pe.click('Queue all executions')
+  expect(await pe.js("return document.querySelector('dialog #rpc-note.muted')?.textContent")).toContain('simulation and gas estimation')
+  expect(await pe.js("return !!document.querySelector('.rpc-consent .warn')")).toBe(false)
   await pe.confirmRpc('Execute')
   await pe.until(`/Executed 1 of 2/.test(document.body.innerText)`, 'one execution')
   expect((await readSafe(ONE, sb.team)).threshold).toBe(3)
@@ -2198,6 +2201,30 @@ const checkNoOverflow = async (p: Page, widths = [320, 390, 720, 1260]) => {
 const thresholdTx = async (id: number, n: bigint): Promise<Tx> => ({
   ...await noop(id), data: encodeFunctionData({ abi: parseAbi(['function changeThreshold(uint256)']), functionName: 'changeThreshold', args: [n] }),
 })
+
+test.skipIf(!enabled)('RPC confirmations use the active draft or signing link for the privacy warning', async () => {
+  const p = await chrome.page(), tx = await thresholdTx(TWO, 1n)
+  const check = async (privateLink: boolean) => {
+    await p.until("document.querySelector('dialog.rpc-consent[open]')", 'RPC confirmation')
+    expect(await p.js(`const d = document.querySelector('.rpc-consent')
+      return [d.getAttribute('aria-describedby'), !!d.querySelector('#rpc-note.warn'), d.innerText.includes('Privacy warning'),
+        d.querySelector('bdi').textContent, d.querySelector('[aria-label^="Edit"]').ariaLabel]`))
+      .toEqual([privateLink ? 'rpc-note' : null, privateLink, privateLink, new URL(sb.rpc[TWO]).host, `Edit Chain ${TWO} RPC`])
+    await p.click('Cancel')
+  }
+  for (const [draft, batch] of [['service', 'link'], ['onchain', 'link'], ['link', 'service'], ['link', 'onchain']] as const) {
+    await p.go(`${app}#draft/${TWO}:${sb.team}/threshold%201/signing%20${draft}`)
+    await p.click('Review 1 Safe')
+    await check(draft === 'link')
+    await p.until(p.button('Review 1 Safe'), 'the draft after cancellation')
+    // Change just the fragment to keep the opposite draft alive behind the signing link.
+    const encoded = await encodeBatch({ ...signingFixture(tx), signing: batch === 'service' ? undefined : batch })
+    await p.js(`location.hash = ${JSON.stringify(encoded)}`)
+    await p.click('Simulate')
+    await check(batch === 'link')
+  }
+  await leave(p)
+}, 30_000)
 
 test.skipIf(!enabled)('RPC consent keeps a protected preview unsigned, pins the edited endpoint and preserves existing proofs', async () => {
   const tx = await thresholdTx(TWO, 2n), b = signingFixture(tx), proof = await ownerProof(tx, A0)
