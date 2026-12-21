@@ -356,7 +356,9 @@ document.addEventListener('keydown', e => {
 function applySettings() {
   const before = config.rpc
   config.rpc = { ...sandbox?.settings?.rpc, ...S.settings.rpc }
-  for (const r of S.rows) if (config.rpc[r.tx.chainId] !== before[r.tx.chainId]) r.preview = undefined
+  const changed = (id: number) => config.rpc[id] !== before[id]
+  if (S.rows.some(r => changed(r.tx.chainId)) || S.prepared.some(p => changed(p.chainId))) verified.beginReview()
+  for (const r of S.rows) if (changed(r.tx.chainId)) r.preview = undefined
   svc.config.service = { ...sandbox?.settings?.service, ...S.settings.service }
   svc.config.apiKey = S.settings.apiKey.trim()
   store.set('safesync:settings', S.settings)
@@ -931,6 +933,7 @@ async function prepareOne(x: Target, i: number, my: number, actions: Action[], n
 function retryPrepare(i: number) {
   const rpc = S.prepared[i].rpc!
   const x = { chainId: S.prepared[i].chainId, safe: S.prepared[i].safe } // only the target: nothing from the failed try carries over
+  verified.refreshSafe(x.chainId, x.safe)
   S.prepared[i] = { ...x, notes: [] }; clearLink(); update()
   void prepareOne(x, i, run, actionsFor().actions, S.names, rpc).then(buildLink)
 }
@@ -2192,6 +2195,7 @@ async function importSigs() {
 
 /** Reads one Safe again: its chain state and (an ordinary link's) one Safe service request, instead of one per Safe in the link. */
 function refreshRow(r: Row) {
+  verified.refreshSafe(r.tx.chainId, r.tx.safe)
   for (const k of Object.keys(S.gas)) if (k.endsWith(r.hash.toLowerCase())) delete S.gas[k]
   r.error = r.uploadError = r.unconfirmed = undefined; r.svc = 'loading'; r.loaded = loadRow(r); update()
 }
@@ -2328,15 +2332,15 @@ function reviewOf(tx: Tx) {
   const previous = reviews.get(tx)
   if (previous?.current()) return previous
   const allowed = lookupAllowed()
-  const { explain, current } = verified.observe(tx.chainId)
+  const { explain, current } = verified.observe(tx.chainId, tx.safe)
   const list = describe(tx, explain)
   const requested = new Set<string>()
   let deferred = false
   for (const s of allSteps(list)) {
     if (s.look?.state === 'idle') {
-      const to = s.target, key = to + s.data.slice(0, 10)
+      const to = s.target, key = s.op + to + s.data.slice(0, 10)
       // Use fresh local ABIs even before consent. A cache miss must not start a network request.
-      if (!requested.has(key)) verified.want(tx.chainId, to, s.data, allowed)
+      if (!requested.has(key)) verified.want(tx.chainId, to, s.data, allowed, s.op === 0 ? tx.safe : undefined)
       requested.add(key)
     }
     if (!allowed && s.look && s.look.state !== 'final') {
@@ -2351,8 +2355,8 @@ function reviewOf(tx: Tx) {
   reviews.set(tx, result)
   return result
 }
-const retryLookup = (s: Step, tx: Tx) => verified.lookup(tx.chainId, s.target, s.data, lookupAllowed(), true)
-const lookupChoice = () => html`<button class="ghost text-btn" data-tip="Sourcify receives only chain IDs and contract addresses."
+const retryLookup = (s: Step, tx: Tx) => verified.lookup(tx.chainId, s.target, s.data, lookupAllowed(), true, s.op === 0 ? tx.safe : undefined)
+const lookupChoice = () => html`<button class="ghost text-btn" data-tip="Sourcify receives only chain IDs and contract addresses. For a missing Safe proxy, your RPC may be asked for code and storage."
   @click=${() => { S.allowLookup = true; verified.beginReview(); update() }}>Decode with Sourcify</button>`
 const decoding = (s: Step) => s.look?.state === 'idle' || s.look?.state === 'loading'
 const MAX_SHOWN = 300_000
@@ -2384,7 +2388,7 @@ function sourceView(v: Viewing) {
 /** "exact match": Sourcify matched the deployed code including its metadata; "match": all but the metadata. */
 const matchText = (m: verified.Match) => m === 'exact_match' ? 'Exact match' : 'Match (metadata differs)'
 // The target is already shown with the call. When a proxy adds a second address, show both side by side with their names.
-function contractRef(c: verified.Contract, proxy: boolean) {
+function contractRef(c: verified.Origin['called'], proxy: boolean) {
   const label = c.name && proxy ? `${c.name} ${short(c.address)}` : c.name || short(c.address)
   return html`<button class="tap contract-ref" data-addr=${addressKey(c.address) ?? nothing} aria-label=${`Copy ${label} address`} aria-description=${c.address}
     data-tip=${c.address} @click=${copyClick(c.address)}>${label}</button>`
@@ -2392,7 +2396,8 @@ function contractRef(c: verified.Contract, proxy: boolean) {
 const clock = (t: number) => `${new Date(t).toISOString().slice(11, 16)} UTC`
 /** Where a decoded call's ABI came from, and its source on request. */
 function originView(o: verified.Origin, where: string) {
-  const used = o.impl ?? o.called, open = S.viewing?.where === where && S.viewing.chainId === used.chainId && eq(S.viewing.address, used.address)
+  const used = o.onchain ? o.impl : o.impl ?? o.called
+  const open = S.viewing?.where === where && S.viewing.chainId === used.chainId && eq(S.viewing.address, used.address)
   const toggle = (e: Event) => {
     e.stopPropagation()
     showTip(null)
@@ -2404,7 +2409,8 @@ function originView(o: verified.Origin, where: string) {
     <div class=${o.impl ? 'proxy-route' : 'origin-line'}>
       ${o.impl ? html`<div class="origin-line">
         <span>Proxy</span> ${contractRef(o.called, true)}
-        <span>${matchText(o.called.match)}</span><span>Resolved ${clock(o.impl.asOf)}</span>
+        ${o.onchain ? html`<span data-tip=${`Runtime hash ${o.onchain.runtimeHash} · Implementation in slot 0`}>Resolved on-chain at block ${o.onchain.blockNumber.toString()}</span>`
+          : html`<span>${matchText(o.called.match)}</span><span>Resolved ${clock(o.impl.asOf)}</span>`}
       </div>` : nothing}
       <div class="abi-origin">
         ${o.impl ? html`<span>Implementation</span>` : nothing} ${contractRef(used, !!o.impl)}
@@ -2431,9 +2437,9 @@ function verification(s: Step, path: string) {
   const o = s.from
   if (!o) return {}
   const used = o.impl ?? o.called
-  const tip = `Verified ABI · ${used.name || short(used.address)}${o.impl ? ' (implementation)' : ''}`
+  const tip = `Verified ABI · ${used.name || short(used.address)}${o.impl ? ' (implementation)' : ''}${o.onchain ? ' · Safe proxy resolved on-chain' : ''}`
   if (S.mode !== 'batch' || S.rows.length !== 1) return {
-    mark: html`<span class="verified" tabindex="0" role="img" aria-label="Verified" data-tip=${tip}>✓</span>`,
+    mark: html`<span class="verified" tabindex="0" role="img" aria-label=${o.onchain ? tip : 'Verified'} data-tip=${tip}>✓</span>`,
   }
   const row = S.rows[0], open = row.inspectedCall === path
   const toggle = () => {
@@ -2531,7 +2537,7 @@ const actionsView = (tx: Tx, labels: Record<string, string>, retryInDetails: boo
 </div>`
 
 function callKey(s: Step, safe: Address): unknown {
-  const from = s.from && [s.from.called.address, s.from.called.match, s.from.impl?.address, s.from.impl?.match]
+  const from = s.from && [s.from.called.address, s.from.called.match ?? s.from.onchain?.runtimeHash, s.from.impl?.address, s.from.impl?.match]
   // Even identical bytes can have different verified inputs or a Safe-specific owner list annotation.
   return [s.target, s.op, s.value, s.data, s.fn, s.args, startsOwnerList(s, safe), from, s.look?.state, s.look?.why,
     s.allowFailure, s.nestedError, s.nested?.calls.map(child => callKey(child, safe))]

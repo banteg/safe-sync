@@ -1405,8 +1405,8 @@ export const batchId = (b: Batch) => batchKey(b).slice(2, 34).match(/.{8}/g)!.jo
 export type Arg = { name: string; param: AbiParameter; value: unknown }
 /**
  * One call, decoded from its exact bytes only by `explain` (the called contract's verified ABI), and `from` says where
- * that ABI came from. A call to the Safe itself is no exception: owner changes included, it is decoded, or not, exactly
- * as the same bytes to any other contract would be. Keep the actual target even across grouped summaries. `raw`: not decoded, so
+ * that ABI came from. A call to the Safe itself is no exception: owner changes also require an exact decode against
+ * a verified ABI. Keep the actual target even across grouped summaries. `raw`: not decoded, so
  * only its selector, target and bytes say what it is, and `look` says why.
  */
 export type Step = {
@@ -1418,7 +1418,7 @@ export type Step = {
   allowFailure?: boolean
 }
 /** What a contract's call does, as far as is known here now (see verified.ts): pure, it looks nothing up. */
-export type Explainer = (to: Address, data: Hex) => Explained
+export type Explainer = (to: Address, data: Hex, op?: number) => Explained
 
 const argsOf = (fn: AbiFunction, values: readonly unknown[]): Arg[] => fn.inputs.map((param, i) => ({ name: param.name || `arg${i}`, param, value: values[i] }))
 const NOT_LOOKED_UP: Look = { state: 'idle', why: 'Not looked up on Sourcify yet' }
@@ -1484,7 +1484,7 @@ export function describe(tx: Pick<Tx, 'to' | 'value' | 'data' | 'operation' | 's
   const step = (to: Address, value: bigint, data: Hex, op: number, depth = 0): Step => {
     const at = { target: to, op, value, data }
     if (data === '0x') return { ...at, fn: value ? 'send native' : '(empty call)', args: [] }
-    const e = explain?.(to, data) ?? NOT_LOOKED_UP
+    const e = explain?.(to, data, op) ?? NOT_LOOKED_UP
     if (!('fn' in e)) return { ...at, fn: `unknown ${data.slice(0, 10)}`, args: [], raw: data, look: e }
     const s: Step = { ...at, fn: e.fn.name, args: argsOf(e.fn, e.args), from: e.from }
     // This factory passes the salt and initialization code through unchanged. A delegatecall

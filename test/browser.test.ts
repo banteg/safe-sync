@@ -818,6 +818,105 @@ test.skipIf(!enabled)('browser Forward starts a fresh review after exhausting te
   await leave(p)
 }, 30_000)
 
+const singleton130 = '0x3E5c63644E683549055b9Be8653de26E0B4CD36E'
+const ownerAbi = parseAbi([
+  'function swapOwner(address prevOwner, address oldOwner, address newOwner)',
+  'function addOwnerWithThreshold(address owner, uint256 _threshold)',
+  'function changeThreshold(uint256 _threshold)',
+])
+// The same ABI on all three local chains. Only ONE also has a Sourcify record for the proxy.
+function ownerRecord(chainId: number, address: string, fields: string): Answer {
+  const base = { chainId: String(chainId), address, runtimeMatch: 'exact_match' }
+  if (address === sb.team) {
+    if (chainId !== ONE) return { status: 404, body: { ...base, match: null, runtimeMatch: null, creationMatch: null } }
+    return fields === 'proxyResolution'
+      ? { body: { ...base, proxyResolution: { isProxy: true, implementations: [{ address: singleton130 }] } } }
+      : { body: { ...base, abi: [], compilation: { name: 'SafeProxy' } } }
+  }
+  if (address !== singleton130) return { status: 404 }
+  return fields === 'sources' ? { body: { ...base, sources: { 'SafeL2.sol': { content: 'contract SafeL2 {}' } } } }
+    : { body: { ...base, abi: ownerAbi, compilation: { name: 'SafeL2' } } }
+}
+
+test.skipIf(!enabled)('a cold three-chain signing link resolves missing Safe proxies and groups identical owner calls by ABI origin', async () => {
+  const calls = [
+    encodeFunctionData({ abi: ownerAbi, functionName: 'swapOwner', args: [A0.address, A1.address, ACCOUNTS[2].address] }),
+    encodeFunctionData({ abi: ownerAbi, functionName: 'swapOwner', args: ['0x0000000000000000000000000000000000000001', A0.address, ACCOUNTS[3].address] }),
+    encodeFunctionData({ abi: ownerAbi, functionName: 'addOwnerWithThreshold', args: [EXECUTOR.address, 2n] }),
+    encodeFunctionData({ abi: ownerAbi, functionName: 'changeThreshold', args: [3n] }),
+  ]
+  const data = packMultiSend(calls.map(data => ({ to: sb.team, value: 0n, data })))
+  const txs: Tx[] = await Promise.all(SIMPLE_CHAIN_IDS.map(async id => ({
+    ...await noop(id), to: '0x40A2aCCbd92BCA938b02010E17A5b8929b49130D' as Address, operation: 1 as const, data,
+  })))
+  const encoded = await encodeBatch({ ...signingFixture(txs[0]), txs })
+  const p = await chrome.page(), seen = await observeRequests(p), asked = await fakeSourcify(p, ownerRecord)
+  const storage = () => seen.filter(r => r.method === 'eth_getStorageAt').map(r => r.url)
+  const complete = "document.querySelectorAll('.change .verified').length === 8 && !document.querySelector('.change .busy')"
+  await p.go(app + '#' + encoded)
+  await p.until(complete, 'all twelve owner calls decoded through two different routes', 8000)
+  const names = ['swapOwner', 'swapOwner', 'addOwnerWithThreshold', 'changeThreshold']
+  expect(await p.js("return [...document.querySelectorAll('.change')].map(g => [...g.querySelectorAll('.call .fn')].map(f => f.textContent))")).toEqual([names, names])
+  const groups = await summaries(p)
+  expect(groups.map(g => g.undecoded)).toEqual([false, false])
+  expect(groups[0].text).toContain(String(ONE))
+  for (const id of [TWO, THREE]) expect(groups[1].text).toContain(String(id))
+  expect(storage().sort()).toEqual([sb.rpc[TWO] + '/', sb.rpc[THREE] + '/'].sort())
+  const expected = SIMPLE_CHAIN_IDS.flatMap(id => [`${id} ${sb.team} abi,compilation.name`, `${id} ${singleton130} abi,compilation.name`])
+  expected.push(`${ONE} ${sb.team} proxyResolution`)
+  expect(asked.map(askedFor).sort()).toEqual(expected.sort())
+  const privateData = [encoded, data.slice(2), ...calls.map(c => c.slice(2)), ...txs.map(t => safeTxHash(t).slice(2))]
+  expectPrivate(asked, privateData)
+  expect(seen.some(r => privateData.some(d => r.body.toLowerCase().includes(d.toLowerCase())))).toBe(false)
+  expect(seen.some(r => /sign|send|accounts/i.test(r.method))).toBe(false)
+  expect(sb.service.requests).toEqual([])
+  await p.click(`Details for Chain ${TWO}`)
+  expect(await p.js("return document.querySelector('tr.details .origin-line').innerText")).toMatch(/Resolved on-chain at block \d+/)
+  expect(await p.js("return document.querySelector('tr.details .origin-line').innerText")).not.toContain('match')
+  expect(await p.js("return document.querySelector('tr.details .origin-match').innerText")).toBe('Sourcify · Exact match')
+  await p.click('Source for SafeL2')
+  await p.until("document.querySelector('.origin pre')?.textContent === 'contract SafeL2 {}'", 'the verified implementation source')
+  expect(askedFor(asked.at(-1)!)).toBe(`${TWO} ${singleton130} sources`)
+  await p.click(`Read Chain ${TWO} again`)
+  await p.until(complete, 'the refreshed Safe')
+  expect(storage().slice(2)).toEqual([sb.rpc[TWO] + '/'])
+  expect(asked).toHaveLength(expected.length + 1)
+  // On-chain approval batches offer an additional refresh for the whole batch.
+  await p.go(app + '#' + await encodeBatch({ ...signingFixture(txs[0]), txs, signing: 'onchain' }))
+  await p.until(complete, 'the new batch')
+  const before = storage().length, abis = asked.length
+  await p.click('Refresh')
+  await p.until(complete, 'all refreshed Safes')
+  expect(storage().slice(before).sort()).toEqual([sb.rpc[TWO] + '/', sb.rpc[THREE] + '/'].sort())
+  expect(asked).toHaveLength(abis)
+  await leave(p)
+}, 30_000)
+
+test.skipIf(!enabled)('a protected self-call waits for consent before resolving its proxy and rereads storage after RPC changes', async () => {
+  const tx = await thresholdTx(TWO, 1n), encoded = await encodeBatch(signingFixture(tx)), access = await createAccess(encoded)
+  const p = await chrome.page(), seen = await observeRequests(p), asked = await fakeSourcify(p, ownerRecord)
+  const storage = () => seen.filter(r => r.method === 'eth_getStorageAt')
+  await p.go(app + '#' + await sealLink(access, encoded))
+  await unlock(p, access.code)
+  await p.until(p.button('Decode with Sourcify'), 'the private lookup choice')
+  expect([asked.length, storage().length]).toEqual([0, 0])
+  await p.click('Decode with Sourcify')
+  await p.until("document.querySelector('.change .verified')", 'the accepted lookup')
+  expect([asked.length, storage().length]).toEqual([2, 1])
+  await p.click('Settings')
+  await p.type('#chain-search', String(TWO))
+  await p.js("document.querySelector('.chain-toggle').click()")
+  await p.type(`#rpc-${TWO}`, sb.rpc[TWO] + '?endpoint=changed')
+  await p.click('Close settings')
+  await p.until("document.querySelector('.change .verified')", 'the new endpoint checked')
+  expect(storage()).toHaveLength(2)
+  expect(storage()[1].url).toContain('endpoint=changed')
+  expectPrivate(asked, [encoded, access.code, tx.data, safeTxHash(tx), 'endpoint=changed'])
+  expect(seen.some(r => r.body.includes(tx.data.slice(2)) || r.body.includes(access.code))).toBe(false)
+  expect(sb.service.requests).toEqual([])
+  await leave(p)
+}, 30_000)
+
 test.skipIf(!enabled)('owner calls use the common verified ABI review and group by exact calldata', async () => {
   const safe = sb.team, implementation = A4.address
   const abi = parseAbi(['function swapOwner(address prevOwner, address oldOwner, address newOwner)'])
@@ -867,8 +966,9 @@ test.skipIf(!enabled)('owner calls use the common verified ABI review and group 
   expect(groups.join(' ')).not.toContain('this Safe')
   expect(await p.js("return [...document.querySelector('.change').querySelectorAll('.target-safe .tap')].map(b => b.textContent)"))
     .toEqual([safe, A0.address, A4.address])
-  // Two contracts on ONE, plus its proxy resolution; one missing contract on TWO. Five Safes, still one request each.
-  expect(requests.map(askedFor).sort()).toEqual([`${ONE} ${safe} abi,compilation.name`, `${ONE} ${safe} proxyResolution`, `${ONE} ${implementation} abi,compilation.name`, `${TWO} ${safe} abi,compilation.name`].sort())
+  // The proxy and its actual singleton on TWO are both missing. The implementation on ONE can't stand in.
+  expect(requests.map(askedFor).sort()).toEqual([`${ONE} ${safe} abi,compilation.name`, `${ONE} ${safe} proxyResolution`, `${ONE} ${implementation} abi,compilation.name`,
+    `${TWO} ${safe} abi,compilation.name`, `${TWO} ${singleton130} abi,compilation.name`].sort())
   expectPrivate(requests, [first.slice(2, 10), first.slice(10), second.slice(10), safeTxHash(txs[0]).slice(2)])
   await p.js("document.querySelector('.checklist .nonce').click()")
   expect(await p.js("return !!document.querySelector('tr.details, .transaction-toggle')")).toBe(false)
@@ -876,7 +976,7 @@ test.skipIf(!enabled)('owner calls use the common verified ABI review and group 
   const detail = await p.js("return document.querySelector('tr.details').innerText")
   for (const value of ['swapOwner', 'prevOwner', A0.address, A1.address, EXECUTOR.address, implementation.slice(0, 6), 'Source']) expect(detail).toContain(value)
   // A proxy shows both addresses, but only the implementation supplied the ABI and source.
-  expect(requests).toHaveLength(4)
+  expect(requests).toHaveLength(5)
   await p.click('Source for Safe')
   await p.until("document.querySelector('.origin .warn')", 'a missing source')
   await p.click('Source for Safe')
@@ -886,7 +986,7 @@ test.skipIf(!enabled)('owner calls use the common verified ABI review and group 
   sourceAvailable = true
   await p.click('Try again')
   await p.until("document.querySelector('.origin pre')?.textContent === 'contract Safe {}'", 'the implementation source')
-  expect(requests.slice(4).map(askedFor)).toEqual(Array(3).fill(`${ONE} ${implementation} sources`))
+  expect(requests.slice(5).map(askedFor)).toEqual(Array(3).fill(`${ONE} ${implementation} sources`))
   await leave(p)
 }, 45_000)
 

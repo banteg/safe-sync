@@ -20,6 +20,7 @@ const routes = encodeFunctionData({ abi: ABI, functionName: 'setRoutes', args: [
 type Answer = { status?: number; body?: unknown; headers?: Record<string, string> }
 let asked: { url: URL; init: RequestInit }[] = [], answer: (url: URL) => Answer | Promise<Answer>, clock = 1_000_000
 const record = (address: Address, extra: object, chainId = CHAIN) => ({ chainId: String(chainId), address, match: 'match', runtimeMatch: 'exact_match', creationMatch: 'match', ...extra })
+const readSafeProxy = verified.net.readSafeProxy
 beforeEach(() => {
   verified.reset(); asked = []; clock = 1_000_000
   verified.net.now = () => clock
@@ -33,7 +34,7 @@ beforeEach(() => {
   }
   answer = url => (url.searchParams.get('fields') === 'abi,compilation.name' ? { body: record(VAULT, { abi: ABI, compilation: { name: 'ReserveVault' } }) } : { status: 404 })
 })
-afterEach(() => { verified.events.changed = () => {}; verified.events.active = () => true })
+afterEach(() => { verified.events.changed = () => {}; verified.events.active = () => true; verified.net.readSafeProxy = readSafeProxy })
 const fields = () => asked.map(a => `${a.url.pathname.split('/').slice(-1)[0].slice(0, 6)} ${a.url.searchParams.get('fields')}`)
 
 test('a request names the chain, the contract and the fields: nothing of the call, no cookies, no referrer', async () => {
@@ -190,6 +191,95 @@ test('a proxy without the function: its one implementation, resolved on request,
   verified.reset(); asked = []
   await verified.lookup(CHAIN, PROXY, data, false)
   expect([asked.length, verified.explain(CHAIN, PROXY, data).hasOwnProperty('fn')]).toEqual([0, false])
+})
+
+const snapshot = (implementation = IMPL) => ({ implementation, runtimeHash: '0x1234' as Hex, blockNumber: 99n })
+const selfLookup = (allow = true, force = false) => verified.lookup(CHAIN, SAFE, configure(1n), allow, force, SAFE)
+const selfExplanation = () => verified.observe(CHAIN, SAFE).explain(SAFE, configure(1n))
+
+test('only a missing self-call proxy can use its on-chain route, and only through a matching implementation ABI', async () => {
+  const reads: unknown[] = []
+  verified.net.readSafeProxy = async (chainId, address) => { reads.push([chainId, address]); return snapshot() }
+  answer = url => url.pathname.endsWith(SAFE) ? { status: 404 } : { body: record(IMPL, { abi: ABI }) }
+  await selfLookup(false)
+  expect(asked).toHaveLength(0)
+  await verified.lookup(CHAIN, SAFE, configure(1n), true, false, VAULT)
+  await verified.lookup(CHAIN, SAFE, '0xa619486e', true, false, SAFE) // handled by the proxy, never delegated
+  await selfLookup(false)
+  expect(reads).toEqual([])
+  expect(selfExplanation()).toMatchObject({ state: 'idle' })
+  await Promise.all(Array.from({ length: 20 }, (_, i) => verified.lookup(CHAIN, SAFE, configure(BigInt(i)), true, false, SAFE)))
+  expect(reads).toEqual([[CHAIN, SAFE]])
+  expect(fields()).toEqual([`${SAFE.slice(0, 6)} abi,compilation.name`, `${IMPL.slice(0, 6)} abi,compilation.name`])
+  expect(selfExplanation()).toMatchObject({ fn: { name: 'configureReserve' }, args: [SAFE, 1n],
+    from: { called: { address: SAFE, name: 'SafeProxy' }, impl: { chainId: CHAIN, address: IMPL, match: 'exact_match' }, onchain: { blockNumber: 99n } } })
+  const view = verified.observe(CHAIN, SAFE), decoded = view.explain(SAFE, configure(1n))
+  if (!('fn' in decoded)) throw new Error(decoded.why)
+  expect(decoded.from.called.match).toBeUndefined()
+  expect(view.explain(SAFE, `${configure(1n)}00`)).toMatchObject({ state: 'final' })
+  expect(view.explain(SAFE, configure(1n), 1)).toMatchObject({ state: 'final' })
+  expect(verified.observe(CHAIN, VAULT).explain(SAFE, configure(1n))).toMatchObject({ state: 'final' })
+  expect(verified.explain(CHAIN, SAFE, configure(1n))).toMatchObject({ state: 'final' })
+  expect(view.current()).toBe(true)
+  verified.refreshSafe(CHAIN, SAFE)
+  expect(view.current()).toBe(false)
+  expect(selfExplanation()).toMatchObject({ state: 'idle' })
+  await selfLookup()
+  expect([reads.length, asked.length]).toEqual([2, 2])
+  clock += 11 * 60_000
+  expect(selfExplanation()).toMatchObject({ state: 'idle' })
+  await selfLookup()
+  expect([reads.length, asked.length]).toEqual([3, 3])
+})
+
+test('invalid proxy records and missing or mismatched implementation records stay undecoded', async () => {
+  let reads = 0
+  verified.net.readSafeProxy = async () => { reads++; return snapshot() }
+  for (const invalid of [{ status: 400 }, { status: 404, body: 'invalid' }, { status: 404, body: record(SAFE, { abi: ABI }) },
+    { status: 404, body: record(SAFE, { match: null, runtimeMatch: null, creationMatch: null }, 1) },
+    { body: record(SAFE, { abi: [] }, 1) }, { body: record(IMPL, { abi: ABI }) },
+    { body: record(SAFE, { abi: 'no' }) }, { body: record(SAFE, { runtimeMatch: null, abi: ABI }) }]) {
+    verified.reset(); asked = []; answer = () => invalid
+    await selfLookup()
+    expect('fn' in selfExplanation()).toBe(false)
+    expect([reads, asked.length]).toEqual([0, 1])
+  }
+  for (const invalid of [{ status: 404 }, { body: record(IMPL, { abi: ABI }, 1) }, { body: record(VAULT, { abi: ABI }) },
+    { body: record(IMPL, { runtimeMatch: null, abi: ABI }) }, { body: record(IMPL, { abi: [...ABI, ...ABI] }) }]) {
+    verified.reset(); asked = []; answer = url => url.pathname.endsWith(SAFE) ? { status: 404 } : invalid
+    await selfLookup()
+    expect('fn' in selfExplanation()).toBe(false)
+    expect(asked).toHaveLength(2)
+  }
+})
+
+test('a late Safe read cannot overwrite a newer review or start another lookup after consent is withdrawn', async () => {
+  answer = url => url.pathname.endsWith(SAFE) ? { status: 404 } : { body: record(VAULT, { abi: ABI }) }
+  let release!: () => void, pending!: () => void
+  const held = new Promise<void>(resolve => { release = resolve })
+  const started = new Promise<void>(resolve => { pending = resolve })
+  verified.net.readSafeProxy = async () => { pending(); await held; return snapshot() }
+  const first = selfLookup()
+  await started
+  verified.beginReview()
+  verified.net.readSafeProxy = async () => snapshot(VAULT)
+  await selfLookup()
+  expect(selfExplanation()).toMatchObject({ from: { impl: { address: VAULT } } })
+  release(); await first
+  expect(selfExplanation()).toMatchObject({ from: { impl: { address: VAULT } } })
+  expect(asked).toHaveLength(2)
+  verified.beginReview()
+  verified.net.readSafeProxy = async () => { verified.events.active = () => false; return snapshot() }
+  await selfLookup()
+  expect(selfExplanation()).toMatchObject({ state: 'idle' })
+  expect(asked).toHaveLength(2)
+  verified.events.active = () => true
+  verified.net.readSafeProxy = async () => { throw new Error('private endpoint details') }
+  await selfLookup()
+  expect(selfExplanation()).toEqual({ state: 'error', why: 'Could not resolve the Safe proxy on-chain' })
+  verified.net.readSafeProxy = async () => snapshot(VAULT)
+  await selfLookup(true, true)
+  expect(selfExplanation()).toMatchObject({ from: { impl: { address: VAULT } } })
 })
 
 test('one automatic retry is shared by concurrent lookups and keeps temporary failures pending', async () => {

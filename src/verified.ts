@@ -3,13 +3,14 @@
 // nothing else: never calldata, arguments, a Safe transaction hash, a signature or this page's address. A lookup never
 // changes what is signed; a call it can't explain exactly stays shown as its selector and bytes.
 import { decodeAbiParameters, encodeAbiParameters, getAddress, isAddress, toFunctionSelector, type AbiFunction, type AbiParameter, type Address, type Hex } from 'viem'
+import { readSafeProxy, UnsafeTransaction, type SafeProxy } from './safe'
 
 export const SOURCIFY = 'https://sourcify.dev/server'
 /** Sourcify's own page for a verified contract: its files, compiler settings and match. */
 export const repoLink = (chainId: number, address: string) => `https://repo.sourcify.dev/${chainId}/${getAddress(address)}`
 
 /** How requests go out, and the clock: replaced in tests. */
-export const net = { fetch: (url: string, init: RequestInit): Promise<Response> => fetch(url, init), timeoutMs: 15_000, now: () => Date.now(), wait: (ms: number) => new Promise<void>(r => setTimeout(r, ms)) }
+export const net = { readSafeProxy, fetch: (url: string, init: RequestInit): Promise<Response> => fetch(url, init), timeoutMs: 15_000, now: () => Date.now(), wait: (ms: number) => new Promise<void>(r => setTimeout(r, ms)) }
 /** The page redraws when an answer arrives and can withdraw consent while a lookup is queued. */
 export const events = { changed: () => {}, active: () => true }
 
@@ -21,27 +22,32 @@ export type Match = 'match' | 'exact_match'
 /** A contract Sourcify verified at this address on this chain (`at`: when it was read from Sourcify). */
 export type Contract = { chainId: number; address: Address; name: string; match: Match; at: number }
 type Record = Contract & { fns: AbiFunction[] }
-/**
- * Where a decoded call's ABI came from: the contract called, or for a proxy whose own ABI doesn't have the function, the
- * one implementation Sourcify resolved it to, as of `asOf`.
- */
-export type Origin = { called: Contract; impl?: Contract & { asOf: number } }
+// The ABI always comes from Sourcify. A Safe resolved from its runtime and storage has no Sourcify match of its own.
+type Implementation = Contract & { asOf: number }
+type Onchain = Pick<SafeProxy, 'runtimeHash' | 'blockNumber'>
+export type Origin = { called: Contract; impl?: Implementation; onchain?: never }
+  | { called: { chainId: number; address: Address; name: 'SafeProxy'; match?: never }; impl: Implementation; onchain: Onchain }
 /** Why an external call isn't decoded: not looked up (yet), being looked up, the lookup failed, or it can't be. */
 export type Look = { state: 'idle' | 'deferred' | 'loading' | 'error' | 'final'; why: string }
 export type Explained = { fn: AbiFunction; args: readonly unknown[]; from: Origin } | Look
 
-type Entry<T> = { state: 'loading' } | { state: 'ok'; v: T } | { state: 'missing'; why: string; at: number } | { state: 'error'; why: string; temporary: boolean }
-type Route = { impls: { address: Address; name: string }[]; at: number; review: number }
+type Entry<T> = { state: 'loading'; pending?: Promise<void> } | { state: 'ok'; v: T }
+  | { state: 'missing'; why: string; at: number; absent?: boolean } | { state: 'error'; why: string; temporary: boolean }
+type Route = { impls: { address: Address; name: string }[]; at: number; review: number; onchain?: Onchain }
 let review = 0
 /** An implementation can change between reviews even if both verified ABI records are still useful. */
 export function beginReview() {
   review++
+  for (const k of routes.keys()) if (k.startsWith('safe ')) routes.delete(k)
   // Don't loop on redraws. A new review can try an exhausted temporary failure again.
   for (const entries of [abis, routes]) for (const [k, e] of entries) if (e.state === 'error' && e.temporary) entries.delete(k)
 }
 const currentRoute = (r: Route) => r.review === review && net.now() - r.at < ROUTE_TTL
 const abis = new Map<string, Entry<Record>>(), routes = new Map<string, Entry<Route>>()
 const keyOf = (chainId: number, a: string) => `${chainId}:${a.toLowerCase()}`
+const safeKey = (k: string) => `safe ${k}`
+/** A row refresh invalidates the Safe's storage snapshot, including one still being read. */
+export function refreshSafe(chainId: number, safe: Address) { routes.delete(safeKey(keyOf(chainId, safe))) }
 /** Forgets everything looked up (tests). */
 export function reset() { abis.clear(); routes.clear(); checked.clear(); sources.clear(); flights.clear(); busyUntil = 0 }
 
@@ -59,6 +65,7 @@ async function slot<T>(f: () => Promise<T>): Promise<T> {
 class Failed extends Error { constructor(m: string, readonly retryAfter?: number) { super(m) } }
 class Temporary extends Failed {}
 const superseded = Symbol()
+const ambiguous404 = Symbol()
 let busyUntil = 0
 const retryAfter = (h: string | null) => {
   const s = h && /^\d+$/.test(h.trim()) ? Number(h) * 1000 : h ? Date.parse(h) - net.now() : NaN
@@ -76,6 +83,16 @@ async function body(res: Response, max: number): Promise<any> {
     text += decoder.decode(value, { stream: true })
   }
   return JSON.parse(text + decoder.decode())
+}
+const sameContract = (j: any, chainId: number, address: Address) =>
+  !!j && (j.chainId === chainId || j.chainId === String(chainId)) && typeof j.address === 'string' && j.address.toLowerCase() === address.toLowerCase()
+// A 404 is still a miss, but a malformed or contradictory record cannot authorize additional RPC reads.
+async function absentRecord(res: Response, chainId: number, address: Address) {
+  if (!res.body || res.headers.get('content-length') === '0') return true
+  const j = await body(res, 2048).catch(() => null)
+  if (!j || typeof j !== 'object' || Array.isArray(j)) return false
+  const fields = Object.keys(j).length
+  return !fields || (fields === 5 && sameContract(j, chainId, address) && j.match === null && j.runtimeMatch === null && j.creationMatch === null)
 }
 /**
  * One GET of a contract's record: undefined when Sourcify has none. Only the chain id, the address and the fields go:
@@ -99,7 +116,7 @@ async function get(chainId: number, address: Address, fields: string, max: numbe
             method: 'GET', mode: 'cors', credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error',
             cache: fresh || retried || busyRetries ? 'no-cache' : 'default', headers: { accept: 'application/json' }, signal: ctl.signal,
           }).catch(e => { throw new Temporary(ctl.signal.aborted ? 'No answer in time' : `Unreachable (${e?.message ?? e})`) })
-          if (res.status === 404) return undefined
+          if (res.status === 404) return fields === 'abi,compilation.name' && !await absentRecord(res, chainId, address) ? ambiguous404 : undefined
           if (res.status === 429 || res.status === 503) {
             const delay = retryAfter(res.headers.get('retry-after'))
             busyUntil = Math.max(busyUntil, net.now() + delay)
@@ -160,8 +177,7 @@ function fnOf(x: any): AbiFunction | undefined {
 }
 /** The record is about exactly this contract on this chain, and Sourcify matched its deployed code. Throws if not. */
 function checkRecord(j: any, chainId: number, address: Address): Match {
-  if (!j || typeof j !== 'object' || String(j.chainId) !== String(chainId) || typeof j.address !== 'string' || j.address.toLowerCase() !== address.toLowerCase())
-    throw new Failed('Sourcify answered about another contract')
+  if (!sameContract(j, chainId, address)) throw new Failed('Sourcify answered about another contract')
   if (j.runtimeMatch !== 'match' && j.runtimeMatch !== 'exact_match') throw new Unmatched()
   return j.runtimeMatch
 }
@@ -302,7 +318,7 @@ async function abi(chainId: number, address: Address, allow: boolean, retry: boo
     set(abis, k, { state: 'loading' })
     try {
       const j = await get(chainId, address, 'abi,compilation.name', MAX_ABI_BYTES)
-      if (j === undefined) return set(abis, k, { state: 'missing', why: 'Not verified on Sourcify for this chain', at: net.now() })
+      if (j === undefined || j === ambiguous404) return set(abis, k, { state: 'missing', why: 'Not verified on Sourcify for this chain', at: net.now(), absent: j === undefined })
       const r = recordOf(j, chainId, address)
       set(abis, k, { state: 'ok', v: r })
       diskPut(k, r)
@@ -324,22 +340,54 @@ function route(chainId: number, address: Address, refresh: boolean): Promise<voi
   })
 }
 
+// Only a 404 for the transaction's own Safe permits the extra read. A mismatched record is not a missing one.
+// The proxy handles masterCopy() itself, so never interpret that selector using an implementation's ABI.
+const viaSafe = (a: Entry<Record> | undefined, to: Address, sel: string, safe?: Address) =>
+  a?.state === 'missing' && a.absent && safe?.toLowerCase() === to.toLowerCase() && sel.length === 10 && sel !== '0xa619486e'
+
+/** Share one set of RPC reads across all calls to a Safe. Keep these routes separate from Sourcify's:
+ * another transaction targeting this address as an external contract cannot use the Safe's route. */
+function safeRoute(chainId: number, address: Address, refresh: boolean) {
+  const k = safeKey(keyOf(chainId, address)), had = routes.get(k)
+  if (had?.state === 'loading') return had.pending
+  if (!refresh && had && (had.state === 'ok' ? currentRoute(had.v) : fresh(had))) return
+  const loading: Entry<Route> = { state: 'loading' }
+  const check = () => { if (routes.get(k) !== loading || !events.active()) throw superseded }
+  set(routes, k, loading)
+  return loading.pending = slot(() => net.readSafeProxy(chainId, address, check)).then(({ implementation, runtimeHash, blockNumber }) => {
+    check()
+    set(routes, k, { state: 'ok', v: { impls: [{ address: implementation, name: '' }], onchain: { runtimeHash, blockNumber }, at: net.now(), review } })
+  }).catch(e => {
+    if (routes.get(k) !== loading) return
+    if (e === superseded || !events.active()) { routes.delete(k); events.changed(); return }
+    // RPC errors can contain endpoint credentials. Only our own validation messages are safe to show.
+    set(routes, k, e instanceof UnsafeTransaction ? { state: 'missing', why: e.message, at: net.now() }
+      : { state: 'error', why: 'Could not resolve the Safe proxy on-chain', temporary: true })
+  })
+}
+
 /**
  * Whatever explaining this call needs, as far as it can go: the contract's ABI, and if that doesn't have the function, the
  * proxy's implementation and its ABI. Without `allow` only this browser's cache is read. `force` (a person asked): failed
  * lookups are tried again and a proxy's implementation is read again. Never throws.
  */
-export async function lookup(chainId: number, to: Address, data: Hex, allow: boolean, force = false): Promise<void> {
+export async function lookup(chainId: number, to: Address, data: Hex, allow: boolean, force = false, safe?: Address): Promise<void> {
   const k = keyOf(chainId, to), sel = data.slice(0, 10).toLowerCase(), generation = review
   await abi(chainId, to, allow, force)
   const a = abis.get(k)
-  if (generation !== review || a?.state !== 'ok' || selectors(a.v).has(sel)) return
-  if (allow) await route(chainId, to, force)
-  const r = routes.get(k)
+  if (generation !== review) return
+  const onchain = viaSafe(a, to, sel, safe)
+  if (onchain) {
+    if (allow) await safeRoute(chainId, to, force)
+  } else {
+    if (a?.state !== 'ok' || selectors(a.v).has(sel)) return
+    if (allow) await route(chainId, to, force)
+  }
+  const r = routes.get(onchain ? safeKey(k) : k)
   if (generation === review && r?.state === 'ok' && currentRoute(r.v) && r.v.impls.length === 1) await abi(chainId, r.v.impls[0].address, allow, force)
 }
 /** lookup, in the background: for a render to call as often as it likes, since it starts nothing twice. */
-export function want(chainId: number, to: Address, data: Hex, allow: boolean) { void lookup(chainId, to, data, allow) }
+export function want(chainId: number, to: Address, data: Hex, allow: boolean, safe?: Address) { void lookup(chainId, to, data, allow, false, safe) }
 
 // ---- explaining a call
 
@@ -380,10 +428,10 @@ const pending = (e: Entry<unknown> | undefined, idle: string, loading: string): 
 // A review can reuse decoded calls while every record they consulted is still the same and fresh. Track
 // misses and pending reads too, so their answers invalidate only the transactions that needed them.
 type Dependencies = { abis: Map<string, Entry<Record> | undefined>; routes: Map<string, Entry<Route> | undefined> }
-export function observe(chainId: number) {
+export function observe(chainId: number, safe?: Address) {
   const seen: Dependencies = { abis: new Map(), routes: new Map() }, generation = review
   return {
-    explain: (to: Address, data: Hex) => explain(chainId, to, data, seen),
+    explain: (to: Address, data: Hex, op = 0) => explain(chainId, to, data, seen, op === 0 ? safe : undefined),
     current() {
       if (generation !== review) return false
       for (const [k, a] of seen.abis) if (a !== abis.get(k) || (a && !fresh(a))) return false
@@ -394,21 +442,23 @@ export function observe(chainId: number) {
 }
 
 /** What a call to `to` on `chainId` does, by its verified ABI as known here now; reads nothing, starts nothing. */
-export function explain(chainId: number, to: Address, data: Hex, seen?: Dependencies): Explained {
+export function explain(chainId: number, to: Address, data: Hex, seen?: Dependencies, safe?: Address): Explained {
   const k = keyOf(chainId, to), sel = data.slice(0, 10).toLowerCase()
   if (data.length < 10) return { state: 'final', why: 'Too short for a function call' }
-  const a = abis.get(k), not = pending(fresh(a) ? a : undefined, 'Not looked up on Sourcify yet', 'Looking up its verified ABI on Sourcify')
+  const a = abis.get(k), available = fresh(a) ? a : undefined
   seen?.abis.set(k, a)
-  if (not) return not
-  const called = (a as { v: Record }).v
-  if (selectors(called).has(sel)) { const d = decodeIn(called, sel, data); return 'fn' in d ? { ...d, from: { called: contract(called) } } : d }
+  const onchain = viaSafe(available, to, sel, safe)
+  if (!onchain && available?.state !== 'ok') return pending(available, 'Not looked up on Sourcify yet', 'Looking up its verified ABI on Sourcify')!
+  const called = available?.state === 'ok' ? available.v : undefined
+  if (called && selectors(called).has(sel)) { const d = decodeIn(called, sel, data); return 'fn' in d ? { ...d, from: { called: contract(called) } } : d }
   // The contract has no such function: a proxy passes the call on to its implementation.
-  const r = routes.get(k)
-  seen?.routes.set(k, r)
+  const rk = onchain ? safeKey(k) : k, r = routes.get(rk)
+  seen?.routes.set(rk, r)
   if (r?.state === 'ok' && !currentRoute(r.v)) return { state: 'idle', why: `Proxy resolution was last checked at ${new Date(r.v.at).toISOString()}. Refresh the implementation for this review.` }
-  const notRoute = pending(fresh(r) ? r : undefined, `Verified, without a function ${sel}: whether it's a proxy isn't looked up yet`, 'Looking up its proxy implementation on Sourcify')
+  const notRoute = onchain ? pending(fresh(r) ? r : undefined, 'Safe proxy not checked yet', 'Resolving the Safe proxy on-chain')
+    : pending(fresh(r) ? r : undefined, `Verified, without a function ${sel}: whether it's a proxy isn't looked up yet`, 'Looking up its proxy implementation on Sourcify')
   if (notRoute) return notRoute
-  const { impls, at } = (r as { v: Route }).v
+  const { impls, at, onchain: proof } = (r as { v: Route }).v
   if (!impls.length) return { state: 'final', why: `Its verified ABI has no function with selector ${sel}, and Sourcify doesn't resolve it as a proxy` }
   if (impls.length > 1) return { state: 'final', why: `A proxy Sourcify resolves to ${impls.length} implementations: not decoded` }
   const ik = keyOf(chainId, impls[0].address), i = abis.get(ik)
@@ -418,7 +468,10 @@ export function explain(chainId: number, to: Address, data: Hex, seen?: Dependen
   const impl = (i as { v: Record }).v
   if (!selectors(impl).has(sel)) return { state: 'final', why: `Neither the proxy nor its implementation has a function with selector ${sel}` }
   const d = decodeIn(impl, sel, data)
-  return 'fn' in d ? { ...d, from: { called: contract(called), impl: { ...contract(impl), asOf: at } } } : d
+  if (!('fn' in d)) return d
+  const implementation = { ...contract(impl), asOf: at }
+  if (proof) return { ...d, from: { called: { chainId, address: getAddress(to), name: 'SafeProxy' }, impl: implementation, onchain: proof } }
+  return { ...d, from: { called: contract(called!), impl: implementation } }
 }
 
 // ---- source code, only when asked
