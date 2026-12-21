@@ -22,7 +22,10 @@ For interface changes, follow the [UI copy guidelines](AGENTS.md#ui-copy).
 
 - When a feature goes, its tests go in the same commit.
 
-## README screenshots
+## README
 
-- `bun run screenshots` retakes `docs/*.png` from the sandbox in headless Chrome (about 20 s). Run it
-  only when a screen they show changes, and commit them with that change. It isn't a way to check a change.
+Keep the overview and setup instructions short. Skip README edits for routine feature work unless
+the existing text would mislead readers. Leave implementation details in the code and tests.
+
+Refresh the screenshot only when the example becomes misleading. `bun run screenshots` captures
+all screens in headless Chrome. Commit only the light and dark images used in the README.
