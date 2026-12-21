@@ -784,6 +784,40 @@ export async function onchainHash(tx: Tx, c = transactionClient(tx.chainId)): Pr
 /** A failed integrity check is distinct from a temporarily unavailable RPC or service. */
 export class UnsafeTransaction extends Error {}
 
+// Full runtime hashes of the proxies deployed by the canonical 1.3.0 and 1.4.1 factories
+// in test/fixtures/safe-contracts.json. Both delegate through the low 20 bytes of slot zero.
+const SAFE_PROXY_CODE = new Set<Hex>([
+  '0xb89c1b3bdf2cf8827818646bce9a8f6e372885f8c55e5c07acbd307cb133b000',
+  '0xd7d408ebcd99b2b70be43e20253d6d92a8ea8fab29bd3be7f55b10032331fb4c',
+])
+export type SafeProxy = { implementation: Address; runtimeHash: Hex; blockNumber: bigint }
+
+/** Resolve only a recognized Safe proxy, on one endpoint at one block. No transaction data goes to the RPC.
+ * Recheck the review between reads so leaving the page or withdrawing consent stops the lookup. */
+export async function readSafeProxy(chainId: number, safe: Address, check: () => void): Promise<SafeProxy> {
+  const c = transactionClient(chainId)
+  check()
+  if (await c.getChainId() !== chainId) throw new UnsafeTransaction('The RPC is on a different chain')
+  check()
+  const { number: blockNumber, timestamp } = await c.getBlock()
+  if (typeof blockNumber !== 'bigint' || blockNumber < 0n || typeof timestamp !== 'bigint' || staleness(Number(timestamp) * 1000))
+    throw new UnsafeTransaction('No recent block for the Safe proxy lookup')
+  check()
+  const code = await c.getCode({ address: safe, blockNumber })
+  const runtimeHash = code && /^0x[0-9a-fA-F]{342}$/.test(code) && keccak256(code)
+  if (!runtimeHash || !SAFE_PROXY_CODE.has(runtimeHash)) throw new UnsafeTransaction('Unrecognized Safe proxy code')
+  check()
+  const slot = await c.request({ method: 'eth_getStorageAt', params: [safe, '0x0', toHex(blockNumber)] })
+  if (typeof slot !== 'string' || !/^0x0{24}[0-9a-fA-F]{40}$/.test(slot)) throw new UnsafeTransaction('Invalid Safe proxy storage')
+  const implementation = getAddress(`0x${slot.slice(-40)}`)
+  if (same(implementation, safe) || same(implementation, ZERO) || same(implementation, SENTINEL))
+    throw new UnsafeTransaction('Invalid Safe implementation')
+  check()
+  const deployed = await c.getCode({ address: implementation, blockNumber })
+  if (!deployed || !/^0x(?:[0-9a-fA-F]{2})+$/.test(deployed)) throw new UnsafeTransaction('No code at the Safe implementation')
+  return { implementation, runtimeHash, blockNumber }
+}
+
 /** Safe Sync authors only ordinary CALLs and exact MultiSendCallOnly envelopes. Other delegation is out of scope. */
 export function checkOperation(tx: Tx) {
   if (tx.operation === 0) return

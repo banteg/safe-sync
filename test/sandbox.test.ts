@@ -3,7 +3,7 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test'
 import { createWalletClient, encodeFunctionData, http, parseAbi, publicActions, type Address, type Hex } from 'viem'
 import {
-  config, delegateTypedData, execData, executedAt, findSafe, normalizeSig, parseActions, parseTargets, payloadKey, pickNonce, prepareTarget, readSafe, safeTxHash, sigOwner,
+  client, config, delegateTypedData, execData, executedAt, findSafe, normalizeSig, parseActions, parseTargets, payloadKey, pickNonce, prepareTarget, readSafe, readSafeProxy, safeTxHash, sigOwner,
   totpNow, walletTypedData, type NonceChoice, type Prepared, type Tx,
 } from '../src/safe'
 import * as svc from '../src/service'
@@ -35,6 +35,53 @@ beforeAll(async () => {
   svc.config.gapMs = 0
 }, 120_000)
 afterAll(() => sb?.stop())
+
+test.skipIf(!enabled)('the canonical 1.3.0 and 1.4.1 factory deployments resolve to their own singletons', async () => {
+  const old = await readSafeProxy(1, sb.team, () => {})
+  const current = await readSafeProxy(534352, sb.scroll141!, () => {})
+  expect(old.implementation).toBe('0x3E5c63644E683549055b9Be8653de26E0B4CD36E')
+  expect(current.implementation).toBe('0x29fcB43b46531BcA003ddC8FCB67FFE91900C762')
+  expect(current.runtimeHash).toBe('0xd7d408ebcd99b2b70be43e20253d6d92a8ea8fab29bd3be7f55b10032331fb4c')
+  expect(old.runtimeHash).not.toBe(current.runtimeHash)
+})
+
+test.skipIf(!enabled)('Safe proxy resolution pins every read to one block and rejects wrong chains, code and storage', async () => {
+  const chainId = 31377, safe = sb.team, singleton = OWNERS[0].address
+  const code = await client(1).getCode({ address: safe })
+  const slot = (a: string) => '0x' + a.slice(2).padStart(64, '0')
+  const block = { number: '0x2a', timestamp: '0x' + Math.floor(Date.now() / 1000).toString(16) }
+  const answers = ['0x7a91', block, code, slot(singleton), '0x6000']
+  const reads: unknown[] = []
+  const rpc = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
+    const { id, method, params } = await req.json()
+    const result = answers[reads.length]
+    reads.push([method, params])
+    return Response.json({ id, jsonrpc: '2.0', result })
+  } })
+  config.rpc[chainId] = rpc.url.href
+  try {
+    const resolve = (check = () => {}) => readSafeProxy(chainId, safe, check)
+    expect((await resolve()).implementation).toBe(singleton)
+    expect(reads).toEqual([
+      ['eth_chainId', undefined], ['eth_getBlockByNumber', ['latest', false]], ['eth_getCode', [safe, '0x2a']],
+      ['eth_getStorageAt', [safe, '0x0', '0x2a']], ['eth_getCode', [singleton, '0x2a']],
+    ])
+    for (const [i, wrong] of [
+      [0, '0x1'], [1, { ...block, timestamp: '0x1' }], [2, code!.slice(0, -2) + '00'],
+      [3, '0x1234'], [3, '0xff' + slot(singleton).slice(4)], [3, slot('0x0')], [3, slot('0x1')], [3, slot(safe)], [4, '0x'],
+    ] as const) {
+      const before = answers[i]
+      answers[i] = wrong
+      reads.length = 0
+      await expect(resolve()).rejects.toThrow()
+      expect(reads).toHaveLength(i + 1)
+      answers[i] = before
+    }
+    reads.length = 0
+    await expect(resolve(() => { if (reads.length === 3) throw new Error('Review closed') })).rejects.toThrow('Review closed')
+    expect(reads).toHaveLength(3)
+  } finally { delete config.rpc[chainId]; rpc.stop(true) }
+})
 
 const sign = async (tx: Tx, signer: (typeof OWNERS)[number]) => {
   const p = JSON.parse(walletTypedData(tx)); delete p.types.EIP712Domain
