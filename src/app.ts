@@ -3047,7 +3047,10 @@ function ownersEditor() {
   return html`
     <div class="reference">
       <div>
-        <div class="field-name">Reference Safe${info('Copies the owners and threshold into your draft. The default uses the most common owner set, then its most common threshold. Ties go to the first listed Safe.')}</div>
+        <div class="field-name">Reference Safe${info('Copies the owners and threshold into your draft. The default uses the most common owner set, then its most common threshold. Ties go to the first listed Safe.')}
+          ${S.previousTarget ? html`<button class="ghost undo-reference" aria-label="Undo reference change"
+            @click=${() => { Object.assign(S.d, S.previousTarget); changed(); focusAfterRender('.reference-select') }}>${icon('undo')}Undo</button>` : nothing}
+        </div>
         ${referencePicker(references, current, reason, changeReference)}
       </div>
       <label class="check">
@@ -3060,8 +3063,6 @@ function ownersEditor() {
     </div>
     ${reason ? html`<p id="reference-reason" class="reference-reason small muted">${reason}</p>` : nothing}
     ${threshold ? html`<div role="status" id="threshold-error" class="small bad threshold-error">${threshold}</div>` : nothing}
-    ${S.previousTarget ? html`<div class="undo-reference row small" role="status"><span class="grow">Owners and threshold updated</span>
-      <button class="ghost text-btn" @click=${() => { Object.assign(S.d, S.previousTarget); changed(); focusAfterRender('[aria-label="Reference Safe"]') }}>${icon('undo')}Undo</button></div>` : nothing}
     <div class="roster">
       <div class="title-row"><h2>Owners <span class="total">${t.owners.length}</span></h2>
         <button class="ghost text-btn add-owner" @click=${add}>${icon('plus')}Add owner</button></div>
