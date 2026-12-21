@@ -136,6 +136,24 @@
 .calls .mono, .calls .fn { font-size: inherit; }
 .calls .on { color: var(--muted); font-size: 12px; }
 .calls .busy { font-family: var(--sans); }
+.call-line:has(.owner-change) { container-type: inline-size; }
+.owner-change { display: grid; grid-template-columns: 175px minmax(0, 1fr) auto; align-items: baseline; gap: 3px 8px; }
+.owner-change .verified { margin: 0; }
+.owner-values { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 18px; }
+.owner-swap { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: baseline; gap: 8px; }
+.owner-value { min-width: 0; }
+.owner-value .tap { font-size: 12px; min-height: 24px; }
+.previous-owner { flex-basis: 100%; }
+.calls > li:has(.owner-change) + li:has(.owner-change) { border-top: 1px solid var(--line); padding-top: 7px; }
+@container (width < 830px) {
+  .owner-change { grid-template-columns: minmax(0, 1fr) auto; }
+  .owner-values { grid-area: 2 / 1 / 3 / -1; }
+}
+@container (width < 630px) {
+  .owner-swap { grid-template-columns: auto minmax(0, 1fr); gap: 1px 6px; }
+  .owner-swap > :first-child { grid-column: 2; }
+  .owner-swap > .muted { grid-row: 2; }
+}
 .calls button.ghost:not(.copy), .actions-detail button.ghost:not(.copy) { font: 520 12px var(--mono); padding: 3px 6px; min-height: 25px; color: var(--accent); }
 .fn { font: 600 13px/1.55 var(--mono); color: var(--function); }
 .verified { display: inline; color: var(--good); font-weight: 700; margin-left: 6px; cursor: help; }

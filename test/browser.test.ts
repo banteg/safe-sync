@@ -860,6 +860,28 @@ test.skipIf(!enabled)('a cold three-chain signing link shares identical owner ca
   expect(await p.js("return [...document.querySelectorAll('.change .call .fn')].map(f => f.textContent)")).toEqual(names)
   expect(await p.js("return document.querySelector('.change .verified').dataset.tip")).toContain('all 3 transactions')
   expect(await p.js("return document.querySelector('.review-jump').innerText")).toBe('4 calls on 3 Safes')
+  expect(await p.js(`return [
+    [...document.querySelectorAll('.owner-swap')].map(el => [...el.querySelectorAll('.tap')].map(a => a.textContent)),
+    document.querySelector('.owner-values:has(.threshold) .tap').textContent,
+    [...document.querySelectorAll('.owner-values .threshold b')].map(el => el.textContent),
+  ]`)).toEqual([[[A1.address, ACCOUNTS[2].address], [A0.address, ACCOUNTS[3].address]], EXECUTOR.address, ['2', '3']])
+  for (const width of [320, 375, 390, 600, 681, 768, 920, 1024, 1280]) {
+    await p.cdp('Emulation.setDeviceMetricsOverride', { width, height: 800, deviceScaleFactor: 1, mobile: false })
+    const layout = await p.js(`
+      await document.fonts.ready
+      const row = document.querySelector('.owner-change'), fn = row.querySelector('.fn').getBoundingClientRect()
+      const [a, b] = [...row.querySelectorAll('.tap')].map(el => el.getBoundingClientRect())
+      const v = row.querySelector('.verified').getBoundingClientRect()
+      return { overflow: document.documentElement.scrollWidth > document.body.clientWidth,
+        stacked: a.bottom <= b.top, fitting: a.right <= b.left || a.bottom <= b.top,
+        clear: fn.right <= a.left || fn.bottom <= a.top, mark: b.right <= v.left || v.bottom <= b.top }
+    `)
+    expect({ width, ...layout }).toEqual({ width, overflow: false, stacked: width < 768, fitting: true, clear: true, mark: true })
+  }
+  await p.click('Verified ABI for swapOwner, call 1')
+  expect(await p.js("return document.querySelector('.call-verification .args').innerText")).toContain(A0.address)
+  expect(await p.js("return document.querySelector('.call-verification .argument-bytes .unknown-bytes').textContent")).toBe(calls[0])
+  await p.click('Verified ABI for swapOwner, call 1')
   await p.click('Raw')
   expect(await p.js("return [...document.querySelectorAll('.raw-payload .wrap')].map(el => el.textContent)")).toEqual([data])
   await p.click('Copy calldata')
@@ -987,31 +1009,33 @@ test.skipIf(!enabled)('owner calls use the common verified ABI review and group 
   })
   // Ordinary signing links look up contracts automatically, even before connecting a wallet.
   await p.go(`${app}#${await encodeBatch(batch)}`)
-  await p.until("document.querySelectorAll('.change .verified').length === 2 && document.querySelector('.change .undecoded')", 'each distinct interpretation and one unknown call')
+  await p.until("document.querySelectorAll('.change .verified').length === 3 && document.querySelector('.change .undecoded')", 'each distinct interpretation and one unknown call')
   expect(await p.js("return document.querySelector('.review-jump').innerText")).toBe('5 transactions on 4 Safes')
   expect(await p.js(`return !!${p.button('Connect wallet')}`)).toBe(true)
   await expectNoReviewWideLookupUi(p)
   const marks = await summaries(p), groups = marks.map(s => s.text)
-  expect(groups).toHaveLength(3)
-  // Only the summary whose call stays unknown is marked, and it says so in place of a function.
-  expect(marks.map(s => s.undecoded)).toEqual([false, false, true])
-  expect(marks.map(s => s.verified)).toEqual([1, 1, 0])
-  expect(groups[0]).toContain('swapOwner✓ prevOwner')
+  expect(groups).toHaveLength(4)
+  expect(marks.map(s => s.undecoded)).toEqual([false, false, true, false])
+  expect(marks.map(s => s.verified)).toEqual([1, 1, 0, 1])
   expect(groups[0]).toContain('nonce 0')
   expect(groups[1]).toContain('nonce 1')
-  expect(groups[0]).toContain(A0.address)
-  expect(groups[1]).toContain(A4.address)
+  expect(groups[0]).toContain('prevOwner ' + A0.address)
+  expect(groups[1]).toContain('prevOwner ' + A4.address)
   for (const group of groups.slice(0, 2)) {
-    expect(group).toContain('oldOwner'); expect(group).toContain('newOwner')
-    expect(group).toContain(`1 call on ${safe}`); expect(group).not.toContain('Outgoing')
+    expect(group).toContain(A1.address)
+    expect(group).toContain(EXECUTOR.address)
+    expect(group).toContain(`1 call on ${safe}`)
   }
   expect(groups[2]).toContain(`Unknown call selector ${first.slice(0, 10)}`)
   expect(groups[2]).not.toContain('swapOwner')
+  // The two external callers share the same generic ABI view, never the owner-change rendering.
+  expect(groups[3]).toContain('swapOwner✓ prevOwner')
+  expect(groups[3]).toContain('oldOwner')
+  expect(groups[3]).toContain('newOwner')
   expect(groups.join(' ')).not.toContain('Decoding')
-  expect(groups[0]).toContain('prevOwner ' + A0.address)
   expect(groups.join(' ')).not.toContain('this Safe')
-  expect(await p.js("return [...document.querySelector('.change').querySelectorAll('.target-safe .tap')].map(b => b.textContent)"))
-    .toEqual([safe, A0.address, A4.address])
+  expect(await p.js("return [...document.querySelectorAll('.change')].map(g => [...g.querySelectorAll('.target-safe .tap')].map(b => b.textContent))"))
+    .toEqual([[safe], [safe], [safe], [A0.address, A4.address]])
   // The proxy and its actual singleton on TWO are both missing. The implementation on ONE can't stand in.
   expect(requests.map(askedFor).sort()).toEqual([`${ONE} ${safe} abi,compilation.name`, `${ONE} ${safe} proxyResolution`, `${ONE} ${implementation} abi,compilation.name`,
     `${TWO} ${safe} abi,compilation.name`, `${TWO} ${singleton130} abi,compilation.name`].sort())
@@ -1040,6 +1064,12 @@ test.skipIf(!enabled)('owner calls use the common verified ABI review and group 
   await p.click('Try again')
   await p.until("document.querySelector('.origin pre')?.textContent === 'contract Safe {}'", 'the implementation source')
   expect(requests.slice(5).map(askedFor)).toEqual(Array(3).fill(`${ONE} ${implementation} sources`))
+  const unverified = [tx(TWO, first), { ...tx(TWO, first), safe: A4.address }]
+  await p.go(`${app}#${await encodeBatch({ ...batch, txs: unverified })}`)
+  await p.until("document.querySelector('.change .undecoded') && !document.querySelector('.change .busy')", 'the same unknown call from two Safes')
+  await p.click('Raw')
+  const warning = await p.js("return document.querySelector('.change .warn').innerText")
+  for (const t of unverified) expect(warning).toContain(`Chain ${TWO} · ${t.safe} · nonce 0`)
   await leave(p)
 }, 45_000)
 
@@ -1099,16 +1129,22 @@ test.skipIf(!enabled)('review labels a checked MultiSendCallOnly and only explai
   await refreshRow(p, ONE)
   await p.until(`${delegate}?.includes('MultiSendCallOnly')`, 'the freshly checked runtime label')
   expect(await p.js(`return ${delegate}`)).toContain(lib)
-  expect(await p.js(`return [...document.querySelectorAll('.calls li')].map(el => [
-    el.querySelector('.args dd .tap').textContent, el.querySelector('.owner-start')?.textContent || ''])`))
-    .toEqual([[head, 'Start of owner list'], [head, 'Start of owner list'], [head, ''], [head, '']])
+  expect(await p.js("return [...document.querySelectorAll('.calls li')].map(li => !!li.querySelector('.owner-change'))"))
+    .toEqual([true, true, false, false])
+  for (const [i, fn] of ['swapOwner', 'removeOwner', 'transfer', 'swapOwner'].entries()) {
+    await p.click(`Verified ABI for ${fn}, call ${i + 1}`)
+    expect(await p.js(`const el = document.querySelector('.call-verification')
+      return [el.querySelector('.args dd .mono').textContent, el.querySelector('.owner-start')?.textContent || '']`))
+      .toEqual([head, i < 2 ? 'Start of owner list' : ''])
+    await p.click(`Verified ABI for ${fn}, call ${i + 1}`)
+  }
   await p.click('Transaction details')
   expect(await p.js(`return [
     document.querySelectorAll('.owner-start').length, document.querySelectorAll('.fn').length,
     !!document.querySelector('#transaction-fields .steps, .checklist .disclose'),
     document.querySelector('#transaction-fields .kv').innerText.includes('MultiSendCallOnly'),
     !!document.querySelector('#transaction-fields .view-raw'),
-  ]`)).toEqual([2, 4, false, true, true])
+  ]`)).toEqual([0, 4, false, true, true])
   expect(await p.js("return document.querySelector('#transaction-fields').innerText")).not.toContain(tx.data)
   await p.click('Copy data')
   expect(await p.copied()).toBe(tx.data)
@@ -2379,7 +2415,7 @@ test.skipIf(!enabled)('a signing link puts all expanded calls before transaction
     return raw.getBoundingClientRect().top >= document.querySelector('.sticky').getBoundingClientRect().bottom
   `)).toBe(true)
   // The contract every call is made on is said once, above them; each line is its number and its call.
-  expect(await p.js(`return document.querySelector('.calls-head .grow').innerText.replace(/\\s+/g, ' ')`)).toBe(`12 calls on ${VAULT}`)
+  expect(await p.js(`return document.querySelector('.calls-head .grow').innerText.replace(/\\s+/g, ' ')`)).toBe(`Target ${VAULT}`)
   expect(await p.js(`return ${rows}`)).toEqual(calls.map((_, i) => `${i + 1} configureReserve✓ reserve ${VAULT} limit ${i}`))
   const more = `document.querySelector('.more-calls')`
   expect(await p.js(`return [${more}.innerText.trim(), ${more}.getAttribute('aria-expanded'), !!${more}.querySelector('svg')]`)).toEqual(['Show fewer', 'true', true])

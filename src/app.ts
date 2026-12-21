@@ -22,7 +22,7 @@ import {
   approvals, approveData, approvedSig, encodeSigs, fileText, fixedBatchEncoding, rawSignatureText, findSigned, keepOwners, MAX_FILE, MAX_MESSAGE, MAX_SIGS, mergeSigs, readFile, signaturesFor, signedBatchUrl, type Held, type Merge, type SignedItem,
 } from './sharing'
 import * as verified from './verified'
-import { groupReviews, reviewKeys, startsOwnerList, type Review } from './review'
+import { groupReviews, ownerChange, reviewKeys, startsOwnerList, type Review } from './review'
 import { createAccess, openLink, openProof, PRIVATE, privateProofBudget, proofSlot, readAccess, sealLink, sealProof, type Access } from './private'
 
 // ---------------------------------------------------------------- state
@@ -2456,7 +2456,7 @@ function verification(s: Step, path: string, txs: Tx[], labels: Record<string, s
     details: open ? html`<div class="call-verification">
       ${selectorView(s, true)}
       <div class="small">${s.op ? 'DELEGATECALL' : 'CALL'} · ${s.value.toString()} wei · ${s.mutability} · ${tapAddr(s.target, labels)}</div>
-      ${s.args.length ? argumentsView(s, { safe: tx.safe, labels, full: true }) : nothing}
+      ${s.args.length ? argumentsView(s, { safe: path.includes('.') ? undefined : tx.safe, labels, full: true }) : nothing}
       ${single ? originView(o, path) : nothing}
     </div>` : nothing,
   }
@@ -2474,7 +2474,7 @@ function byteDisclosure(data: string, kind: 'argument' | 'transaction', open = f
     <span class="unknown-bytes mono wrap" tabindex="0" role="group" aria-label=${transaction ? 'Transaction data' : 'Argument bytes'}>${data}</span>
   </span>`)
 }
-type ArgCtx = { safe: string; labels: Record<string, string>; full?: boolean; showBytes?: boolean }
+type ArgCtx = { safe?: string; labels: Record<string, string>; full?: boolean; showBytes?: boolean }
 /** An argument's exact value, by its ABI type: arrays and tuples keep their structure, integers stay exact. */
 function argView(p: AbiParameter, v: unknown, c: ArgCtx): unknown {
   const arr = p.type.match(/^(.*)\[\d*\]$/)
@@ -2509,7 +2509,7 @@ const failurePolicy = (s: Step) => s.allowFailure === undefined ? nothing : html
 
 /** Every decoded field, for the technical view: exact values, where an ABI came from, and the bytes of anything not decoded. */
 function steps(tx: Tx, labels: Record<string, string>, retryInDetails = false, list = reviewOf(tx).list, path = ''): TemplateResult {
-  const c: ArgCtx = { safe: tx.safe, labels, full: true }
+  const c: ArgCtx = { safe: path ? undefined : tx.safe, labels, full: true }
   return html`<ol class="steps">${list.map((s, n) => html`<li>
     ${s.raw ? html`${decoding(s) ? busyLine('Decoding…') : html`<b class=${s.look?.state === 'deferred' ? 'muted' : 'bad'} data-tip=${s.look?.why ?? SELECTOR_TIP}>Not decoded</b>`} <span class="muted">selector</span> <span class="mono">${s.raw.slice(0, 10)}</span>` : html`<span class="fn">${s.fn}</span>`}
     <span class="muted">on</span> <b>${argView({ type: 'address' }, s.target, c)}</b>
@@ -2538,6 +2538,10 @@ let nextReviewId = 0
 function reviewId(tx: Tx) {
   if (!reviewIds.has(tx)) reviewIds.set(tx, String(++nextReviewId))
   return reviewIds.get(tx)!
+}
+function transactionLabel(tx: Tx, scope: Tx[]) {
+  const multiple = scope.some(t => t.chainId === tx.chainId && t.safe !== tx.safe)
+  return `${networkName(tx.chainId)}${multiple ? ' · ' + tx.safe : ''} · nonce ${tx.nonce}`
 }
 function focusReview(target: HTMLElement | null) {
   if (!target) return
@@ -2608,7 +2612,24 @@ function nestedToggle(name: string, calls: Step[]) {
   </button>`
 }
 
-function callSummary(s: Step, labels: Record<string, string>, safe: Address, mark?: TemplateResult) {
+function ownerSummary(s: Step, name: NonNullable<ReturnType<typeof ownerChange>>, labels: Record<string, string>, mark: TemplateResult, showPrevious: boolean) {
+  const owner = (i: number) => html`<span class="owner-value"><span class="sr-only">${s.args[i].name}</span>${tapAddr(String(s.args[i].value), labels)}</span>`
+  const swap = name === 'swapOwner'
+  return html`<div class="owner-change">
+    <span class="fn">${name}</span>
+    <div class="owner-values">
+      ${swap ? html`<div class="owner-swap">${owner(1)}<span class="muted" aria-hidden="true">→</span>${owner(2)}</div>`
+        : html`${name === 'changeThreshold' ? nothing : owner(name === 'removeOwner' ? 1 : 0)}
+          <span class="threshold"><span class="muted">Threshold</span> <b>${String(s.args.at(-1)!.value)}</b></span>`}
+      ${showPrevious && (swap || name === 'removeOwner') ? html`<span class="previous-owner"><span class="muted">prevOwner</span> ${owner(0)}</span>` : nothing}
+    </div>
+    ${mark}
+  </div>`
+}
+
+function callSummary(s: Step, labels: Record<string, string>, safe: string | undefined, mark: TemplateResult | undefined, showPrevious: boolean) {
+  const name = ownerChange(s, safe)
+  if (name && mark) return ownerSummary(s, name, labels, mark, showPrevious)
   const value = s.value ? html` <span class="muted">with</span> ${s.value.toString()} wei` : nothing
   const operation = s.op === 1 ? html`<b class="bad">Delegatecall</b> ` : nothing
   const c: ArgCtx = { safe, labels, showBytes: !!s.nestedError }
@@ -2630,7 +2651,7 @@ function callSummary(s: Step, labels: Record<string, string>, safe: Address, mar
 }
 
 /** Number children within their parent, independently of the signed outer list and its call count. */
-function callList(list: Step[], txs: Tx[], labels: Record<string, string>, sharedTarget: boolean, parent = ''): TemplateResult {
+function callList(list: Step[], txs: Tx[], labels: Record<string, string>, sharedTarget: boolean, showPrevious: boolean, parent = ''): TemplateResult {
   const numbered = !!parent || list.length > 1
   return html`<ol class=${parent ? 'inner-calls' : numbered ? 'calls' : 'calls single'}>${list.map((s, i) => {
     const path = parent + (i + 1)
@@ -2638,11 +2659,11 @@ function callList(list: Step[], txs: Tx[], labels: Record<string, string>, share
     return html`<li>
       ${numbered ? html`<span class="n" aria-hidden="true">${i + 1}</span>` : nothing}
       <div class="call">
-        <div class="call-line">${callSummary(s, labels, txs[0].safe, mark)}
+        <div class="call-line">${callSummary(s, labels, parent ? undefined : txs[0].safe, mark, showPrevious)}
           ${s.look?.state === 'error' ? html`<button class="ghost" @click=${() => txs.forEach(tx => void retryLookup(s, tx))}>Retry lookup</button>` : nothing}</div>
         ${sharedTarget ? nothing : html`<div class="on"><span class="muted">on</span> <span>${tapAddr(s.target, labels)}</span></div>`}
         ${details}
-        ${s.nested ? callList(s.nested.calls, txs, labels, s.fn === 'multicall', path + '.') : nothing}
+        ${s.nested ? callList(s.nested.calls, txs, labels, s.fn === 'multicall', false, path + '.') : nothing}
       </div>
     </li>`
   })}</ol>`
@@ -2789,9 +2810,11 @@ function reviewContent(txs: Tx[], labels: Record<string, string>, reviewed: Retu
     return html`<div class="change" tabindex="-1" role="group" aria-label=${S.raw ? 'Raw transaction data' : plural(n, 'call')}
         data-transactions=${g.txs.map(reviewId).join(' ')}>
       ${g.conflict ? html`<strong class="warn">Different decodings</strong>` : nothing}
-      ${S.raw && g.txs.some(t => reviewOf(t).unresolved) ? html`<div class="small warn">Unverified calls · ${g.txs.filter(t => reviewOf(t).unresolved).map(t => `${chainName(t.chainId)} #${t.nonce}`).join(', ')}</div>` : nothing}
+      ${S.raw && g.txs.some(t => reviewOf(t).unresolved) ? html`<div class="small warn">Unverified calls · ${g.txs.filter(t => reviewOf(t).unresolved).map(t => transactionLabel(t, txs)).join(', ')}</div>` : nothing}
       ${S.mode === 'batch' && !target && groups.length === 1 && !repeated ? nothing : html`<div class="calls-head">
-        <span class="grow"><b>${S.raw ? `${operation} · ${tx.value} wei` : plural(n, 'call')}</b>${self ? ' on Safe' : target ? html` <span class="muted">on</span> ${tapAddr(target, labels)}` : nothing}</span>
+        <span class="grow">${!S.raw && groups.length === 1 && !repeated && target
+          ? html`<span class="muted">Target</span> ${self ? 'Safe' : tapAddr(target, labels)}`
+          : html`<b>${S.raw ? `${operation} · ${tx.value} wei` : plural(n, 'call')}</b>${self ? ' on Safe' : target ? html` <span class="muted">on</span> ${tapAddr(target, labels)}` : nothing}`}</span>
         ${groups.length > 1 || repeated ? html`<div class="targets">${[...scopes].map(([safe, rows]) => html`
           ${safes.size > 1 ? html`<span class="target-safe">${tapAddr(safe, labels)}</span>` : nothing}
           <span class="chips">${rows.map(tx => repeated ? html`<span>${chainChip(tx.chainId)} nonce ${tx.nonce}</span>` : chainChip(tx.chainId))}</span>
@@ -2803,7 +2826,7 @@ function reviewContent(txs: Tx[], labels: Record<string, string>, reviewed: Retu
       </div>` : nothing}
       ${S.raw ? html`<div class="calls raw-payload mono"><span class="wrap">${tx.data}</span>${copyButton(tx.data, 'Copy calldata')}</div>
         ${S.mode === 'batch' && S.batch && signingOf(S.batch) === 'service' ? html`<a class="small" href=${`https://safe.eth.sh/calldata-decoder?calldata=${encodeURIComponent(tx.data)}`} target="_blank" rel="noopener noreferrer">View on ETH.sh ↗</a>` : nothing}`
-        : keyed(tx, callList(whole ? g.list : g.list.slice(0, CALLS_SHOWN), g.txs, labels, one))}
+        : keyed(tx, callList(whole ? g.list : g.list.slice(0, CALLS_SHOWN), g.txs, labels, one, groups.length > 1))}
       ${unverified ? html`<span class="small warn">${unverified} unverified in hidden calls</span>` : hidden.some(decoding) ? busyLine('Decoding hidden calls…') : nothing}
       ${!S.raw && n > CALLS_FOLD ? html`<button class="more-calls" aria-expanded=${whole} @click=${() => { S.toggledCalls.has(gi) ? S.toggledCalls.delete(gi) : S.toggledCalls.add(gi); update() }}>${icon('down')}${whole ? 'Show fewer' : `Show ${n - CALLS_SHOWN} more calls`}</button>` : nothing}
     </div>`

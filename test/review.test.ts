@@ -5,7 +5,7 @@ import { expect, test } from 'bun:test'
 import { concat, encodeFunctionData, encodePacked, parseAbi, size, toFunctionSelector, type AbiFunction, type Address, type Hex } from 'viem'
 import { allSteps, describe, packMultiSend, SAFE_ABI, unpackMultiSend, type Explainer, type Step, type Tx } from '../src/safe'
 import { exact, type Origin } from '../src/verified'
-import { groupReviews, reviewKeys } from '../src/review'
+import { groupReviews, ownerChange, reviewKeys } from '../src/review'
 
 const SAFE = '0x6d447e544D01a59cb0774763bf15526574CffFeD' as Address
 const VAULT = '0x2889302a794dA87fBF1D6Db415C1492194663D13' as Address
@@ -130,6 +130,19 @@ test('display groups use the exact signed envelope and independent, matching int
   const outer = nested(0, [first, second])
   expect(nested(1, [first, second]).key).not.toBe(outer.key)
   expect(nested(0, [second, unknown]).key).not.toBe(nested(0, [unknown, second]).key)
+})
+
+test('only a verified direct self-call with the exact Safe ABI gets an owner summary', () => {
+  const a = call(threshold, { to: SAFE }), b = { ...a, safe: VAULT }
+  const [step] = describe(a, knows(fns(SAFE_ABI), proxy))
+  expect(ownerChange(step, a.safe)).toBe('changeThreshold')
+  expect(ownerChange(step, b.safe)).toBeUndefined()
+  expect(ownerChange(step)).toBeUndefined() // a nested call through another contract
+  expect(groupReviews([a, b], [reviewKeys(a, [step]), reviewKeys(b, [step])], false)).toHaveLength(2)
+  for (const override of [
+    { from: undefined }, { op: 1 }, { value: 1n }, { allowFailure: true }, { mutability: 'payable' as const },
+    { args: [{ ...step.args[0], name: 'fee' }] }, { args: [{ ...step.args[0], param: { type: 'bytes32' } }] },
+  ]) expect(ownerChange({ ...step, ...override }, SAFE)).toBeUndefined()
 })
 
 test('multicall decodes exact children in order, with their own ABI provenance, and keeps the original arguments', () => {
