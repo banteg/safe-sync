@@ -48,7 +48,6 @@ type Row = {
   proposer?: Address; proposing?: boolean // proposer: the delegate that proposed it, if one did
   others: { safeTxHash: Hex; isExecuted: boolean }[] // other transactions at the same nonce
   phase?: string; error?: string; fatal?: string; execHash?: Hex; execOk?: boolean; open?: boolean
-  inspectedCall?: string // One transaction has its ABI details inline at this call's position.
   executedAs?: Executed | null; checkingExec?: boolean // what the chain says used this nonce, and how it went (null: it can't tell)
   uploadError?: string // a signature or proposal made here that didn't reach the service
   loaded?: Promise<void>; posting?: Promise<void>
@@ -208,7 +207,10 @@ const update = () => {
   queued = true
   queueMicrotask(() => {
     queued = false
+    const focused = document.activeElement?.getAttribute('data-focused-transaction')
     render(view(), document.body)
+    // A lookup can join or split call groups while a jump destination has focus.
+    if (focused && !document.activeElement?.matches(`[data-transactions~="${focused}"]`)) focusGroup(focused)
     const dialog = document.querySelector<HTMLDialogElement>('.rpc-consent')
     if (dialog && !dialog.open) dialog.showModal()
     if (addressMatches.length) syncAddressMatches()
@@ -2329,6 +2331,7 @@ verified.events.active = () => lookupAllowed() && (S.mode === 'batch' ? onPage()
 // A transaction's payload is fixed once it reaches Review. A nonce change creates a new tx.
 // Wallet, signature and network progress mustn't unpack every MultiSend and re-decode every ABI.
 const reviews = new WeakMap<Tx, Review & { deferred: boolean; current: () => boolean }>()
+const inspectedCalls = new WeakMap<Tx, string>()
 function reviewOf(tx: Tx) {
   const previous = reviews.get(tx)
   if (previous?.current()) return previous
@@ -2426,23 +2429,23 @@ function selectorView(s: Step, inline = false) {
     ${inline ? html`<span class="abi-signature">${toFunctionSignature({
       type: 'function', name: s.fn, inputs: s.args.map(a => a.param), outputs: [], stateMutability: 'nonpayable',
     })}</span>` : nothing}
-    <span><span data-tip="Function selector"><span class="sr-only">Selector </span>${s.data.slice(0, 10)}</span> · <span class="nowrap">${(s.data.length - 2) / 2} bytes${copyButton(s.data, 'Copy bytes')}</span></span>
+    <span><span data-tip="Function selector"><span class="sr-only">Selector </span>${s.data.slice(0, 10)}</span> · ${inline
+      ? byteDisclosure(s.data, 'argument') : html`<span class="nowrap">${(s.data.length - 2) / 2} bytes${copyButton(s.data, 'Copy bytes')}</span>`}</span>
   </div>`
 }
 
-/** A shared call can have different ABI sources on each chain. Only inspect it inline for one transaction. */
-function verification(s: Step, path: string, count: number) {
+/** The arguments belong to the shared call. Each transaction keeps its own sources. */
+function verification(s: Step, path: string, txs: Tx[], labels: Record<string, string>) {
   const o = s.from
   if (!o) return {}
+  const tx = txs[0], count = txs.length, single = S.mode === 'batch' && S.rows.length === 1
   const used = o.impl ?? o.called
-  const tip = count > 1 ? `Verified ABI · Same interpretation for all ${count} transactions. See each transaction for its source.`
+  const tip = count > 1 ? `Verified ABI · Function verified for all ${count} transactions. See each transaction for its source.`
     : `Verified ABI · ${used.name || short(used.address)}${o.impl ? ' (implementation)' : ''}${o.onchain ? ' · Safe proxy resolved on-chain' : ''}`
-  if (S.mode !== 'batch' || S.rows.length !== 1) return {
-    mark: html`<span class="verified" tabindex="0" role="img" aria-label=${count > 1 || o.onchain ? tip : 'Verified'} data-tip=${tip}>✓</span>`,
-  }
-  const row = S.rows[0], open = row.inspectedCall === path
+  const open = inspectedCalls.get(tx) === path
   const toggle = () => {
-    row.inspectedCall = open ? undefined : path
+    if (open) inspectedCalls.delete(tx)
+    else inspectedCalls.set(tx, path)
     S.viewing = null
     showTip(null)
     update()
@@ -2452,7 +2455,9 @@ function verification(s: Step, path: string, count: number) {
       data-tip=${open ? nothing : tip} @click=${toggle}>✓${icon('down')}</button>`,
     details: open ? html`<div class="call-verification">
       ${selectorView(s, true)}
-      ${originView(o, path)}
+      <div class="small">${s.op ? 'DELEGATECALL' : 'CALL'} · ${s.value.toString()} wei · ${s.mutability} · ${tapAddr(s.target, labels)}</div>
+      ${s.args.length ? argumentsView(s, { safe: tx.safe, labels, full: true }) : nothing}
+      ${single ? originView(o, path) : nothing}
     </div>` : nothing,
   }
 }
@@ -2527,6 +2532,69 @@ const actionsView = (tx: Tx, labels: Record<string, string>, retryInDetails: boo
   ${tx.operation === 1 ? html`<div class="muted small">DELEGATECALL to MultiSendCallOnly ${argView({ type: 'address' }, tx.to, { safe: tx.safe, labels, full: true })}</div>` : nothing}
 </div>`
 
+// Identity follows the immutable transaction, even when a new lookup moves it to a different group.
+const reviewIds = new WeakMap<Tx, string>()
+let nextReviewId = 0
+function reviewId(tx: Tx) {
+  if (!reviewIds.has(tx)) reviewIds.set(tx, String(++nextReviewId))
+  return reviewIds.get(tx)!
+}
+function focusReview(target: HTMLElement | null) {
+  if (!target) return
+  target.focus({ preventScroll: true })
+  const bar = document.querySelector<HTMLElement>('.sticky')
+  const gap = bar && getComputedStyle(bar).position === 'sticky' ? bar.offsetHeight + 24 : 12
+  // A second jump or a regrouping can interrupt a smooth scroll and leave focus behind the sticky controls.
+  scrollTo({ top: scrollY + target.getBoundingClientRect().top - gap, behavior: 'instant' })
+}
+function focusGroup(id: string) {
+  const group = document.querySelector<HTMLElement>(`.change[data-transactions~="${id}"]`)
+  if (group) group.dataset.focusedTransaction = id
+  focusReview(group)
+}
+function viewCalls(tx: Tx, raw: boolean) {
+  S.raw = raw
+  update()
+  queueMicrotask(() => focusGroup(reviewId(tx)))
+}
+const transactionsJump = () => html`<button class="ghost text-btn transactions-jump" aria-controls="transactions-heading"
+  @click=${() => focusReview(document.getElementById('transactions-heading'))}>Transactions${icon('jump')}</button>`
+
+/** A network row owns the evidence for its calls. Combine repeated sources, retaining the exact call positions. */
+function evidence(tx: Tx, single = false) {
+  const records = new Map<string, { s: Step; paths: string[] }>()
+  const visit = (list: Step[], prefix = '') => list.forEach((s, index) => {
+    const path = prefix + (index + 1), o = s.from
+    if (o || s.raw) {
+      const key = o ? `${o.called.address}:${o.impl?.address ?? ''}:${o.onchain?.runtimeHash ?? ''}` : `${s.target}:${s.look?.why}`
+      const entry = records.get(key)
+      if (entry) entry.paths.push(path)
+      else records.set(key, { s, paths: [path] })
+    }
+    if (s.nested) visit(s.nested.calls, path + '.')
+  })
+  if (!single) visit(reviewOf(tx).list)
+  return html`<div class="evidence">
+    <div class="row">
+      <button class="ghost text-btn view-calls" @click=${() => viewCalls(tx, false)}>${icon('jump')}View calls</button>
+      <button class="ghost text-btn view-raw" @click=${() => viewCalls(tx, true)}>View raw</button>
+      <span class="small muted">${(tx.data.length - 2) / 2} bytes${copyButton(tx.data, 'Copy data')}</span>
+    </div>
+    ${[...records.values()].map(({ s, paths }) => html`<div class="proof">
+      <span class="small muted">${paths.length === 1 ? 'Call' : 'Calls'} ${paths.join(', ')}</span>
+      ${s.from ? originView(s.from, `tx-${reviewId(tx)}-${paths[0]}`) : html`<span class="small wrap">${s.look?.why ?? SELECTOR_TIP}
+        ${s.look?.state === 'error' ? html`<button class="ghost text-btn" @click=${() => retryLookup(s, tx)}>Retry lookup</button>` : nothing}</span>`}
+    </div>`)}
+  </div>`
+}
+
+function reviewStatus(tx: Tx) {
+  const { unresolved, pending, list } = reviewOf(tx)
+  if (unresolved) return html`<span class="warn">${unresolved} unverified</span>`
+  if (pending) return busyLine('Decoding…')
+  return list.some(s => s.from) ? html`<span class="good">${icon('check')} ABI verified</span>` : html`<span class="muted">No data</span>`
+}
+
 /** When folded, keep unresolved descendants visible without making the parent's check speak for them. */
 function nestedToggle(name: string, calls: Step[]) {
   let unknown = 0, pending = 0
@@ -2566,7 +2634,7 @@ function callList(list: Step[], txs: Tx[], labels: Record<string, string>, share
   const numbered = !!parent || list.length > 1
   return html`<ol class=${parent ? 'inner-calls' : numbered ? 'calls' : 'calls single'}>${list.map((s, i) => {
     const path = parent + (i + 1)
-    const { mark, details } = verification(s, path, txs.length)
+    const { mark, details } = verification(s, path, txs, labels)
     return html`<li>
       ${numbered ? html`<span class="n" aria-hidden="true">${i + 1}</span>` : nothing}
       <div class="call">
@@ -2672,16 +2740,16 @@ function simulationNote(r: Row) {
  * Review the ordered calls together when their decoded fields match: one line a call, numbered, in one face. The contract
  * they're made on is said once, above them, when they share it. Each transaction also has its exact details.
  */
-function reviewView(txs: Tx[], labels: Record<string, string>, footer?: TemplateResult) {
+function reviewView(txs: Tx[], labels: Record<string, string>) {
   // Recheck each review for expiry and lookup changes. Skip the whole list's templates and
   // DOM walk on unrelated wallet, signature and progress updates, even for an expanded list.
   const reviewed = txs.map(reviewOf)
   const labelSource = S.mode === 'batch' ? labels : S.names // composer labels are derived from the resolved names
   // Both the composer and the signing page check the deployed MultiSendCallOnly code.
   const checked = S.mode === 'batch' ? S.rows.filter(r => r.tx.operation === 1 && r.owners).map(r => r.tx) : txs.filter(tx => tx.operation === 1)
-  const inspected = S.mode === 'batch' && S.rows[0]?.inspectedCall
-  const source = inspected ? S.viewing : null
-  const calls = guard([labelSource, S.mode, S.raw, narrow.matches, inspected, source, source?.state, source?.pick, ...S.toggledCalls, ...reviewed, ...checked],
+  const inspected = txs.map(tx => inspectedCalls.get(tx))
+  const source = inspected[0] ? S.viewing : null
+  const calls = guard([labelSource, S.mode, S.raw, narrow.matches, ...inspected, source, source?.state, source?.pick, ...S.toggledCalls, ...reviewed, ...checked],
     () => reviewContent(txs, labels, reviewed, new Set(checked)))
   const view = (raw: boolean, label: string) => html`<button class=${S.raw === raw ? 'seg on' : 'seg'} aria-pressed=${S.raw === raw} @click=${() => { S.raw = raw; update() }}>${label}</button>`
   return html`<section class=${S.mode === 'batch' ? 'card review-calls' : 'review-calls'} aria-labelledby="calls-heading">
@@ -2693,7 +2761,6 @@ function reviewView(txs: Tx[], labels: Record<string, string>, footer?: Template
     </div>
     ${S.mode === 'batch' && S.rows.length === 1 ? simulationNote(S.rows[0]) : nothing}
     ${calls}
-    ${footer}
   </section>`
 }
 function reviewContent(txs: Tx[], labels: Record<string, string>, reviewed: ReturnType<typeof reviewOf>[], checked: Set<Tx>) {
@@ -2711,15 +2778,20 @@ function reviewContent(txs: Tx[], labels: Record<string, string>, reviewed: Retu
     const tx = g.txs[0], whole = n <= CALLS_FOLD || (S.mode === 'batch') !== S.toggledCalls.has(gi)
     const target = S.raw ? tx.to : one ? g.list[0].target : undefined
     const operation = tx.operation === 1 ? `DELEGATECALL${g.txs.every(t => checked.has(t)) ? ' to MultiSendCallOnly' : ''}` : 'CALL'
+    const hidden = !S.raw && !whole ? [...allSteps(g.list.slice(CALLS_SHOWN))] : []
+    const unverified = hidden.filter(s => s.nestedError || s.raw && !decoding(s)).length
     const scopes = new Map<string, Tx[]>()
     for (const tx of g.txs) {
       if (!scopes.has(tx.safe)) scopes.set(tx.safe, [])
       scopes.get(tx.safe)!.push(tx)
     }
-    return html`<div class="change">
+    const self = target && safes.size === 1 && target === tx.safe
+    return html`<div class="change" tabindex="-1" role="group" aria-label=${S.raw ? 'Raw transaction data' : plural(n, 'call')}
+        data-transactions=${g.txs.map(reviewId).join(' ')}>
       ${g.conflict ? html`<strong class="warn">Different decodings</strong>` : nothing}
+      ${S.raw && g.txs.some(t => reviewOf(t).unresolved) ? html`<div class="small warn">Unverified calls · ${g.txs.filter(t => reviewOf(t).unresolved).map(t => `${chainName(t.chainId)} #${t.nonce}`).join(', ')}</div>` : nothing}
       ${S.mode === 'batch' && !target && groups.length === 1 && !repeated ? nothing : html`<div class="calls-head">
-        <span class="grow"><b>${S.raw ? `${operation} · ${tx.value} wei` : plural(n, 'call')}</b>${target ? html` <span class="muted">on</span> ${tapAddr(target, labels)}` : nothing}</span>
+        <span class="grow"><b>${S.raw ? `${operation} · ${tx.value} wei` : plural(n, 'call')}</b>${self ? ' on Safe' : target ? html` <span class="muted">on</span> ${tapAddr(target, labels)}` : nothing}</span>
         ${groups.length > 1 || repeated ? html`<div class="targets">${[...scopes].map(([safe, rows]) => html`
           ${safes.size > 1 ? html`<span class="target-safe">${tapAddr(safe, labels)}</span>` : nothing}
           <span class="chips">${rows.map(tx => repeated ? html`<span>${chainChip(tx.chainId)} nonce ${tx.nonce}</span>` : chainChip(tx.chainId))}</span>
@@ -2729,8 +2801,10 @@ function reviewContent(txs: Tx[], labels: Record<string, string>, reviewed: Retu
         <span>${operation} <span class="nowrap">· ${tx.value} wei</span></span>
         ${tapAddr(tx.to, labels)}
       </div>` : nothing}
-      ${S.raw ? html`<div class="calls raw-payload mono"><span class="wrap">${tx.data}</span>${copyButton(tx.data, 'Copy calldata')}</div>`
+      ${S.raw ? html`<div class="calls raw-payload mono"><span class="wrap">${tx.data}</span>${copyButton(tx.data, 'Copy calldata')}</div>
+        ${S.mode === 'batch' && S.batch && signingOf(S.batch) === 'service' ? html`<a class="small" href=${`https://safe.eth.sh/calldata-decoder?calldata=${encodeURIComponent(tx.data)}`} target="_blank" rel="noopener noreferrer">View on ETH.sh ↗</a>` : nothing}`
         : keyed(tx, callList(whole ? g.list : g.list.slice(0, CALLS_SHOWN), g.txs, labels, one))}
+      ${unverified ? html`<span class="small warn">${unverified} unverified in hidden calls</span>` : hidden.some(decoding) ? busyLine('Decoding hidden calls…') : nothing}
       ${!S.raw && n > CALLS_FOLD ? html`<button class="more-calls" aria-expanded=${whole} @click=${() => { S.toggledCalls.has(gi) ? S.toggledCalls.delete(gi) : S.toggledCalls.add(gi); update() }}>${icon('down')}${whole ? 'Show fewer' : `Show ${n - CALLS_SHOWN} more calls`}</button>` : nothing}
     </div>`
   })
@@ -3493,14 +3567,18 @@ function queueBar(flagged: Prep[]) {
   })
 }
 
-function networkCell(id: number, compact = false) {
+function networkCell(id: number, compact = false, link?: string) {
   const name = networkName(id), short = compact && chainOf(id)?.short
-  return html`<span class="chain-name" data-tip=${`${chainName(id)} · ID ${id}`}>${logo(id)}${short && short.length < name.length
+  const network = html`<span class="chain-name" data-tip=${`${chainName(id)} · ID ${id}`}>${logo(id)}${short && short.length < name.length
     ? html`<span class="network-full">${name}</span><abbr title=${name}>${short.toUpperCase()}</abbr>` : name}</span>`
+  return link ? html`<a class="network-link" href=${link} target="_blank" rel="noopener noreferrer" aria-label=${`Open Safe on ${chainName(id)}`}
+    @click=${(e: Event) => e.stopPropagation()}>${network}</a>` : network
 }
-const columns = (status?: string) => html`<thead><tr>
-  <th scope="col" class="ico-cell"><span class="sr-only">Status</span></th><th scope="col">Network</th><th scope="col">Safe</th><th scope="col">Nonce</th>
-  ${status ? html`<th scope="col">${status}</th>` : nothing}<th scope="col"><span class="sr-only">Actions</span></th>
+const columns = (status?: string, shared = false, review = false) => html`<thead><tr>
+  <th scope="col" class="ico-cell"><span class="sr-only">Status</span></th><th scope="col">Network</th>
+  ${shared ? nothing : html`<th scope="col">Safe</th>`}<th scope="col" class="nonce-col">Nonce</th>
+  ${status ? html`<th scope="col">${status}</th>` : nothing}${review ? html`<th scope="col" class="review-col">Review</th>` : nothing}
+  <th scope="col"><span class="sr-only">Actions</span></th>
 </tr></thead>`
 const nonceText = (nonce: number) => html`<span class="muted mono nonce" data-tip="The Safe nonce this transaction is signed for"><span class="nonce-prefix">nonce </span>${nonce}</span>`
 
@@ -3514,12 +3592,15 @@ function preflightNote(p: Prep, i: number) {
     : queuedAhead(p) ? queueView(p) : p.same ? html`<span class="muted">Already queued · signatures included</span>`
     : nothing
   const warning = k === 'ready' && p.sim && !p.sim.ok ? p.sim.error : ''
-  if (!warning && !p.notes.length) return status
+  const review = k === 'ready' && reviewOf(p.tx!)
+  const unresolved = review && !review.deferred && review.unresolved
+  if (!warning && !p.notes.length && !unresolved) return status
   return html`${status}${warning ? html`<div class="warn">${warning}</div>` : nothing}
+    ${unresolved ? html`<div class="warn">${unresolved} unverified</div>` : nothing}
     ${p.notes.length ? html`<div class=${p.notes.some(x => x.startsWith('⚠')) ? 'warn' : 'muted'}>${p.notes.join(' · ')}</div>` : nothing}`
 }
 
-function preparationRow(p: Prep, labels: Record<string, string>, note?: ReturnType<typeof preflightNote>) {
+function preparationRow(p: Prep, labels: Record<string, string>, shared: boolean, note?: ReturnType<typeof preflightNote>) {
   const k = prepKind(p), key = keyOf(p), open = !!p.tx && S.open.has(key)
   const toggle = () => { if (!p.tx) return; open ? S.open.delete(key) : S.open.add(key); update() }
   const gas = p.sim?.ok ? p.sim.gas.toLocaleString('en-US') : ''
@@ -3527,27 +3608,33 @@ function preparationRow(p: Prep, labels: Record<string, string>, note?: ReturnTy
   return html`<tr class=${p.tx ? 'click' : ''} @click=${toggle}>
     <td class="ico-cell">${k === 'ready' ? mark('prepared', ready, '✓') : k === 'synced' ? mark('idle', 'Already in sync', '–')
       : k === 'attention' ? mark('warn', p.error ?? 'Needs attention', '!') : mark('load', 'Checking this Safe…')}</td>
-    <td>${networkCell(p.chainId)}</td>
-    <td class="safe-cell">${safeAddr(p.chainId, p.safe, labels, S.d.signing === 'service')}</td>
+    <td>${networkCell(p.chainId, false, shared ? safeLink(p, undefined, S.d.signing === 'service') : undefined)}</td>
+    ${shared ? nothing : html`<td class="safe-cell">${safeAddr(p.chainId, p.safe, labels, S.d.signing === 'service')}</td>`}
     <td class="nonce-cell">${queuedAhead(p) ? nonceSelect(p) : p.tx ? nonceText(p.tx.nonce) : nothing}</td>
     ${note === undefined ? nothing : html`<td class="grow-cell small">${note}</td>`}
     <td class="row-actions">${p.tx ? disclose(open, `Details for ${chainName(p.chainId)}`, toggle) : nothing}</td>
   </tr>
-  ${open ? html`<tr class="details"><td colspan=${note === undefined ? 5 : 6}>
+  ${open ? html`<tr class="details"><td colspan=${(note === undefined ? 5 : 6) - Number(shared)}>
     ${k !== 'ready' && !lookupAllowed() && p.tx!.data.length >= 10 ? lookupChoice() : nothing}
-    ${actionsView(p.tx!, labels, k !== 'ready')}
+    ${k !== 'ready' ? actionsView(p.tx!, labels, true) : nothing}
     <div class="kv">
+      <span>Network</span><span>${chainName(p.chainId)} (chain ${p.chainId})</span>
       <span>Safe</span>${copyable(p.safe, 'Copy address')}
       <span>Nonce</span><span class="mono">${p.tx!.nonce}</span>
+      <span>To</span>${copyable(p.tx!.to, 'Copy address')}
+      <span>Operation</span><span>${p.tx!.operation ? 'DELEGATECALL' : 'CALL'} · ${p.tx!.value} wei</span>
+      ${k !== 'ready' ? html`<span>Data</span>${byteDisclosure(p.tx!.data, 'transaction')}` : nothing}
       ${gas ? html`<span>Simulation</span><span>Passed · Estimated gas ${gas}</span>` : nothing}
       ${p.hash ? html`<span>safeTxHash</span>${copyable(p.hash, 'Copy safeTxHash')}` : nothing}
     </div>
+    ${k === 'ready' ? evidence(p.tx!) : nothing}
   </td></tr>` : nothing}`
 }
 
 function reviewStage() {
   const count = (k: string) => S.prepared.filter(p => prepKind(p) === k).length
   const ready = S.prepared.filter(p => prepKind(p) === 'ready'), synced = count('synced'), attention = count('attention'), loading = count('loading')
+  const shared = !!ready.length && S.prepared.every(p => p.safe === ready[0].safe)
   const simulated = ready.filter(p => p.sim?.ok).length
   const notes = S.prepared.map(preflightNote), showNotes = notes.some(note => note !== nothing)
   const labels = Object.fromEntries(Object.entries(S.names).map(([n, a]) => [a.toLowerCase(), n]))
@@ -3572,12 +3659,13 @@ function reviewStage() {
       ${synced ? html`<span class=${synced === S.prepared.length ? 'good' : 'muted'}>${icon(synced === S.prepared.length ? 'check' : 'minus')}${synced} already in sync</span>` : nothing}
       ${attention ? html`<span class="bad">${icon('alert')}${attention} need${attention === 1 ? 's' : ''} attention</span>` : nothing}
       ${loading ? busyLine(`${loading} checking…`) : nothing}
+      ${ready.length ? transactionsJump() : nothing}
     </div>` : nothing}
     ${ready.length ? reviewView(ready.map(p => p.tx!), labels) : nothing}
     ${flagged.length > 1 ? queueBar(flagged) : nothing}
-    ${S.prepared.length ? html`<div class="scroll"><table class="list transactions" aria-label="Checks by Safe">
-      ${columns(showNotes ? 'Preflight' : undefined)}
-      <tbody>${S.prepared.map((p, i) => preparationRow(p, labels, showNotes ? notes[i] : undefined))}</tbody>
+    ${S.prepared.length ? html`<div class="scroll"><table id="transactions-heading" tabindex="-1" class=${`list transactions${shared ? ' shared-safe' : ''}`} aria-label="Checks by Safe">
+      ${columns(showNotes ? 'Preflight' : undefined, shared)}
+      <tbody>${S.prepared.map((p, i) => preparationRow(p, labels, shared, showNotes ? notes[i] : undefined))}</tbody>
     </table></div>` : nothing}
     ${manualLink('review', S.link)}
     ${errorList()}
@@ -3955,9 +4043,7 @@ function pendingView(p: Pending) {
 
 // The URL fragment holds the batch. Move focus without navigating or changing that fragment.
 function reviewCalls() {
-  const heading = document.getElementById('calls-heading')
-  heading?.focus({ preventScroll: true })
-  heading?.closest('section')?.scrollIntoView({ block: 'start', behavior: motion.matches ? 'instant' : 'smooth' })
+  focusReview(document.getElementById('calls-heading'))
 }
 
 function batchView() {
@@ -3980,7 +4066,8 @@ function batchView() {
     focusAfterRender('.verify-toggle')
   }
   const own = !fullySigned() || S.rows.filter(x => status(x).kind === 'ready').length >= 2
-  const records = S.rows.map(r => signingRecord(r, b, own, compact))
+  const shared = b.txs.every(tx => tx.safe === b.txs[0].safe), multiple = S.rows.length > 1
+  const records = S.rows.map(r => signingRecord(r, b, own, compact, shared))
   const viewer = mode === 'link' && nonOwnerWhileCollecting()
   const titleRow = html`<div class="title-row">
       <h1 tabindex="-1"><button class="ghost review-jump" aria-controls="calls-heading"
@@ -4002,6 +4089,8 @@ function batchView() {
   <section class=${viewer ? 'card batch viewer' : 'card batch'} @keydown=${escapeDetails}>
     ${viewer ? signaturePanel({ viewerTitle: titleRow }) : titleRow}
     <div class="batch-meta">
+      ${mode === 'link' ? html`<span class="method small">${how(mode, !!S.privatePage)}${method.label}</span>` : nothing}
+      ${transactionsJump()}
       <div id="batch-verification" ?hidden=${!S.showFingerprint}>
         <span class="small muted">Batch fingerprint</span>
         <button class="ghost fingerprint" aria-label=${`Copy full fingerprint for ${S.id}`} data-tip="Copy full fingerprint"
@@ -4020,20 +4109,21 @@ function batchView() {
 
   ${viewer ? nothing : html`<section class="card sticky" aria-label="Batch progress">${progressView()}</section>`}
 
-  <section class=${compact ? 'card checklist single-link' : 'card checklist'}>
+  ${reviewView(b.txs, b.labels)}
+
+  <section id="transactions-heading" tabindex="-1" aria-label="Transactions" class=${compact ? 'card checklist single-link' : 'card checklist'}>
     ${compact ? records[0].row : html`
-      ${mode === 'link' ? signersHead() : nothing}
-      <div class="scroll"><table class="list transactions" aria-label="Transactions by Safe">
-        ${columns(mode === 'onchain' ? 'Approvals' : 'Signatures')}
+      ${mode === 'link' ? signersHead(html`<h2>Transactions</h2>`) : html`<h2>${plural(S.rows.length, 'transaction')}</h2>`}
+      <div class="scroll"><table class=${`list transactions${shared ? ' shared-safe' : ''}${multiple ? ' has-review' : ''}`} aria-label="Transactions by Safe">
+        ${columns(mode === 'onchain' ? 'Approvals' : 'Signatures', shared, multiple)}
         <tbody>${records.map(record => record.row)}</tbody>
       </table></div>`}
-  </section>
-
-  ${reviewView(b.txs, b.labels, records[0]?.footer)}`
+    ${records[0]?.footer}
+  </section>`
 }
 
 // Multiple transactions need their own inspection rows. One transaction already has its calls on screen.
-function signingRecord(r: Row, b: Batch, own: boolean, compact: boolean) {
+function signingRecord(r: Row, b: Batch, own: boolean, compact: boolean, shared: boolean) {
   const multiple = S.rows.length > 1
   const mode = signingOf(b), app = mode === 'service'
   const st = status(r)
@@ -4048,8 +4138,8 @@ function signingRecord(r: Row, b: Batch, own: boolean, compact: boolean) {
   const reread = html`<button class="ghost refresh" aria-label=${compact ? `Refresh ${chainName(r.tx.chainId)}` : `Read ${chainName(r.tx.chainId)} again`}
     data-tip="Read this Safe again" ?disabled=${reading || S.signing || S.executing || S.waiting}
     @click=${(e: Event) => { e.stopPropagation(); refreshRow(r) }}>${icon('refresh')}${compact ? 'Refresh' : nothing}</button>`
-  const network = networkCell(r.tx.chainId, compact)
-  const safe = safeAddr(r.tx.chainId, r.tx.safe, b.labels, app)
+  const network = networkCell(r.tx.chainId, compact, shared ? safeLink(r.tx, undefined, app) : undefined)
+  const safe = shared ? nothing : safeAddr(r.tx.chainId, r.tx.safe, b.labels, app)
   const nonce = nonceText(r.tx.nonce)
   const state = html`
     ${reading && st.kind !== 'unknown' ? nothing : r === S.current && r.phase ? html`<i class="small">${r.phase}…</i>`
@@ -4062,34 +4152,31 @@ function signingRecord(r: Row, b: Batch, own: boolean, compact: boolean) {
     ${S.account && r.unconfirmed?.[S.account.toLowerCase()] ? html`<div class="small"><span class="warn">Your approval isn't confirmed: ${r.unconfirmed[S.account.toLowerCase()]}.</span>
       Refresh looks again. <button class="ghost" data-tip="Only if your wallet shows the approval was dropped or replaced: approving again costs gas again" @click=${(e: Event) => { e.stopPropagation(); letGo(r) }}>It was dropped: approve again</button></div>` : nothing}`
   const details = !r.open ? nothing : html`
-    ${multiple ? html`<div class="actions-detail">${steps(r.tx, b.labels)}</div>` : nothing}
     <div class="kv">
       <span>Network</span><span>${chainName(r.tx.chainId)} <span class="muted">(chain ${r.tx.chainId})</span></span>
       <span>Safe</span>${copyable(r.tx.safe, 'Copy address')}
       <span>Nonce</span><span><span class="mono">${r.tx.nonce}</span>${conflict ? html` <span class="warn">Another transaction is queued at this nonce</span>` : nothing}
         ${st.kind === 'unknown' && r.chainNonce !== undefined && r.chainNonce > r.tx.nonce ? html` <span class="warn">${st.detail}</span>` : nothing}</span>
       <span>To</span>${copyable(r.tx.to, 'Copy address')}
+      ${compact ? nothing /* the card's head lists them */ : html`<span>${mode === 'onchain' ? 'Approved by' : 'Signed by'}</span><span class="signers">${!validSigs(r).length ? '—' : validSigs(r).map(x => html`<span class="signer">${tapAddr(x.owner, b.labels, 'signer')}${r.svc === 'ok' && !x.posted ? html` <span class="warn">not uploaded</span>` : nothing}</span>`)}</span>`}
+      ${r.preview?.result ? html`<span>Simulation</span><span>${r.preview.result === 'queued' ? 'Pending earlier transactions' : r.preview.result.ok ? 'Passed' : r.preview.result.error}</span>` : nothing}
+      <span>safeTxHash</span>${copyable(r.hash, 'Copy safeTxHash')}
       <span>Value</span><span class="mono">${r.tx.value} wei</span>
       <span>Operation</span><span>${r.tx.operation === 1 ? 'DELEGATECALL (1)' : 'CALL (0)'}${r.tx.operation === 1 && r.owners ? ' · MultiSendCallOnly' : ''}</span>
       <span>Gas and refund</span><span class="fields">${['safeTxGas', 'baseGas', 'gasPrice'].map(k =>
         html`<span><span class="muted">${k}</span> <span class="mono">0</span></span>`)}</span>
       <span>gasToken</span>${copyable(ZERO, 'Copy gas token address')}
       <span>refundReceiver</span>${copyable(ZERO, 'Copy refund receiver address')}
-      <span>safeTxHash</span>${copyable(r.hash, 'Copy safeTxHash')}
       <span>Domain hash</span>${copyable(domainHash(r.tx), 'Copy domain hash')}
       <span>Message hash</span>${copyable(messageHash(r.tx), 'Copy message hash')}
-      <span>Data</span><span>
-        ${r.tx.data === '0x' ? html`<span class="mono">0x</span>${copyButton('0x', 'Copy data')}` : byteDisclosure(r.tx.data, 'transaction')}
-        ${app ? html`<a class="nowrap" href=${`https://safe.eth.sh/calldata-decoder?calldata=${encodeURIComponent(r.tx.data)}`} target="_blank" rel="noopener noreferrer" title="Decode in ETH.sh">View on ETH.sh ↗</a>` : nothing}
-      </span>
-      ${compact ? nothing /* the card's head lists them */ : html`<span>${mode === 'onchain' ? 'Approved by' : 'Signed by'}</span><span class="signers">${!validSigs(r).length ? '—' : validSigs(r).map(x => html`<span class="signer">${tapAddr(x.owner, b.labels, 'signer')}${r.svc === 'ok' && !x.posted ? html` <span class="warn">not uploaded</span>` : nothing}</span>`)}</span>`}
       ${r.svc === 'none' && needsWork(r) ? html`<span>Add signatures</span><span class="row">
         <textarea class="grow mono small" rows="1" aria-label="Paste signatures" placeholder="Signatures copied from another signer" .value=${live(S.pasted)} @input=${(e: any) => { S.pasted = e.target.value; update() }}></textarea>
         <button @click=${importSigs} ?disabled=${!S.pasted.trim()}>Add</button>
       </span>` : nothing}
       ${r.execHash && !execTx(r) ? html`<span>Execution</span>${txLink(r, r.execHash)}` : nothing}
       ${link ? html`<span>Open in</span><span><a href=${link} target="_blank" rel="noopener">${app && chainOf(r.tx.chainId)?.service ? 'Safe{Wallet}' : 'explorer'}</a></span>` : nothing}
-    </div>`
+    </div>
+    ${evidence(r.tx, !multiple)}`
 
   const footer = multiple ? undefined : html`<div class="transaction-details">
     <div class="row">
@@ -4106,12 +4193,13 @@ function signingRecord(r: Row, b: Batch, own: boolean, compact: boolean) {
     @click=${multiple ? toggle : nothing}>
     <td class="ico-cell">${rowIcon(r, st)}</td>
     <td>${network}</td>
-    <td class="safe-cell">${safe}</td>
+    ${shared ? nothing : html`<td class="safe-cell">${safe}</td>`}
     <td class="nonce-cell" @click=${(e: Event) => e.stopPropagation()}>${nonce}</td>
-    <td class="grow-cell">${state}${multiple ? simulationNote(r) : nothing}</td>
+    <td class="grow-cell">${state}</td>
+    ${multiple ? html`<td class="review-cell small">${reviewStatus(r.tx)}${simulated(r) ? html`<div class="good">Simulation passed</div>` : simulationNote(r)}</td>` : nothing}
     <td class="row-actions">${reread}${multiple ? disclose(!!r.open, `Details for ${chainName(r.tx.chainId)}`, toggle) : nothing}</td>
   </tr>
-  ${multiple && r.open ? html`<tr class="details"><td colspan="6">${details}</td></tr>` : nothing}`
+  ${multiple && r.open ? html`<tr class="details"><td colspan=${shared ? 6 : 7}>${details}</td></tr>` : nothing}`
   return { row, footer }
 }
 

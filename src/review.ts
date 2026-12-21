@@ -1,5 +1,5 @@
 // Display only. Every transaction keeps its original bytes, nonce, hash and independently verified sources.
-import { SENTINEL, type Step, type Tx } from './safe'
+import { allSteps, SENTINEL, type Step, type Tx } from './safe'
 
 /** Only the previous owner in a verified Safe self-call uses this address as a list marker. */
 export function startsOwnerList(s: Step, safe: string) {
@@ -16,12 +16,16 @@ function meaning(s: Step, safe: string): unknown {
     s.allowFailure, s.predictedAddress, s.nestedError, s.nested?.index, s.nested?.calls.map(child => meaning(child, safe))]
 }
 
-export type Review = { list: Step[]; payload: string; key: string; complete: boolean }
+export type Review = { list: Step[]; payload: string; key: string; complete: boolean; unresolved: number; pending: number }
 export function reviewKeys(tx: Tx, list: Step[]): Review {
   const payload = JSON.stringify([tx.operation, tx.to, tx.value, tx.data])
   const key = payload + '\n' + JSON.stringify(list.map(s => meaning(s, tx.safe)), (_, v) => typeof v === 'bigint' ? v.toString() : v)
-  const decoded = (s: Step): boolean => (!!s.from || s.data === '0x') && !s.nestedError && (!s.nested || s.nested.calls.every(decoded))
-  return { list, key, payload, complete: list.every(decoded) }
+  let unresolved = 0, pending = 0
+  for (const s of allSteps(list)) {
+    if (s.look?.state === 'idle' || s.look?.state === 'loading') pending++
+    else if (s.nestedError || !s.from && s.data !== '0x') unresolved++
+  }
+  return { list, key, payload, complete: !unresolved && !pending, unresolved, pending }
 }
 
 /** Raw groups only the exact outer payload, including the MultiSend envelope. Decoded groups must also agree

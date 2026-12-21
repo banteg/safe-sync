@@ -511,7 +511,7 @@ ui('The guide and wallet menu work by keyboard and restore focus on dismissal', 
   expect(await p.js("return document.activeElement.matches('header .account') && !document.querySelector('.menu')")).toBe(true)
 }, 30_000)
 
-async function checkTable(p: Page, signing: boolean) {
+async function checkTable(p: Page, signing: boolean, shared = true) {
   for (const width of [320, 375, 390, 680, 681, 861, 920, 921, 1280]) {
     await resize(p, width)
     const issues = await p.js(`
@@ -527,17 +527,27 @@ async function checkTable(p: Page, signing: boolean) {
       if (rows.length !== 3) issues.push('missing rows')
       const mobile = innerWidth <= 680
       align('.chain-name', 'left')
-      align('.safe-cell .addr .mono', 'left')
+      const common = document.querySelectorAll('.call-sources .tap')
+      if (${shared}) {
+        if (common.length !== 1 || common[0].textContent !== '${sb.team}' || rows.some(row => row.querySelector('.safe-cell'))) issues.push('shared Safe')
+      } else {
+        if (common.length !== 3 || rows.some(row => !row.querySelector('.safe-cell'))) issues.push('distinct Safes')
+        align('.safe-cell .addr .mono', 'left')
+      }
       align('.nonce, .pick-nonce', mobile ? 'right' : 'left')
       align('.disclose', 'right')
-      if (${signing}) align('.count', mobile ? 'right' : 'left')
+      if (${signing}) {
+        align('.count', mobile && !${shared} ? 'right' : 'left')
+        align('.review-cell', mobile && ${shared} ? 'right' : 'left')
+      }
       for (const row of rows) {
+        if (Math.abs(middle(bounds(row, '.chain-name')) - middle(bounds(row, '.nonce, .pick-nonce'))) > 1) issues.push('nonce wrapped')
+        if (row.cells.length !== document.querySelectorAll('.transactions th').length) issues.push('column count mismatch')
+        if (${shared}) continue
         const address = bounds(row, '.safe-cell .addr .mono'), copy = bounds(row, '.safe-cell .copy')
         if (Math.abs(middle(address) - middle(copy)) > 1) issues.push('copy wrapped')
-        if (Math.abs(middle(bounds(row, '.chain-name')) - middle(bounds(row, '.nonce, .pick-nonce'))) > 1) issues.push('nonce wrapped')
         const status = row.querySelector('.grow-cell')?.getBoundingClientRect()
         if (status && copy.right > status.left && copy.bottom > status.top && copy.top < status.bottom) issues.push('status overlaps copy')
-        if (row.cells.length !== document.querySelectorAll('.transactions th').length) issues.push('column count mismatch')
         if (!mobile && copy.right > bounds(row, '.nonce-cell').left) issues.push('copy overlaps nonce')
       }
       if (document.documentElement.scrollWidth > document.documentElement.clientWidth) issues.push('page overflows')
@@ -546,6 +556,26 @@ async function checkTable(p: Page, signing: boolean) {
     expect({ width, issues }).toEqual({ width, issues: [] })
   }
 }
+
+ui('Signing rows keep different Safe addresses and copy controls aligned', async () => {
+  const p = await chrome.page()
+  // Reuse the local Safe's state for each of the three distinct addresses.
+  await p.cdp('Page.addScriptToEvaluateOnNewDocument', { source: `
+    const send = window.fetch
+    window.fetch = (url, init) => {
+      if (!init?.body) return send(url, init)
+      const request = JSON.parse(init.body)
+      if (request.method === 'eth_getCode') request.params[0] = '${sb.team}'
+      else if (request.method === 'eth_call') request.params[0].to = '${sb.team}'
+      return send(url, { ...init, body: JSON.stringify(request) })
+    }` })
+  const txs: Tx[] = SIMPLE_CHAIN_IDS.map((chainId, i) => ({
+    chainId, safe: ACCOUNTS[i + 3].address, nonce: i === 2 ? 1 : 0, to: sb.team, value: '0', data: '0x', operation: 0,
+  }))
+  await p.go(app + '#' + await encodeBatch({ title: '', created: Date.now(), txs, labels: {}, src: null, signing: 'link' }))
+  await p.until("document.querySelectorAll('.transactions .count').length === 3", 'all signature counts', 3500)
+  await checkTable(p, true, false)
+}, 30_000)
 
 ui('Review and signing keep columns aligned, and blocked clipboard access leaves the same link selected', async () => {
   const p = await load()
@@ -563,7 +593,7 @@ ui('Review and signing keep columns aligned, and blocked clipboard access leaves
   const href = await p.js("return document.querySelector('.share-review a').href")
   await click(p, '.transactions .disclose')
   expect(await p.js("return document.querySelector('.transactions .details').innerText")).toMatch(/Passed · Estimated gas [\d,]+/)
-  expect(await p.js("return document.querySelector('.transactions .details td').colSpan")).toBe(5)
+  expect(await p.js("return document.querySelector('.transactions .details td').colSpan")).toBe(4)
   await p.js("scrollTo(0, 0); navigator.clipboard.writeText = async () => { throw new DOMException('blocked') }")
   await p.click('Copy signing link')
   await p.until(`document.activeElement.matches('input[aria-label="Signing link"]')`, 'manual copy')
@@ -573,7 +603,7 @@ ui('Review and signing keep columns aligned, and blocked clipboard access leaves
     return rect.top >= 0 && rect.bottom <= document.querySelector('.footer').getBoundingClientRect().top
   `)).toBe(true)
   await click(p, '.share-review a')
-  await p.until("document.querySelectorAll('.transactions .count').length === 3", 'all signature counts')
+  await p.until("document.querySelectorAll('.transactions .count').length === 3", 'all signature counts', 3500)
   expect(await p.js('return [location.href, scrollY]')).toEqual([href, 0])
   await checkTable(p, true)
 }, 30_000)
@@ -846,8 +876,8 @@ ui('Phone actions stay aligned from connect to copy and a recipient can forward 
     const header = document.querySelector('.batch')
     const jump = header.querySelector('h1 button[aria-controls="calls-heading"]')
     const details = header.querySelector('button[aria-label="Batch details"]')
-    return [header.innerText.trim(), jump?.ariaLabel, details?.ariaExpanded, header.querySelector('.batch-meta').offsetHeight]
-  `)).toEqual(['1 call', '1 call. Review calls', 'false', 0])
+    return [jump.innerText.trim(), jump.ariaLabel, details.ariaExpanded, header.querySelector('.method').innerText.trim(), header.querySelector('.transactions-jump').innerText.trim()]
+  `)).toEqual(['1 call', '1 call. Review calls', 'false', 'Private via URL', 'Transactions'])
   await p.click('Connect wallet')
   await p.until(p.button('Sign transaction'), 'one transaction to sign')
   expect(await phoneFlow(p, ['Sign', 'Copy link'], 'Sign')).toEqual(start)
@@ -934,7 +964,7 @@ ui('Desktop signing keeps one wallet, aligned actions, and one expandable tally 
         }
         const all = selector => [...document.querySelectorAll(selector)]
         if (all('.wallet').length !== 1 || !document.querySelector('${labels[0] === 'Connect' ? '.workflow .connect' : 'header .account .avatar'}')) issues.push('wallet')
-        if (all('.checklist table, .checklist .count, .batch .method').length || all('.signature-counts').length !== 1) issues.push('duplicate summary')
+        if (all('.checklist table, .checklist .count').length || all('.batch .method').length !== 1 || all('.signature-counts').length !== 1) issues.push('duplicate summary')
         const buttons = all('.flow-buttons button')
         if (buttons.map(b => b.innerText).join() !== ${JSON.stringify(labels.join())}) issues.push('wrong actions')
         if (!aligned([...buttons, ...all('.flow-stages .step-n')])) issues.push('step alignment')

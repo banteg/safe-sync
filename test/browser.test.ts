@@ -885,6 +885,18 @@ test.skipIf(!enabled)('a cold three-chain signing link shares identical owner ca
   await p.click(`Details for Chain ${THREE}`)
   expect(await p.js("return [...document.querySelectorAll('tr.details')].map(d => d.querySelector('.abi-origin .contract-ref').getAttribute('aria-description'))"))
     .toEqual([A4.address, singleton130, singleton130])
+  expect(await p.js(`return [
+    document.querySelectorAll('.fn').length, document.querySelectorAll('.checklist .origin').length,
+    !!document.querySelector('.checklist .steps, .checklist .transaction-data, .checklist .safe-cell'),
+    [...document.querySelectorAll('tr.details')].map(d => d.querySelector('.kv').innerText),
+  ]`)).toEqual([4, 3, false, txs.map(tx => expect.stringContaining(safeTxHash(tx)))])
+  await checkNoOverflow(p)
+  const beforeJump = await here(p)
+  await p.click('View raw')
+  await p.until("document.activeElement.matches('.change') && document.activeElement.querySelector('.raw-payload')", 'the exact shared payload')
+  await p.click('View calls')
+  await p.until("document.activeElement.matches('.change') && document.activeElement.querySelectorAll('.fn').length === 4", 'the shared call list')
+  expect(await here(p)).toBe(beforeJump)
   await p.click('Source for Safe')
   await p.until("document.querySelector('.origin pre')?.textContent === 'contract Safe {}'", 'the other verified implementation')
   expect(askedFor(asked.at(-1)!)).toBe(`${ONE} ${A4.address} sources`)
@@ -921,6 +933,8 @@ test.skipIf(!enabled)('identical bytes with different argument meanings or missi
   expect(groups[2].text).toContain('Unknown call')
   await p.click('Raw')
   expect(await p.js("return [...document.querySelectorAll('.raw-payload .wrap')].map(el => el.textContent)")).toEqual([txs[0].data])
+  expect(await p.js("return document.querySelector('.transactions tbody tr:last-child .review-cell').innerText")).toContain('unverified')
+  expect(await p.js("return document.querySelector('.change').innerText")).toContain('Unverified calls')
   await leave(p)
 }, 30_000)
 
@@ -1006,7 +1020,14 @@ test.skipIf(!enabled)('owner calls use the common verified ABI review and group 
   expect(await p.js("return !!document.querySelector('tr.details, .transaction-toggle')")).toBe(false)
   await p.js("document.querySelector('button[aria-label^=\"Details for\"]').click()")
   const detail = await p.js("return document.querySelector('tr.details').innerText")
-  for (const value of ['swapOwner', 'prevOwner', A0.address, A1.address, EXECUTOR.address, implementation.slice(0, 6), 'Source']) expect(detail).toContain(value)
+  for (const value of [safeTxHash(txs[0]), 'View calls', 'View raw', implementation.slice(0, 6), 'Source']) expect(detail).toContain(value)
+  expect(detail).not.toContain('swapOwner')
+  await p.click('View calls')
+  await p.until("document.activeElement.matches('.change')", 'the corresponding call group')
+  expect(await p.js("return document.activeElement.innerText")).toContain('nonce 0')
+  await p.js("document.activeElement.querySelector('.verified').click()")
+  const callDetails = await p.js("return document.querySelector('.call-verification').innerText")
+  for (const value of ['swapOwner(address,address,address)', 'prevOwner', A0.address, A1.address, EXECUTOR.address]) expect(callDetails).toContain(value)
   // A proxy shows both addresses, but only the implementation supplied the ABI and source.
   expect(requests).toHaveLength(5)
   await p.click('Source for Safe')
@@ -1086,14 +1107,16 @@ test.skipIf(!enabled)('review labels a checked MultiSendCallOnly and only explai
     document.querySelectorAll('.owner-start').length, document.querySelectorAll('.fn').length,
     !!document.querySelector('#transaction-fields .steps, .checklist .disclose'),
     document.querySelector('#transaction-fields .kv').innerText.includes('MultiSendCallOnly'),
-    document.querySelector('#transaction-fields .transaction-data .unknown-bytes').textContent,
-  ]`)).toEqual([2, 4, false, true, tx.data])
+    !!document.querySelector('#transaction-fields .view-raw'),
+  ]`)).toEqual([2, 4, false, true, true])
   expect(await p.js("return document.querySelector('#transaction-fields').innerText")).not.toContain(tx.data)
   await p.click('Copy data')
   expect(await p.copied()).toBe(tx.data)
-  await p.js("document.querySelector('.transaction-data .bytes-toggle').click()")
-  expect(await p.js("return document.querySelector('#transaction-fields').innerText")).toContain(tx.data)
+  await p.click('View raw')
+  await p.until("document.activeElement.querySelector('.raw-payload')", 'the transaction payload')
+  expect(await p.js("return document.activeElement.innerText")).toContain(tx.data)
   await checkNoOverflow(p)
+  await p.click('View calls')
   await p.js('window.wrongRuntime = true')
   await refreshRow(p, ONE)
   await p.until(`!!document.querySelector('.checklist .bad') && !!document.querySelector('.delegate') && !!document.querySelector('#transaction-fields .kv')`, 'the failed recheck')
@@ -1448,8 +1471,7 @@ test.skipIf(!enabled)("before any wallet: calls decoded by their contracts' veri
   await expectNoReviewWideLookupUi(p)
   expect(await p.js(`return !!${p.button('Try again')}`)).toBe(false)
 
-  // A Safe's details: every value in full, where the ABI came from and how Sourcify matched it, and the source on request.
-  // A call not decoded keeps its bytes in full there, and why: here, the lookup that failed.
+  // A Safe's details keep the evidence and link to the exact calls and bytes.
   const details = async (chain: string) => {
     await p.js(`document.querySelector('button[aria-label="Details for ${chain}"]').click()`)
     await p.until(`document.querySelector('tr.details .kv')`, 'the details')
@@ -1457,7 +1479,11 @@ test.skipIf(!enabled)("before any wallet: calls decoded by their contracts' veri
   }
   let kv = await details('Base')
   expect(kv).toContain('Sourcify: Unreachable')
-  expect(kv).toContain(configure(5n))
+  expect(kv).not.toContain(configure(5n))
+  await p.click('View raw')
+  await p.until("document.activeElement.querySelector('.raw-payload')", 'the failed call in Raw')
+  expect(await p.js('return document.activeElement.innerText')).toContain(configure(5n))
+  await p.click('View calls')
   await p.js(`document.querySelector('button[aria-label="Details for Base"]').click()`)
 
   offline = false
@@ -1474,7 +1500,8 @@ test.skipIf(!enabled)("before any wallet: calls decoded by their contracts' veri
   expect(asked).toHaveLength(8)
 
   kv = await details('OP Mainnet')
-  expect(kv).toContain(`rebalance on ${PROXY} amounts uint256[] [1, ${big}] to address ${SAFE}`)
+  await p.click('Verified ABI for rebalance, call 1')
+  expect(await p.js("return document.querySelector('.call-verification').innerText.replace(/\\s+/g, ' ')")).toContain(`amounts uint256[] [1, ${big}] to address ${SAFE}`)
   expect(kv).toContain(`Proxy ReserveProxy ${short(PROXY)} Match (metadata differs)`)
   expect(kv).toMatch(/Resolved \d\d:\d\d UTC/)
   expect(kv).toContain(`Implementation ReserveV2 ${short(IMPL)} Sourcify · Exact match`)
@@ -1483,7 +1510,8 @@ test.skipIf(!enabled)("before any wallet: calls decoded by their contracts' veri
   kv = await details('Arbitrum One')
   expect(kv).toContain('Not verified on Sourcify for this chain')
   kv = await details('Ethereum Mainnet')
-  expect(kv).toContain(`configureReserve on ${VAULT} reserve address ${VAULT}`)
+  await p.click('Verified ABI for configureReserve, call 1')
+  expect(await p.js("return document.querySelector('.call-verification').innerText.replace(/\\s+/g, ' ')")).toContain(`reserve address ${VAULT}`)
   expect(kv).toContain('ReserveVault Sourcify · Exact match')
   expect(asked.filter(a => a.url.searchParams.get('fields') === 'sources')).toEqual([])
   await p.click('Source for ReserveVault')
@@ -2220,7 +2248,7 @@ test.skipIf(!enabled)('nested review opens in order, folds to a warning count, a
   await page.click('Decoded')
   await page.click('Transaction details')
   expect(await page.js("return document.querySelectorAll('.review-calls .fn').length")).toBe(4)
-  expect(await page.js("return document.querySelector('#transaction-fields .transaction-data .unknown-bytes').textContent")).toBe(data)
+  expect(await page.js("return !!document.querySelector('#transaction-fields .view-raw')")).toBe(true)
   expect(await page.js("return !!document.querySelector('.steps, .origin')")).toBe(false)
   // Each check belongs to a single call, even through two wrappers at the same address.
   for (const [name, bytes] of [['multicall, call 1', data], ['multicall, call 1.1', wrap([controller, unknown])],
@@ -2296,12 +2324,12 @@ test.skipIf(!enabled)('nested lookups honor private consent, retry the child tar
   await leave(p)
 }, 45_000)
 
-test.skipIf(!enabled)('a signing link puts the workflow and signature status before all expanded calls, with full bytes on request', async () => {
+test.skipIf(!enabled)('a signing link puts all expanded calls before transactions with focus-safe jumps and full bytes on request', async () => {
   const VAULT = getAddress(`0x${'c0de'.repeat(10)}`), configure = (limit: bigint) => encodeFunctionData({ abi: parseAbi(['function configureReserve(address reserve, uint256 limit)']), args: [VAULT, limit] })
   const calls = Array.from({ length: 12 }, (_, i) => ({ to: VAULT, value: 0n, data: configure(BigInt(i)) }))
   const tx: Tx = { ...(await noop(ONE)), to: '0x40A2aCCbd92BCA938b02010E17A5b8929b49130D', data: packMultiSend(calls), operation: 1 }
   const p = await chrome.page()
-  await fakeSourcify(p, (chainId, address) => ({ body: { chainId: String(chainId), address, match: 'exact_match', runtimeMatch: 'exact_match', abi: parseAbi(['function configureReserve(address reserve, uint256 limit)']), compilation: { name: 'ReserveVault' } } }))
+  await fakeSourcify(p, (chainId, address) => address.toLowerCase() !== VAULT.toLowerCase() ? { status: 404 } : ({ body: { chainId: String(chainId), address, match: 'exact_match', runtimeMatch: 'exact_match', abi: parseAbi(['function configureReserve(address reserve, uint256 limit)']), compilation: { name: 'ReserveVault' } } }))
   await p.go(`${app}#${await encodeBatch({ title: 'Reserves', created: Date.now(), txs: [tx], labels: {}, src: null, signing: 'link' })}`)
   const rows = `[...document.querySelectorAll('.calls > li')].map(li => li.innerText.replace(/\\s+/g, ' '))`
   await p.until(`document.querySelectorAll('.calls .verified').length === 12`, 'all twelve calls, decoded')
@@ -2318,7 +2346,7 @@ test.skipIf(!enabled)('a signing link puts the workflow and signature status bef
     await p.cdp('Emulation.setDeviceMetricsOverride', { width, height: 800, deviceScaleFactor: 1, mobile: false })
     const ordered = await p.js(`
       await document.fonts.ready
-      const panels = ['.batch', '.sticky', '.checklist', '.review-calls'].map(s => document.querySelector('main > ' + s))
+      const panels = ['.batch', '.sticky', '.review-calls', '.checklist'].map(s => document.querySelector('main > ' + s))
       return panels.every((el, i) => el && (!i || (panels[i - 1].nextElementSibling === el &&
         panels[i - 1].getBoundingClientRect().bottom <= el.getBoundingClientRect().top))) &&
         panels[1].getBoundingClientRect().bottom <= innerHeight && document.documentElement.scrollWidth === document.documentElement.clientWidth
@@ -2339,6 +2367,12 @@ test.skipIf(!enabled)('a signing link puts the workflow and signature status bef
       })`)
     expect({ width, aligned }).toEqual({ width, aligned: true })
   }
+  await p.click('Transactions')
+  await p.until("document.activeElement.id === 'transactions-heading' && document.activeElement.getBoundingClientRect().top < innerHeight && scrollY + innerHeight >= document.documentElement.scrollHeight - 1", 'visible transactions after the long review')
+  await p.click('Transaction details')
+  await p.click('View calls')
+  await p.until("document.activeElement.matches('.change') && document.activeElement.getBoundingClientRect().top < innerHeight && document.activeElement.getBoundingClientRect().top >= document.querySelector('.sticky').getBoundingClientRect().bottom", 'the correct call list above the sticky action', 2500)
+  expect(await here(p)).toBe(url)
   expect(await p.js(`
     const raw = document.querySelector('.review-calls .seg:last-child')
     raw.focus({ preventScroll: true }); raw.scrollIntoView({ block: 'start' })
@@ -2371,6 +2405,13 @@ test.skipIf(!enabled)('a signing link puts the workflow and signature status bef
   expect(await p.js("return [document.querySelector('.copy-status').textContent, !!document.querySelector('.tip.on'), document.querySelector('.calls .tap.ok').textContent]")).toEqual(['Copied!', false, VAULT])
   await p.until("!document.querySelector('.calls .tap.ok')", 'copy feedback to clear')
   expect(await p.js("return !!document.querySelector('.review-calls .tap[data-tip], .tip.on')")).toBe(false)
+  const extra = { ...tx, data: packMultiSend([...calls, { to: A4.address, value: 0n, data: '0xcafefe00' }]) }
+  await p.go(`${app}#${await encodeBatch({ title: '', created: Date.now(), txs: [extra], labels: {}, src: null, signing: 'link' })}`)
+  await p.until("document.querySelector('.calls .undecoded') && document.querySelectorAll('.calls .verified').length === 12", 'one unresolved call at the end')
+  await p.click('Show fewer')
+  expect(await p.js("return document.querySelector('.change .warn').textContent")).toBe('1 unverified in hidden calls')
+  await p.click('Show 8 more calls')
+  expect(await p.js("return document.querySelector('.calls .undecoded').closest('li').textContent")).toContain('0xcafefe00')
 }, 60_000)
 
 /** Watch the sandbox's own requests. Its local test wallet signs via eth_signTypedData_v4 on the local chain. */
