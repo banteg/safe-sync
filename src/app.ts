@@ -63,10 +63,10 @@ type DelegationLookup = { data?: svc.Delegation[]; promise: Promise<void> }
 type Gas = { low?: boolean; gas?: bigint; need?: bigint; have?: bigint }
 /** One owner in the target: `from` is who it started as (none for an added owner), `to` who it becomes (null: removed). */
 type OwnerRow = { from?: string; to: string | null; at?: number } // at: when it was replaced, so replacements keep that order
-type Draft = {
+// Copied once from a Safe, then edited independently of discovery and chain selection.
+type PickTarget = { owners: OwnerRow[]; threshold: number | null; startedFrom: string; manualReference?: boolean }
+type Draft = PickTarget & {
   safes: string[]; mode: 'owners' | 'replicate' // safes: one address per field, first is the main Safe
-  // The target, copied once from a Safe and then only edited: never recomputed from what the chains hold now.
-  owners: OwnerRow[]; threshold: number | null; startedFrom: string // startedFrom: "chainId:safe"
   excluded: string[] // "chainId:safe" of chains left out
   requested?: Target[] // An imported draft specifies its chains. Never broaden discovery or silently skip a missing Safe.
   source: string
@@ -77,7 +77,6 @@ type Draft = {
   // (a Safe{Wallet} link is looked up in the Safe service, which a link or on-chain batch never asks).
   loaded?: { source: string; lines: string; note: string }
 }
-type PickTarget = { owners: OwnerRow[]; threshold: number | null; startedFrom: string }
 type Pick = Found & { selected: boolean }
 type Appearance = 'system' | 'light' | 'dark'
 type Endpoint = 'rpc' | 'service'
@@ -399,19 +398,20 @@ async function lookup(a: Address, grouped = false) {
   else { startTarget(); edited() }
 }
 
-/** The first time Safes are found, their owners become the editable target (the list most of them share). */
+/** The first time Safes are found, their most common owner set becomes the editable target. */
 function startTarget() {
   if (S.d.owners.length || S.looking.size) return
   const base = baseOwners()
   if (!base.from) return
-  setReference(base.from)
+  setReference(base.from, false)
 }
 
-function setReference(f: Pick) {
+function setReference(f: Pick, manual: boolean) {
   if (!f.state) return
   S.d.owners = f.state.owners.map(o => ({ from: o, to: o }))
   S.d.threshold = f.state.threshold
   S.d.startedFrom = keyOf(f)
+  S.d.manualReference = manual
 }
 
 function selectChains(list: Pick[], on: boolean) {
@@ -492,12 +492,13 @@ function draftScope() {
   return [...requested, ...selected().filter(f => !requested.some(t => keyOf(t) === keyOf(f)))]
 }
 
-/** The owner list most of the selected Safes share, in the order of the first one that has it. */
+/** Compare sets regardless of owner order, then thresholds within the winning set. */
 function baseOwners() {
   const sel = selected(), keys = sel.map(f => f.state!.owners.map(a => a.toLowerCase()).sort().join())
   const top = mostCommon(keys), matches = sel.filter((_, i) => keys[i] === top)
   const threshold = mostCommon(matches.map(f => f.state!.threshold))
-  return { from: matches.find(f => f.state!.threshold === threshold) }
+  const same = matches.filter(f => f.state!.threshold === threshold)
+  return { from: same[0], total: sel.length, owners: matches.length, both: same.length }
 }
 
 /** The owner list every Safe should end up with, straight from the stored target. */
@@ -2786,6 +2787,17 @@ function differences(f: Pick, reference?: Pick) {
   return { extra, missing, threshold, reason }
 }
 
+function referenceReason(reference?: Pick) {
+  if (!reference || S.looking.size || S.d.manualReference) return ''
+  const { from, total, owners, both } = baseOwners()
+  if (reference !== from) return 'The draft keeps its original reference when the selection changes.'
+  if (total < 2) return ''
+  const name = networkName(reference.chainId)
+  if (both === total) return `All ${total} Safes match. ${name} is listed first.`
+  const threshold = both === owners ? '' : ` (${both} of ${owners})`
+  return `${name} is the first match for the most common owner set (${owners} of ${total} Safes) and its most common threshold${threshold}.`
+}
+
 function pickedChains(ok: Pick[], reference?: Pick) {
   const items = ok.map(f => ({ f, diff: differences(f, reference) }))
   const diffCount = items.filter(x => x.diff).length, n = ok.filter(f => f.selected).length
@@ -2856,7 +2868,7 @@ function canContinue() {
 const addressText = (value?: string) => value && isAddress(value) ? html`<span aria-hidden="true" class="mono readout">${value.slice(0, 21)}<wbr>${value.slice(21)}</span>` : nothing
 
 function safesBody() {
-  const reference = S.found.find(f => keyOf(f) === S.d.startedFrom && f.state) ?? baseOwners().from
+  const reference = S.found.find(f => keyOf(f) === S.d.startedFrom && f.state) ?? (S.looking.size ? undefined : baseOwners().from)
   const seen = new Set<Address>(), found = new Map<Address, Pick[]>()
   for (const f of S.found) {
     if (!found.has(f.safe)) found.set(f.safe, [])
@@ -2892,19 +2904,21 @@ function safesBody() {
       ${!repeat && bad.length ? S.d.requested?.some(t => t.safe === a) ? bad.map(targetError) : unavailableChains(bad) : nothing}
     </div>`
   }
-  return S.d.safes.map(block)
+  const reason = reference && S.found.some(f => differences(f, reference)) && referenceReason(reference)
+  return html`${S.d.safes.map(block)}${reason ? html`<p class="reference-reason small muted">${reason}</p>` : nothing}`
 }
 
 function ownersEditor() {
   const t = targetOwners(), references = S.found.filter(f => f.state), current = references.find(f => keyOf(f) === S.d.startedFrom)
+  const reason = referenceReason(current)
   const { rows, threshold } = ownerIssues(t)
   const changed = () => { S.previousTarget = null; S.errors = []; edited() }
   const changeReference = (e: Event) => {
     const f = references.find(f => keyOf(f) === (e.target as HTMLSelectElement).value)
-    if (!f) return
-    const { owners, threshold, startedFrom } = S.d
-    S.previousTarget = { owners, threshold, startedFrom }
-    S.errors = []; S.ownerCheck = false; setReference(f); edited()
+    if (!f || f === current) return
+    const { owners, threshold, startedFrom, manualReference } = S.d
+    S.previousTarget = { owners, threshold, startedFrom, manualReference }
+    S.errors = []; S.ownerCheck = false; setReference(f, true); edited()
   }
   const undo = (r: OwnerRow, i: number) => {
     if (r.from) Object.assign(r, { to: r.from, at: undefined })
@@ -2951,7 +2965,7 @@ function ownersEditor() {
   return html`
     <div class="reference">
       <div>
-        <div class="field-name">Reference Safe${info('Copies the owners and threshold from this Safe. Your edited setup applies to all selected Safes.')}</div>
+        <div class="field-name">Reference Safe${info('Copies the owners and threshold into your draft. The default uses the most common owner set, then its most common threshold. Ties go to the first listed Safe.')}</div>
         <span class="select field reference-select">
           <span class="reference-choice" aria-hidden="true">${current ? html`
             ${logo(current.chainId)}
@@ -2961,7 +2975,7 @@ function ownersEditor() {
             </span>
             <span class="small muted nowrap">${current.state!.threshold} of ${current.state!.owners.length}</span>`
           : S.looking.size ? 'Loading reference…' : S.d.startedFrom ? 'Saved reference (unavailable)' : 'Choose a Safe'}</span>
-          <select aria-label="Reference Safe" ?disabled=${!references.length} @change=${changeReference}>
+          <select aria-label="Reference Safe" aria-describedby=${reason ? 'reference-reason' : nothing} ?disabled=${!references.length} @change=${changeReference}>
             ${!current ? html`<option value=${S.d.startedFrom} selected disabled>${S.looking.size ? 'Loading reference…' : S.d.startedFrom ? 'Saved reference (unavailable)' : 'Choose a Safe'}</option>` : nothing}
             ${references.map(f => html`<option value=${keyOf(f)} .selected=${keyOf(f) === S.d.startedFrom}>${networkName(f.chainId)} · ${short(f.safe)} · ${fmt([f.state!.threshold, f.state!.owners.length])}${f.selected ? '' : ' (excluded)'}</option>`)}
           </select>${icon('down')}
@@ -2975,6 +2989,7 @@ function ownersEditor() {
         </select>${icon('down')}</span>
       </label>
     </div>
+    ${reason ? html`<p id="reference-reason" class="reference-reason small muted">${reason}</p>` : nothing}
     ${threshold ? html`<div role="status" id="threshold-error" class="small bad threshold-error">${threshold}</div>` : nothing}
     ${S.previousTarget ? html`<div class="undo-reference row small" role="status"><span class="grow">Owners and threshold updated</span>
       <button class="ghost text-btn" @click=${() => { Object.assign(S.d, S.previousTarget); changed(); focusAfterRender('[aria-label="Reference Safe"]') }}>${icon('undo')}Undo</button></div>` : nothing}

@@ -145,7 +145,7 @@ span.choice-label, .field-name { display: inline-flex; align-items: center; font
 .reference-choice .logo { width: 18px; height: 18px; }
 .reference-choice .grow { display: flex; gap: 1px 12px; align-items: baseline; flex-wrap: wrap; }
 .reference-choice .mono { font-size: 12.5px; font-weight: 400; }
-.threshold-error, .undo-reference { margin-top: -5px; }
+.reference-reason, .threshold-error, .undo-reference { margin-top: -5px; }
 .undo-reference { padding: 3px 9px 3px 14px; background: var(--active); color: var(--accent); border-radius: var(--control); }
 .total { margin-left: 4px; font: 500 12.5px/1.4 var(--mono); color: var(--muted); }
 .roster { display: grid; gap: 6px; }

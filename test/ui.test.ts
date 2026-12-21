@@ -1,6 +1,6 @@
 // Layout, focus and recovery in the built page. A real Safe on three isolated local chains, no remote services.
 import { afterAll, beforeAll, expect, test } from 'bun:test'
-import { createWalletClient, http, publicActions, toFunctionSelector } from 'viem'
+import { createWalletClient, encodeAbiParameters, http, publicActions, toFunctionSelector } from 'viem'
 import { build } from '../scripts/build'
 import { decodeBatch, encodeBatch, execData, normalizeSig, parseActions, prepareTarget, safeTxHash, short, walletTypedData, type Tx } from '../src/safe'
 import * as service from '../src/service'
@@ -213,6 +213,51 @@ ui('Discovery distinguishes a threshold-only change, supports bulk selection and
   expect(await p.text()).toContain('Already in the owner list.')
   await keys(p, 'Escape', 27)
   expect(await p.js('return document.activeElement.dataset.swap')).toBe('0')
+}, 30_000)
+
+ui('The reference compares owner sets before thresholds, breaks ties in display order and respects an override', async () => {
+  const p = await load()
+  const [first, second, third] = SIMPLE_CHAIN_IDS
+  // The first two chains share a threshold. Only the last two share the same owners, in opposite order.
+  const owners = [[0, 2], [0, 1], [1, 0]].map(row => encodeAbiParameters([{ type: 'address[]' }], [row.map(i => ACCOUNTS[i].address)]))
+  await p.cdp('Page.addScriptToEvaluateOnNewDocument', { source: `
+    const send = window.fetch
+    window.fetch = (url, init) => {
+      const req = init?.body && JSON.parse(init.body)
+      if (req?.method === 'eth_call' && req.params[0].data === '${toFunctionSelector('getOwners()')}') {
+        const i = ${JSON.stringify(SIMPLE_CHAIN_IDS.map(id => sb.rpc[id]))}.findIndex(rpc => String(url).startsWith(rpc))
+        return Promise.resolve(Response.json({ jsonrpc: '2.0', id: req.id, result: ${JSON.stringify(owners)}[i] }))
+      }
+      return send(url, init)
+    }` })
+  const discover = async (excluded: number[]) => {
+    const draft = { safes: [sb.team], signing: 'service', excluded: excluded.map(id => `${id}:${sb.team}`) }
+    await p.js(`localStorage.setItem('safesync:draft', JSON.stringify(${JSON.stringify(draft)}))`)
+    await p.go(app)
+    await p.until(p.button(`Continue with ${3 - excluded.length} Safes`), 'fresh discovery')
+  }
+  const saved = () => p.js("return JSON.parse(localStorage.getItem('safesync:draft'))")
+  const reason = () => p.js("return document.querySelector('.reference-reason')?.textContent")
+  await discover([third])
+  expect((await saved()).startedFrom).toBe(`${first}:${sb.team}`) // tied owner sets
+  await discover([])
+  expect((await saved()).startedFrom).toBe(`${second}:${sb.team}`) // tied thresholds within the common set
+  const explanation = await reason()
+  expect(explanation).toContain(`Chain ${second} is the first match`)
+  expect(explanation).toContain('most common owner set (2 of 3 Safes)')
+  expect(explanation).toContain('threshold (1 of 2)')
+  await click(p, '.network:nth-child(2)')
+  expect((await saved()).startedFrom).toBe(`${second}:${sb.team}`)
+  expect(await reason()).toContain('keeps its original reference')
+  await click(p, '.network:nth-child(2)')
+  await p.click('Continue with 3 Safes')
+  expect(await reason()).toBe(explanation)
+  await p.js("const select = document.querySelector('.reference-select select'); select.selectedIndex = 2; select.dispatchEvent(new Event('change'))")
+  expect(await reason()).toBeUndefined()
+  await p.click('← Back')
+  await p.until("document.querySelector('.comparison')", 'comparison with the chosen Safe')
+  expect((await saved()).startedFrom).toBe(`${third}:${sb.team}`)
+  expect(await reason()).toBeUndefined()
 }, 30_000)
 
 ui('discovery saves the group together and picks the first entered Safe on a tie, even if it finishes last', async () => {
