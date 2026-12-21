@@ -868,6 +868,9 @@ test.skipIf(!enabled)('a cold three-chain signing link shares identical owner ca
   expect(await p.js("return [...document.querySelectorAll('.change .call .fn')].map(f => f.textContent)")).toEqual(names)
   expect(await p.js("return document.querySelector('.change .verified').dataset.tip")).toContain('all 3 transactions')
   expect(await p.js("return document.querySelector('.review-jump').innerText")).toBe('4 calls on 3 Safes')
+  expect(await p.js("return [...document.querySelectorAll('.transactions th')].map(th => th.textContent.trim())"))
+    .toEqual(['Status', 'Network', 'Nonce', 'Signatures', 'Actions'])
+  expect(await p.js("return document.querySelector('.transactions').innerText")).not.toContain('ABI verified')
   expect(await p.js(`return [
     [...document.querySelectorAll('.owner-swap')].map(el => [...el.querySelectorAll('.tap')].map(a => a.textContent)),
     document.querySelector('.owner-values:has(.threshold) .tap').textContent,
@@ -1025,7 +1028,7 @@ test.skipIf(!enabled)('identical bytes with different argument meanings or missi
   expect(groups[2].text).toContain('Unknown call')
   await p.click('Raw')
   expect(await p.js("return [...document.querySelectorAll('.raw-payload .wrap')].map(el => el.textContent)")).toEqual([txs[0].data])
-  expect(await p.js("return document.querySelector('.transactions tbody tr:last-child .review-cell').innerText")).toContain('unverified')
+  expect(await p.js("return document.querySelector('.transactions tbody tr:last-child .grow-cell').innerText")).toContain('unverified')
   expect(await p.js("return document.querySelector('.change').innerText")).toContain('Unverified calls')
   await leave(p)
 }, 30_000)
@@ -1948,7 +1951,7 @@ test.skipIf(!enabled)('equal participants: each address bar holds every signatur
     const action = n === 2 ? 'Sign 2' : 'Sign 1 of 2'
     await p.until(p.button(action), 'the eligible signing scope')
     expect(await p.js("return !!document.querySelector('.batch-meta, .status-jump, .transactions-jump')")).toBe(false)
-    if (n === 1) expect(await p.js("return document.querySelector('.transactions .review-cell').innerText")).toContain('Not an owner')
+    if (n === 1) expect(await p.js("return document.querySelector('.transactions .grow-cell').innerText")).toContain('Not an owner')
     await p.click(action)
     await p.confirmRpc('Sign')
     await p.until(`document.querySelector('.flow-stages li:nth-child(2).done') && /You signed ${n} of 2/.test(document.body.innerText) && location.href !== ${JSON.stringify(before)}`, 'signed, in the address bar')
@@ -2770,7 +2773,10 @@ test.skipIf(!enabled)('multichain simulation distinguishes reverts from queued n
   await p.until("document.querySelector('.sticky .errors') && !document.querySelector('.simulate .spin')", 'a predicted revert')
   expect(await p.js("return document.querySelector('.sticky .errors').innerText")).toContain('Would revert · GS202')
   expect(await p.js("return document.querySelector('.simulate').textContent.trim()")).toBe('1/3 passed')
-  expect(await p.text()).toContain('Pending earlier transactions')
+  expect(await p.js(`return [...document.querySelectorAll('.transactions .grow-cell')].map(td =>
+    [...td.querySelectorAll('div')].map(n => n.textContent.trim()).filter(t => /revert|Pending/.test(t)))`))
+    .toEqual([[], ['Would revert · GS202'], ['Pending earlier transactions']])
+  expect(await p.js("return !!document.querySelector('.transactions .details, .review-cell, .review-col')")).toBe(false)
   expect(seen.filter(r => r.url.startsWith(sb.rpc[THREE]) && r.body.includes(txs[2].data.slice(2)))).toHaveLength(1)
   await connect(p, A0)
   await p.click('Sign 3')
@@ -2804,6 +2810,19 @@ test.skipIf(!enabled)('a tiny gas balance stays visible on a custom chain and bl
   expect(requests.some(r => r.method === 'eth_sendTransaction')).toBe(false)
   await checkNoOverflow(p)
   await leave(p)
+}, 30_000)
+
+test.skipIf(!enabled)('a viewer sees one non-owner notice for the entire batch in each signing mode', async () => {
+  const txs = await Promise.all(SIMPLE_CHAIN_IDS.map(id => noop(id)))
+  for (const signing of ['link', 'onchain', undefined] as const) {
+    const p = await chrome.page()
+    await p.go(app + '#' + await encodeBatch({ ...signingFixture(txs[0]), txs, signing }))
+    await connect(p, EXECUTOR)
+    await p.until("document.querySelector('.viewer, .sticky')?.innerText.includes('Not an owner')", 'batch viewer status')
+    expect((await p.text()).match(/Not an owner/g)).toHaveLength(1)
+    expect(await p.js("return document.querySelectorAll('.transactions .count').length")).toBe(3)
+    await leave(p)
+  }
 }, 30_000)
 
 test.skipIf(!enabled)('a non-owner can forward the original link and changing accounts restores the right step', async () => {

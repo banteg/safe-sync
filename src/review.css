@@ -280,8 +280,6 @@ button.verified:hover:enabled, button.verified[aria-expanded=true] { color: var(
 .proof { display: grid; gap: 2px; grid-template-columns: minmax(0, 1fr); }
 .network-link { color: inherit; text-decoration: none; }
 .network-link:hover { color: var(--accent); text-decoration: underline; }
-.review-cell .icon { width: 14px; height: 14px; }
-.review-cell { overflow-wrap: anywhere; }
 
 /* Network, Safe, nonce, status and row actions. Keep long hashes from sizing the table. */
 table.transactions { table-layout: fixed; }
@@ -303,9 +301,6 @@ table.transactions { table-layout: fixed; }
   .transactions.shared-safe th:nth-child(2) { width: 28%; }
   .transactions.shared-safe th.nonce-col { width: 16%; }
   .transactions.shared-safe th:nth-child(4):not(:last-child) { width: auto; }
-  .transactions.has-review:not(.shared-safe) th.nonce-col { width: 10%; }
-  .transactions.has-review:not(.shared-safe) th:nth-child(3) { width: 21%; }
-  .transactions.has-review th.review-col { width: 21%; }
   .nonce-cell .nonce-prefix, .transactions:not(:has(.ico)) .ico-cell { display: none; }
   .transactions:not(:has(.ico)) tr:not(.details) > :nth-child(2) { padding-left: 4px; }
 }
@@ -486,7 +481,7 @@ a.count:hover { color: var(--accent); background: var(--active); }
   .transactions tr .row-actions { grid-area: actions; }
   .transactions tr .row-actions:empty { display: none; }
   .transactions tr .chain-name { gap: 6px; }
-  .transactions tr .grow-cell:has(.count):not(:has(div)) {
+  .transactions tr .grow-cell:has(.count) {
     display: flex; flex-flow: row-reverse wrap; align-items: center; gap: 5px;
   }
   .transactions tr .grow-cell .aside, .transactions tr .grow-cell button.exec { margin: 0; }
@@ -494,16 +489,7 @@ a.count:hover { color: var(--accent); background: var(--active); }
     grid-template-areas: 'status chain nonce actions' '. meta meta meta' '. state state state';
   }
   .transactions tr td.grow-cell:has(.queue, .tx-link, .bad, div) { grid-area: state; max-width: 100%; justify-self: stretch; text-align: left; }
-  .transactions.has-review tr:not(.details) {
-    grid-template-areas: 'status chain nonce actions' '. meta meta meta' '. state state state' '. review review review';
-  }
-  .transactions.has-review.shared-safe tr:not(.details) {
-    grid-template-areas: 'status chain nonce actions' '. state review review';
-  }
-  .transactions.shared-safe tr:not(.details) td.grow-cell { justify-self: start; text-align: left; max-width: 100%; }
-  .transactions.has-review.shared-safe tr:not(.details) td.grow-cell { grid-area: state; flex-direction: row; }
-  .transactions .review-cell { grid-area: review; }
-  .transactions.shared-safe .review-cell { text-align: right; }
+  .transactions.shared-safe tr:not(.details) td.grow-cell { justify-self: start; text-align: left; max-width: 100%; flex-direction: row; }
   .transactions .details td { padding: 14px 10px; }
   .kv { gap: 5px 10px; }
   .change { padding: 8px; }

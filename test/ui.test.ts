@@ -538,7 +538,8 @@ async function checkTable(p: Page, signing: boolean, shared = true) {
       align('.disclose', 'right')
       if (${signing}) {
         align('.count', mobile && !${shared} ? 'right' : 'left')
-        align('.review-cell', mobile && ${shared} ? 'right' : 'left')
+        if (document.querySelector('.review-cell, .review-col, .has-review') ||
+            rows.some(row => row.cells.length !== (${shared} ? 5 : 6))) issues.push('extra signing column')
       }
       for (const row of rows) {
         if (Math.abs(middle(bounds(row, '.chain-name')) - middle(bounds(row, '.nonce, .pick-nonce'))) > 1) issues.push('nonce wrapped')
@@ -578,6 +579,14 @@ ui('Signing rows keep different Safe addresses and copy controls aligned', async
     [el.querySelector('.tap').textContent, el.nextElementSibling.querySelector('.chip').dataset.tip])`))
     .toEqual(txs.map(t => [t.safe, `Chain ${t.chainId}`]))
   await checkTable(p, true, false)
+  txs[1].data = '0x12'
+  await p.go(app + '#' + await encodeBatch({ title: '', created: Date.now(), txs, labels: {}, src: null, signing: 'link' }))
+  await p.until("document.querySelector('.transactions .grow-cell .warn') && document.querySelectorAll('.transactions .count').length === 3", 'a single unresolved call', 5000)
+  expect(await p.js("return [...document.querySelectorAll('.transactions .grow-cell')].map(td => td.querySelector('.warn')?.textContent ?? '')"))
+    .toEqual(['', '1 unverified', ''])
+  await checkTable(p, true, false)
+  await click(p, '.transactions .disclose')
+  expect(await p.js("return document.querySelector('.details td').colSpan")).toBe(6)
 }, 30_000)
 
 ui('Review and signing keep columns aligned, and blocked clipboard access leaves the same link selected', async () => {
@@ -613,11 +622,10 @@ ui('Review and signing keep columns aligned, and blocked clipboard access leaves
   await checkTable(p, true)
 }, 30_000)
 
-ui('Review counts only successful simulations and keeps the unavailable one visible', async () => {
-  const p = await load()
-  await p.click('Continue with 3 Safes')
+async function failSecondSimulation(p: Page) {
   await p.js(`
     const send = window.fetch
+    window.restoreSimulation = () => { window.fetch = send }
     window.fetch = (url, init) => {
       if (String(url).startsWith('${sb.rpc[SIMPLE_CHAIN_IDS[1]]}') && init?.body) {
         const request = JSON.parse(init.body)
@@ -627,6 +635,12 @@ ui('Review counts only successful simulations and keeps the unavailable one visi
       }
       return send(url, init)
     }`)
+}
+
+ui('Review counts only successful simulations and keeps the unavailable one visible', async () => {
+  const p = await load()
+  await p.click('Continue with 3 Safes')
+  await failSecondSimulation(p)
   await p.click('Review 3 Safes')
   await p.confirmRpc('Simulate')
   await p.until("document.querySelector('.share-review a')", 'the partial simulation result')
@@ -636,6 +650,33 @@ ui('Review counts only successful simulations and keeps the unavailable one visi
   expect(await p.js("return [...document.querySelectorAll('.transactions .grow-cell .warn')].map(el => el.textContent)"))
     .toEqual([expect.stringContaining('Could not simulate')])
   await checkTable(p, false)
+}, 30_000)
+
+ui('Signing keeps simulation exceptions beside the affected Safe until a successful retry', async () => {
+  const txs: Tx[] = SIMPLE_CHAIN_IDS.map((chainId, i) => ({
+    chainId, safe: sb.team, nonce: i === 2 ? 1 : 0, to: sb.team, value: '0', data: '0x', operation: 0,
+  }))
+  const p = await chrome.page()
+  await p.go(app + '#' + await encodeBatch({ title: '', created: Date.now(), txs, labels: {}, src: null, signing: 'link' }))
+  await p.until("document.querySelectorAll('.transactions .count').length === 3", 'the three Safe rows', 5000)
+  await failSecondSimulation(p)
+  await p.click('Simulate')
+  await p.confirmRpc('Simulate')
+  await p.until("document.querySelector('.simulate')?.textContent.trim() === '2/3 passed'", 'the mixed preview', 5000)
+  const warnings = () => p.js("return [...document.querySelectorAll('.transactions .grow-cell')].map(td => td.querySelector('.warn')?.textContent.trim() ?? '')")
+  expect(await warnings()).toEqual(['', 'Simulation unavailable', ''])
+  expect(await p.js("return !!document.querySelector('.transactions .details')")).toBe(false)
+  await checkTable(p, true)
+  await p.js('window.restoreSimulation()')
+  await p.click('Simulate again')
+  await p.confirmRpc('Simulate')
+  await p.until("document.querySelector('.simulate.good')", 'the successful retry', 5000)
+  expect(await warnings()).toEqual(['', '', ''])
+  expect(await p.js("return [...document.querySelectorAll('.transactions .grow-cell')].map(td => td.innerText.trim())"))
+    .toEqual(['0/2', '0/2', '0/1'])
+  await click(p, '.transactions .disclose')
+  expect(await p.js("return document.querySelector('.details td').colSpan")).toBe(5)
+  expect(await p.js("return document.querySelector('.details .kv').innerText")).toContain('Passed')
 }, 30_000)
 
 async function queueForReview(txs: Tx[]) {
@@ -1091,6 +1132,8 @@ ui('The compact file controls import a payload, reopen a batch and add signature
   expect(await p.js("return !!document.querySelector('.sticky [role=progressbar]')")).toBe(false)
   expect(await p.js("return !!document.querySelector('.batch-meta, .status-jump, .transactions-jump')")).toBe(false)
   expect(await p.js("return !!document.querySelector('.transactions tr:last-child .exec:enabled')")).toBe(true)
+  expect(await p.js("return [...document.querySelectorAll('.transactions .ico.done')].map(el => el.ariaLabel)")).toEqual(Array(3).fill('You signed this'))
+  expect(await p.js("return document.querySelector('.transactions').innerText")).not.toMatch(/You signed|No data|ABI verified|Simulation passed/)
   await checkTable(p, true)
   await p.cdp('Emulation.setTouchEmulationEnabled', { enabled: true })
   for (const width of [320, 351, 390, 680, 681, 1280]) {

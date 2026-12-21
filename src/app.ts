@@ -2608,13 +2608,6 @@ function evidence(tx: Tx, single = false) {
   </div>`
 }
 
-function reviewStatus(tx: Tx) {
-  const { unresolved, pending, list } = reviewOf(tx)
-  if (unresolved) return html`<span class="warn">${unresolved} unverified</span>`
-  if (pending) return busyLine('Decoding…')
-  return list.some(s => s.from) ? html`<span class="good">${icon('check')} ABI verified</span>` : html`<span class="muted">No data</span>`
-}
-
 /** When folded, keep unresolved descendants visible without making the parent's check speak for them. */
 function nestedToggle(name: string, calls: Step[]) {
   let unknown = 0, pending = 0
@@ -3633,10 +3626,10 @@ function networkCell(id: number, compact = false, link?: string) {
   return link ? html`<a class="network-link" href=${link} target="_blank" rel="noopener noreferrer" aria-label=${`Open Safe on ${chainName(id)}`}
     @click=${(e: Event) => e.stopPropagation()}>${network}</a>` : network
 }
-const columns = (status?: string, shared = false, review = false) => html`<thead><tr>
+const columns = (status?: string, shared = false) => html`<thead><tr>
   <th scope="col" class="ico-cell"><span class="sr-only">Status</span></th><th scope="col">Network</th>
   ${shared ? nothing : html`<th scope="col">Safe</th>`}<th scope="col" class="nonce-col">Nonce</th>
-  ${status ? html`<th scope="col">${status}</th>` : nothing}${review ? html`<th scope="col" class="review-col">Review</th>` : nothing}
+  ${status ? html`<th scope="col">${status}</th>` : nothing}
   <th scope="col"><span class="sr-only">Actions</span></th>
 </tr></thead>`
 const nonceText = (nonce: number) => html`<span class="muted mono nonce" data-tip="The Safe nonce this transaction is signed for"><span class="nonce-prefix">nonce </span>${nonce}</span>`
@@ -3960,15 +3953,15 @@ function nonOwnerWhileCollecting() {
     S.rows.every(r => r.svc !== 'loading' && r.owners?.length && !isOwner(r, S.account) && status(r).kind === 'collecting')
 }
 
-function signerNote(r: Row) {
+function signerNote(r: Row, viewer: boolean) {
   if (!S.account || canSign(r) || canPropose(r)) return
   if (approving(r)) return 'Confirming approval'
-  if (mine(r)) return r.mode === 'onchain' ? 'You approved' : 'You signed'
-  if (proposedByMe(r)) return 'You proposed'
-  return r.proposed ? 'Already proposed' : 'Not an owner'
+  if (mine(r) || proposedByMe(r)) return
+  if (r.proposed) return 'Already proposed'
+  if (!viewer) return 'Not an owner'
 }
 
-function progressView() {
+function progressView(role: 'participant' | 'viewer' | undefined) {
   // An owner's work is signing (or approving on-chain: sent counts as done, the chain confirms it); a proposer's is
   // proposing what nobody has proposed yet.
   const mode = S.batch ? signingOf(S.batch) : 'service', onchain = mode === 'onchain'
@@ -3989,7 +3982,6 @@ function progressView() {
   const confirming = S.rows.filter(approving).length
   const finished = confirming ? `You submitted ${signed} of ${S.rows.length} approvals`
     : S.rows.length > 1 ? `You ${progress}` : proposals.length ? 'Proposed' : signedWord.replace(/^./, c => c.toUpperCase())
-  const involved = !!S.account && S.rows.some(r => isOwner(r, S.account) || isDelegate(r, S.account!))
   const reading = S.rows.filter(loadingRow).length, read = S.rows.length - reading
   const lookingUp = S.account && S.rows.some(r => { const lookup = S.delegations[`${S.account}:${r.tx.chainId}`]; return lookup && !lookup.data })
   const waitText = reading ? `Reading ${read} of ${S.rows.length} Safes` : lookingUp ? 'Checking proposer access…' : ''
@@ -4061,8 +4053,8 @@ function progressView() {
         ${manual.length ? html`<button aria-label="Copy signatures" @click=${() => copyAction('export')}>${copyLabel('export', 'Copy signatures', 'signature')}${manual.map(r => chainChip(r.tx.chainId))}</button>` : nothing}
       </div>`
     : undecided ? nothing
-    : involved ? html`<div class="muted">Nothing left for you to ${sign}</div>`
-    : nonOwnerWhileCollecting() ? html`<div class="muted small" role="status">Not an owner</div>` : nothing}
+    : role === 'participant' ? html`<div class="muted">Nothing left for you to ${sign}</div>`
+    : role === 'viewer' ? html`<div class="muted small" role="status">Not an owner</div>` : nothing}
     ${mode === 'link' ? signaturePanel() : nothing}`}
   ${!allExecuted && (waitText || executed || offerQueue || (!exec && S.executing)) ? html`<div class="row small execution-row">
     <div class="grow stack">
@@ -4132,9 +4124,11 @@ function batchView() {
     focusAfterRender('.verify-toggle')
   }
   const own = !fullySigned() || S.rows.filter(x => status(x).kind === 'ready').length >= 2
-  const shared = b.txs.every(tx => tx.safe === b.txs[0].safe), multiple = S.rows.length > 1
-  const records = S.rows.map(r => signingRecord(r, b, own, compact, shared))
-  const viewer = mode === 'link' && nonOwnerWhileCollecting()
+  const shared = b.txs.every(tx => tx.safe === b.txs[0].safe)
+  const role = S.account && S.rows.some(r => isOwner(r, S.account) || isDelegate(r, S.account!) || proposedByMe(r))
+    ? 'participant' : nonOwnerWhileCollecting() ? 'viewer' : undefined
+  const records = S.rows.map(r => signingRecord(r, b, own, compact, shared, role === 'viewer'))
+  const viewer = mode === 'link' && role === 'viewer'
   const titleRow = html`<div class="title-row">
       <h1 tabindex="-1"><button class="ghost review-jump" aria-controls="calls-heading"
         aria-label=${`${title}. Review calls`} data-tip="Review calls" @click=${reviewCalls}>
@@ -4170,15 +4164,15 @@ function batchView() {
     ${viewer ? progressNotes(mode) : nothing}
   </section>
 
-  ${viewer ? nothing : html`<section class="card sticky" aria-label="Batch progress">${progressView()}</section>`}
+  ${viewer ? nothing : html`<section class="card sticky" aria-label="Batch progress">${progressView(role)}</section>`}
 
   ${reviewView(b.txs, b.labels)}
 
   <section aria-label="Transactions" class=${compact ? 'card checklist single-link' : 'card checklist'}>
     ${compact ? records[0].row : html`
       ${mode === 'link' ? signersHead(html`<h2>Transactions</h2>`) : html`<h2>${plural(S.rows.length, 'transaction')}</h2>`}
-      <div class="scroll"><table class=${`list transactions${shared ? ' shared-safe' : ''}${multiple ? ' has-review' : ''}`} aria-label="Transactions by Safe">
-        ${columns(mode === 'onchain' ? 'Approvals' : 'Signatures', shared, multiple)}
+      <div class="scroll"><table class=${`list transactions${shared ? ' shared-safe' : ''}`} aria-label="Transactions by Safe">
+        ${columns(mode === 'onchain' ? 'Approvals' : 'Signatures', shared)}
         <tbody>${records.map(record => record.row)}</tbody>
       </table></div>`}
     ${records[0]?.footer}
@@ -4186,7 +4180,7 @@ function batchView() {
 }
 
 // Multiple transactions need their own inspection rows. One transaction already has its calls on screen.
-function signingRecord(r: Row, b: Batch, own: boolean, compact: boolean, shared: boolean) {
+function signingRecord(r: Row, b: Batch, own: boolean, compact: boolean, shared: boolean, viewer: boolean) {
   const multiple = S.rows.length > 1
   const mode = signingOf(b), app = mode === 'service'
   const st = status(r)
@@ -4196,7 +4190,8 @@ function signingRecord(r: Row, b: Batch, own: boolean, compact: boolean, shared:
   const conflict = !reading && r.others.some(o => !o.isExecuted) && needsWork(r)
   const conflictText = `Another transaction is queued at nonce ${r.tx.nonce}`
   const identity = transactionLabel(r.tx, b.txs, true)
-  const eligibility = multiple && st.kind === 'collecting' && signerNote(r)
+  const eligibility = multiple && st.kind === 'collecting' && signerNote(r, viewer)
+  const review = multiple && reviewOf(r.tx)
   const toggle = () => { r.open = !r.open; update() }
   const retry = compact && (st.kind === 'blocked' || st.kind === 'unknown' || st.kind === 'waiting' || conflict
     || (st.kind === 'ready' && S.account && gasOf(r).low))
@@ -4260,13 +4255,15 @@ function signingRecord(r: Row, b: Batch, own: boolean, compact: boolean, shared:
     <td>${network}</td>
     ${shared ? nothing : html`<td class="safe-cell">${safe}</td>`}
     <td class="nonce-cell" @click=${(e: Event) => e.stopPropagation()}>${nonce}</td>
-    <td class="grow-cell">${state}</td>
-    ${multiple ? html`<td class="review-cell small">${reviewStatus(r.tx)}
-      ${eligibility ? html`<div class="muted">${eligibility}</div>` : nothing}
-      ${simulated(r) ? html`<div class="good">Simulation passed</div>` : simulationNote(r)}</td>` : nothing}
+    <td class="grow-cell">${state}
+      ${eligibility ? html`<div class="small muted">${eligibility}</div>` : nothing}
+      ${review && review.unresolved ? html`<div class="small warn">${review.unresolved} unverified</div>`
+        : review && review.pending ? busyLine('Decoding…') : nothing}
+      ${multiple && !(st.kind === 'waiting' && r.preview?.result === 'queued') ? simulationNote(r) : nothing}
+    </td>
     <td class="row-actions">${reread}${multiple ? disclose(!!r.open, `Details for ${identity}`, toggle) : nothing}</td>
   </tr>
-  ${multiple && r.open ? html`<tr class="details"><td colspan=${shared ? 6 : 7}>${details}</td></tr>` : nothing}`
+  ${multiple && r.open ? html`<tr class="details"><td colspan=${shared ? 5 : 6}>${details}</td></tr>` : nothing}`
   return { row, footer }
 }
 
