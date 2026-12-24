@@ -1,5 +1,5 @@
 // UI. Two screens: compose (proposer) and batch (signers and executors, opened from the link).
-// All state lives in the link, the Safe Transaction Service, the chain, and localStorage.
+import { ClosedRoom, createRoom, openRoom, ROOM, roomUpdates, submitProof, type RoomProof } from './rooms'
 import { html, nothing, render, type TemplateResult } from 'lit-html'
 import { guard } from 'lit-html/directives/guard.js'
 import { keyed } from 'lit-html/directives/keyed.js'
@@ -32,6 +32,7 @@ type Kind = 'loading' | 'collecting' | 'ready' | 'waiting' | 'executed' | 'block
 type Row = {
   tx: Tx; hash: Hex; sigs: Record<string, Sig>
   preview?: { rpc: RpcClient; result?: Sim | 'queued' }
+  room?: RoomSession
   privateRow?: { access: Access; index: number; saved: Map<string, Hex> }
   // How this row's approvals are collected, from the batch's link. 'onchain': sigs only ever holds what approvedHashes says.
   mode: Signing
@@ -993,7 +994,24 @@ async function linkNow() {
 }
 // Prepare one link for both sharing and opening. A change (including a nonce choice) supersedes an encode in flight.
 let linkRevision = 0
+const roomsEnabled = !!document.querySelector('meta[name="safe-sync-rooms"][content="1"]')
+let creatingRoom = false, roomError = ''
+
+async function startRoom() {
+  if (!roomsEnabled || creatingRoom || !S.link || S.linkAccess || S.d.signing !== 'link') return
+  const revision = linkRevision, link = S.link
+  const owners = S.prepared.filter(p => prepKind(p) === 'ready').map(p => p.state!.owners)
+  creatingRoom = true; roomError = ''; update()
+  try {
+    const id = await createRoom(link.split('#')[1], owners)
+    if (revision === linkRevision && S.link === link && S.mode === 'compose' && S.stage === 3)
+      location.hash = ROOM + id
+  } catch (e) {
+    if (revision === linkRevision) roomError = msg(e)
+  } finally { creatingRoom = false; update() }
+}
 function clearLink() {
+  roomError = ''
   linkRevision++
   S.link = ''; S.linkId = ''; S.linkError = ''; S.copied = S.manualCopy = ''
   S.linkAccess = undefined; S.linkFingerprint = ''; S.linkAlternates = []; S.showCode = false
@@ -1060,7 +1078,7 @@ const oldProofKey = (h: Hex) => `safesync:link-sig:${h}` // where an earlier ver
 /** Keeps a row's signatures in this browser. When it won't store them, the row says so: they're only in this page. */
 function saveSigs(r: Row) {
   if (r.mode === 'service') r.unsaved = !store.set(sigKey(r), Object.fromEntries(Object.entries(r.sigs).map(([k, s]) => [k, { owner: s.owner, sig: s.sig }])))
-  if (r.mode !== 'link') return
+  if (r.mode !== 'link' || r.room) return
   // Encrypted batches never read or write a plaintext proof, even for the very same Safe transaction.
   const local = r.privateRow
   if (local) {
@@ -1142,6 +1160,58 @@ const onPage = () => S.mode === 'batch' && !!S.batch && shown === opened && loca
 const filePages = new Map<string, string>()
 let activeFile: string | undefined
 
+// A room never reads or publishes the browser's stash of ordinary link signatures.
+type RoomSession = {
+  id: string; expires: number; revision: number; timer?: number; reading?: boolean
+  error?: string; closed?: boolean; synced?: boolean
+  pending: Map<string, { proof: RoomProof; error?: string }>
+}
+let room: RoomSession | undefined
+function leaveRoom() {
+  clearTimeout(room?.timer)
+  room = undefined
+}
+
+async function pollRoom(page: RoomSession) {
+  const here = () => room === page && onPage()
+  if (!here() || page.reading || page.closed || (page.synced && document.hidden)) return
+  clearTimeout(page.timer)
+  page.reading = true
+  try {
+    const list = await roomUpdates(page.id, page.revision)
+    if (!here()) return
+    if (list.length) {
+      await mergeInto(async () => ({ lists: [list], problems: [] }), m => {
+        if (m.invalid || m.notOwner) S.rejectedProofs = true
+        return undefined
+      })
+      page.revision += list.length
+    }
+    page.synced = true; page.error = undefined
+  } catch (e) {
+    page.error = msg(e)
+    page.closed = e instanceof ClosedRoom
+  } finally {
+    page.reading = false
+    if (here()) {
+      if (!page.closed) page.timer = window.setTimeout(() => pollRoom(page), page.error ? 15000 : 5000)
+      update()
+    }
+  }
+}
+
+async function uploadRoom(page: RoomSession, proof: RoomProof) {
+  const key = proof.join(':')
+  page.pending.set(key, { proof })
+  update()
+  try {
+    await submitProof(page.id, proof)
+    page.pending.delete(key)
+    void pollRoom(page)
+  } catch (e) { page.pending.set(key, { proof, error: msg(e) }) }
+  update()
+}
+
 /** Use identical format and signature checks for opening a signing page and importing its calls. */
 async function readSigningLink(fragment: string, access?: Access) {
   if (fragment.length > MAX_FILE) throw new Error('Link too long')
@@ -1161,6 +1231,7 @@ async function readSigningLink(fragment: string, access?: Access) {
  * The creator still has the code for the exact link built here. A different link never inherits that unlock. */
 async function openBatch(fragment: string, from: 'link' | 'file' = 'link', credential?: string) {
   S.consent = null
+  leaveRoom()
   const my = ++opened, url = location.href, current = () => my === opened && location.href === url
   stop()
   const previous = document.querySelector<HTMLInputElement>('#batch-credential')
@@ -1179,22 +1250,29 @@ async function openBatch(fragment: string, from: 'link' | 'file' = 'link', crede
   if (encrypted && !credential && !own) return prompt()
   try {
     const access = encrypted ? own && S.linkAccess ? S.linkAccess : await readAccess(credential ?? '') : undefined
-    const { given, signed, decoded, legacy, batch, mode } = await readSigningLink(fragment, access)
+    const isRoom = fragment.startsWith(ROOM)
+    if (isRoom && !roomsEnabled) throw new Error('Rooms are not enabled on this host.')
+    const proposal = isRoom ? await openRoom(fragment.slice(ROOM.length)) : undefined
+    if (!current()) return
+    const { given, signed, decoded, legacy, batch, mode } = await readSigningLink(proposal?.batch ?? fragment, access)
+    if (proposal && (mode !== 'link' || signed !== undefined)) throw new Error('Invalid room batch')
     if (own && batchKey(batch) !== S.linkFingerprint) throw new Error('This link no longer matches your review')
     if (!current()) return
     // Access codes bind the original bytes. Our own link was already optimized at Review.
     // For other links, always strip sender-supplied presentation and draft data before sharing.
     const hasExtras = legacy || decoded.title || decoded.src !== null || Object.keys(decoded.labels).length
-    const { encoded, alternates } = access || own ? { encoded: given, alternates: access ? [] : S.linkAlternates }
+    const { encoded, alternates } = access || proposal || own ? { encoded: given, alternates: own && !access ? S.linkAlternates : [] }
       : await encodeReviewedBatch(batch, hasExtras ? undefined : given, MAX_MESSAGE)
     if (!current()) return
+    if (proposal) room = { id: proposal.id, expires: proposal.expires, revision: 0, pending: new Map() }
     if (access) S.privatePage = { access, fragment, sigs: signed, revision: 0 }
     activeFile = from !== 'file' && !location.hash && typeof history.state?.file === 'string' ? history.state.file : undefined
     S.batch = batch; S.encoded = encoded; S.alternates = alternates; S.id = batchId(batch); S.mode = 'batch'; S.loadError = ''; S.notice = ''
-    S.bar = 'ok'; S.urlReady = false; S.mergeNote = ''; S.mergeError = false; S.mergeAdded = 0; S.pasted = ''; S.adding = false; S.toSend = store.get(unsentKey(), false); S.manualCopy = S.copied = ''; S.viewing = null; S.toggledCalls.clear(); shown = my; lastRead = Date.now()
+    S.bar = 'ok'; S.urlReady = false; S.mergeNote = ''; S.mergeError = false; S.mergeAdded = 0; S.pasted = ''; S.adding = false; S.toSend = !room && store.get(unsentKey(), false); S.manualCopy = S.copied = ''; S.viewing = null; S.toggledCalls.clear(); shown = my; lastRead = Date.now()
     verified.beginReview()
     S.rows = batch.txs.map((tx, index) => {
       const hash = safeTxHash(tx), r: Row = { tx, hash, mode, sigs: {}, svc: 'loading', proposed: false, readAt: 0, others: [] }
+      if (room) r.room = room
       if (access) r.privateRow = { access, index, saved: new Map() }
       if (mode === 'onchain') r.approving = sentApprovals(hash)
       return r
@@ -1210,7 +1288,10 @@ async function openBatch(fragment: string, from: 'link' | 'file' = 'link', crede
     shownUrl = location.href
     if (mode !== 'link') reconnect()
     S.rows.forEach(r => (r.loaded = loadRow(r)))
-    if (mode === 'link') {
+    if (room) {
+      S.urlReady = true; S.urlLength = signedUrl().length
+      void pollRoom(room)
+    } else if (mode === 'link') {
       // The link's signatures, then what this browser kept: one merge each, and then the address bar holds them all.
       const rows = S.rows
       addSigned(signed === undefined ? [] : [{ sigs: signed }], false)
@@ -1383,6 +1464,7 @@ const base = () => location.origin + location.pathname
 const proofs = (rows: Row[]) => rows.flatMap((r, i) => Object.values(r.sigs).map(x => ({ i, owner: x.owner, sig: x.sig })))
 /** The link for the reviewed batch and every signature, the same in any browser. */
 function signedUrl(): string {
+  if (room) return base() + '#' + ROOM + room.id
   if (S.privatePage) return `${base()}#${S.privatePage.fragment}`
   return signedBatchUrl(`${base()}#`, S.batch!, proofs(S.rows), S.encoded, S.alternates)
 }
@@ -1392,7 +1474,7 @@ const shareReady = () => onPage() && S.urlReady && !S.merging && !S.privatePage?
  * stays where it is). Too long for it, the address bar keeps what it had, and the page says so.
  */
 async function syncUrl() {
-  if (!onPage() || S.batch?.signing !== 'link' || !S.urlReady) return
+  if (room || !onPage() || S.batch?.signing !== 'link' || !S.urlReady) return
   // Keep copy, download and manual fallback disabled until the latest signature set has been encrypted.
   // Slow encryption for a previous snapshot must never overwrite a newer one or update another page.
   const page = S.privatePage
@@ -1452,9 +1534,9 @@ async function copyAction(action: CopyAction) {
   focusAfterRender(action === 'code' ? '.code-fallback input' : '.manual-copy')
 }
 const unsentKey = () => `safesync:unsent:${S.privatePage?.access.storage ?? S.id}`
-function toSend(on: boolean) { if (S.toSend !== on) { S.toSend = on; store.set(unsentKey(), on) } }
+function toSend(on: boolean) { if (!room && S.toSend !== on) { S.toSend = on; store.set(unsentKey(), on) } }
 /** A signature made here that nobody else has yet: its link hasn't been copied since, and there is still something to execute. */
-const owed = () => S.toSend && S.mode === 'batch' && !!S.batch && signingOf(S.batch) === 'link' && S.rows.some(r => status(r).kind !== 'executed')
+const owed = () => room ? !!room.pending.size : S.toSend && S.mode === 'batch' && !!S.batch && signingOf(S.batch) === 'link' && S.rows.some(r => status(r).kind !== 'executed')
 /** The same complete snapshot Copy link takes, as a file: for a link too long to paste. */
 function saveSigned() {
   if (!S.batch || !shareReady()) return
@@ -1538,12 +1620,12 @@ const addSigned = (items: SignedItem[], say = true, current = () => true) => mer
 }, current)
 /** Start the merge as soon as a stored proof is seen, so Copy link waits for it too. */
 function addKept(changed?: Set<string>) {
-  if (!onPage() || S.batch?.signing !== 'link') return
+  if (room || !onPage() || S.batch?.signing !== 'link') return
   return mergeInto(async (_, rows) => ({ lists: [await keptSigs(rows, changed)], problems: [] }), () => undefined)
 }
 const peerChanges = new WeakMap<Row[], Set<string>>()
 window.addEventListener('storage', ({ key }) => {
-  if (!key || S.mode !== 'batch' || S.batch?.signing !== 'link') return
+  if (room || !key || S.mode !== 'batch' || S.batch?.signing !== 'link') return
   const rows = S.rows
   if (S.privatePage ? !key.startsWith(S.privatePage.access.storage) : !rows.some(r => key.startsWith(proofKey(r.hash, '')) || key === oldProofKey(r.hash))) return
   const pending = peerChanges.get(rows)
@@ -1557,9 +1639,11 @@ window.addEventListener('storage', ({ key }) => {
     return { lists: [await keptSigs(rows, keys)], problems: [] }
   }, () => undefined)
 })
+window.addEventListener('focus', () => { if (room) void pollRoom(room) })
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return
-  addKept()
+  if (room) void pollRoom(room)
+  else addKept()
   // No service tells a link batch what changed while its tab was away (an execution, a new owner): coming back reads its
   // Safes again. Each Safe's row reads it again on demand, and signing or executing always reads first.
   const away = S.mode === 'batch' && !!S.batch && signingOf(S.batch) === 'link' && !S.settingsOpen && !(S.signing || S.executing || S.waiting)
@@ -1797,7 +1881,7 @@ function status(r: Row): { kind: Kind; text: string; detail?: string } {
     const held = Object.keys(r.sigs).length, last = r.last ? ` Last read: ${r.last.owners.filter(o => r.sigs[o.toLowerCase()]).length} of ${r.last.threshold}, not counted now.` : ''
     if (!r.error && !(r.mode === 'link' && held)) return { kind: 'loading', text: 'loading…' }
     return r.mode === 'link' && held
-      ? { kind: 'unknown', text: 'owner check pending', detail: `${plural(held, 'signature')} here wait for this Safe's owners to be read: they travel in the link, but don't count until then. ↻ reads it again.${last}` }
+      ? { kind: 'unknown', text: 'owner check pending', detail: `${plural(held, 'signature')} here wait for this Safe's owners to be read: they don't count until then. ↻ reads it again.${last}` }
       : { kind: 'unknown', text: "couldn't read the chain", detail: `${r.error}.${last}` }
   }
   if (r.chainNonce > r.tx.nonce) {
@@ -2031,7 +2115,8 @@ async function signAll(rows: Row[], rpc: RpcFor) {
       if (r.mode === 'link' && previous && previous.sig <= sig.toLowerCase()) continue
       const s = (r.sigs[account.toLowerCase()] = { owner: account, sig: (r.mode === 'link' ? sig.toLowerCase() : sig) as Hex, posted: false })
       saveSigs(r)
-      if (r.mode === 'link' && onPage() && S.rows.includes(r)) { toSend(true); syncUrl() }
+      if (r.room && r.room === room && onPage()) void uploadRoom(r.room, [S.rows.indexOf(r), s.sig])
+      else if (r.mode === 'link' && onPage() && S.rows.includes(r)) { toSend(true); syncUrl() }
       if (r.mode === 'service' && svc.serviceUrl(r.tx.chainId)) post(r, s)
     } catch (e) {
       if (e instanceof Stopped) break
@@ -2214,6 +2299,7 @@ function refreshRow(r: Row) {
   r.error = r.uploadError = r.unconfirmed = undefined; r.svc = 'loading'; r.loaded = loadRow(r); update()
 }
 function refresh() {
+  if (room) void pollRoom(room)
   S.delegations = {}; lastRead = Date.now()
   S.rows.forEach(refreshRow)
 }
@@ -2336,8 +2422,8 @@ const SELECTOR_TIP = "Not decoded: no verified ABI explains these exact bytes. C
 
 // ---- verified contracts (Sourcify)
 
-// A link draft can still be protected at Review. Once opened, only access-code batches need consent.
-const lookupAllowed = () => S.allowLookup || (S.mode === 'batch' ? !S.privatePage : S.d.signing !== 'link')
+// Access-code batches and rooms keep Sourcify lookups opt-in after Review.
+const lookupAllowed = () => S.allowLookup || (S.mode === 'batch' ? !room && !S.privatePage : S.d.signing !== 'link')
 verified.events.active = () => lookupAllowed() && (S.mode === 'batch' ? onPage() : S.mode === 'compose' && S.stage === 3)
 // A transaction's payload is fixed once it reaches Review. A nonce change creates a new tx.
 // Wallet, signature and network progress mustn't unpack every MultiSend and re-decode every ABI.
@@ -3730,6 +3816,15 @@ function reviewStage() {
       ${columns(showNotes ? 'Preflight' : undefined, shared)}
       <tbody>${S.prepared.map((p, i) => preparationRow(p, labels, shared, showNotes ? notes[i] : undefined))}</tbody>
     </table></div>` : nothing}
+    ${roomsEnabled && mode === 'link' && S.link && !S.linkAccess && !checking ? html`
+      <div class="row small room-choice">
+        <div class="grow"><b>Collect signatures in one link</b>
+          <div class="muted">Cloudflare stores the batch, owners and signatures for seven days. Anyone with the link can read them and execute at quorum. No Safe queue.</div>
+        </div>
+        <button ?disabled=${creatingRoom} @click=${startRoom}>${icon('cloud')}${creatingRoom ? 'Creating…' : 'Create room'}</button>
+      </div>
+      ${roomError ? html`<div role="alert" class="errors">Could not create room. ${roomError}</div>` : nothing}
+    ` : nothing}
     ${manualLink('review', S.link)}
     ${errorList()}
     ${S.linkError ? html`<div class="errors" role="alert">Could not create the link. ${S.linkError}</div>` : nothing}
@@ -3868,10 +3963,29 @@ function signaturesOnly(held: number) {
   </button>`
 }
 
+function roomStatus(page: RoomSession) {
+  const failed = [...page.pending.values()].filter(entry => entry.error)
+  const expires = new Date(page.expires).toLocaleString()
+  return html`<div class="row small room-status">
+    <div class="grow" role="status">
+      <b>Signing room</b> · ${page.error ? html`<span class="warn">${page.error}</span>`
+        : failed.length ? 'Upload failed' : page.pending.size ? 'Uploading…' : page.synced ? 'Synced' : 'Checking…'}
+      <span class="muted"> · Expires ${expires}</span>
+      <div class="muted">New wallet signatures go to Cloudflare. Anyone with this link can execute at quorum.</div>
+      ${failed.length ? html`<div class="warn" role="alert">${failed.length} unsent. ${failed[0].error} Keep this tab open or save a file.</div>` : nothing}
+    </div>
+    ${!page.closed ? html`<button class="ghost icon-btn" aria-label="Refresh room" data-tip="Check for signatures" @click=${() => pollRoom(page)}>${icon('refresh')}</button>` : nothing}
+    ${failed.length && !page.closed ? html`<button @click=${() => failed.forEach(x => void uploadRoom(page, x.proof))}>Retry upload</button>` : nothing}
+    <button class="ghost" ?disabled=${!shareReady()} @click=${() =>
+      saveFile(signedBatchUrl(base() + '#', S.batch!, proofs(S.rows), S.encoded, []), S.id)}>${icon('download')}Save file</button>
+  </div>`
+}
+
 function signaturePanel({ flow, execute, viewerTitle }: { flow?: Flow; execute?: TemplateResult; viewerTitle?: TemplateResult } = {}) {
   const steps: FlowStep[] = []
   if (flow || execute) steps.push({ name: 'Connect', state: S.account ? 'done' : 'now' })
-  if (flow) steps.push({ name: 'Sign', state: flow.sign }, { name: 'Share', state: flow.share })
+  if (flow) steps.push({ name: 'Sign', state: flow.sign })
+  if (flow && !room) steps.push({ name: 'Share', state: flow.share })
   if (execute) steps.push({ name: 'Execute', state: S.account ? 'now' : 'todo' })
 
   // Keep forwarding available without a wallet. Only render the action for the current step.
@@ -3879,11 +3993,11 @@ function signaturePanel({ flow, execute, viewerTitle }: { flow?: Flow; execute?:
   const paired = !!viewerTitle || !!walletAction && (narrow.matches || !execute)
   const held = heldSignatures(), long = S.urlReady && S.urlLength > MAX_MESSAGE
   const [shortLabel, shortFeedback] = long ? ['Save file', 'File saved'] : ['Copy link', 'Link copied']
-  const label = paired ? shortLabel : long ? (held ? 'Save signed file' : 'Save as file') : (held ? 'Copy signed link' : 'Copy link')
-  const confirmation = !held ? shortFeedback : long ? 'Signed file saved' : 'Signed link copied'
+  const label = room ? 'Copy room link' : paired ? shortLabel : long ? (held ? 'Save signed file' : 'Save as file') : (held ? 'Copy signed link' : 'Copy link')
+  const confirmation = room ? 'Room link copied' : !held ? shortFeedback : long ? 'Signed file saved' : 'Signed link copied'
   const feedback = paired ? shortFeedback : confirmation
   const complete = S.copied === (long ? 'file' : 'link')
-  const next = !viewerTitle && !execute && (flow ? flow.share === 'now' : !!S.account && held > 0)
+  const next = !room && !viewerTitle && !execute && (flow ? flow.share === 'now' : !!S.account && held > 0)
   return html`<div class="signature-panel">
     ${S.privatePage?.error ? html`<div class="errors" role="alert">Could not encrypt the updated link. Keep this tab open. <button @click=${syncUrl}>Try again</button></div>` : nothing}
     <div class="workflow">
@@ -3891,7 +4005,7 @@ function signaturePanel({ flow, execute, viewerTitle }: { flow?: Flow; execute?:
       <div class="flow-buttons">
         ${viewerTitle ? html`<span class="muted small" role="status">Not an owner</span>` : nothing}
         ${walletAction ? html`<div class="flow-act">${walletAction}</div>` : nothing}
-        <button class=${complete ? 'share-action good' : next ? 'share-action glint' : 'share-action'} aria-label=${paired && held ? `${label} with signatures` : label}
+        <button class=${complete ? 'share-action good' : next ? 'share-action glint' : 'share-action'} aria-label=${!room && paired && held ? `${label} with signatures` : label}
           data-tip=${long && !complete ? LONG_TIP : nothing} ?disabled=${!shareReady()} @click=${long ? saveSigned : () => copyAction('link')}>
           ${long ? html`${icon(complete ? 'check' : 'download')}<span data-alt=${complete ? label : feedback}>${complete ? feedback : label}</span>` : copyLabel('link', label)}
         </button>
@@ -3937,7 +4051,7 @@ function signersHead(identity?: TemplateResult, statusLine?: TemplateResult) {
             @click=${() => { S.showSigners = !S.showSigners; update() }}>${count}${icon('down')}</button>`
           : count}</span>
         <button class=${adding ? 'ghost tool on' : 'ghost tool'} aria-expanded=${adding} aria-label=${addLabel}
-          data-tip=${adding ? nothing : 'Add signatures sent to you: paste a link or a signature. Opening a signed link in this browser adds them too.'}
+          data-tip=${adding ? nothing : room ? 'Add signatures locally. Imported signatures stay in this tab.' : 'Add signatures sent to you: paste a link or a signature. Opening a signed link in this browser adds them too.'}
           @click=${addSignatures}>${icon('plus')}${addLabel}</button>
       </div>
     </div>
@@ -4125,7 +4239,7 @@ function batchView() {
   if (!S.batch) return html`<section class="card">${busyLine('Checking batch…')}</section>`
   const b = S.batch, mode = signingOf(b), method = SIGNING_TEXT[mode]
   const compact = mode === 'link' && S.rows.length === 1
-  const about = S.privatePage ? PROTECTED_TIP : method.signer ?? method.about
+  const about = room ? 'The relay checks signatures against the original owner list. Current Safe owners decide quorum. Your RPC sees calldata.' : S.privatePage ? PROTECTED_TIP : method.signer ?? method.about
   const url = mode === 'link' ? '' : `${base()}#${S.encoded}`
   const title = titleFor(b.txs)
   const toggleDetails = () => { S.showFingerprint = !S.showFingerprint; S.showCode = false; update() }
@@ -4160,16 +4274,17 @@ function batchView() {
   <section class=${viewer ? 'card batch viewer' : 'card batch'} @keydown=${escapeDetails}>
     ${viewer ? signaturePanel({ viewerTitle: titleRow }) : titleRow}
     <div id="batch-verification" ?hidden=${!S.showFingerprint}>
-      ${mode === 'link' ? html`<span class="method small">${how(mode, !!S.privatePage)}${method.label}</span>` : nothing}
+      ${mode === 'link' ? html`<span class="method small">${room ? icon('cloud') : how(mode, !!S.privatePage)}${room ? 'Private via room' : method.label}</span>` : nothing}
       <span class="small muted">Batch fingerprint</span>
       <button class="ghost fingerprint" aria-label=${`Copy full fingerprint for ${S.id}`} data-tip="Copy full fingerprint"
         @click=${copyClick(batchKey(b))}>${S.id}${icon('copy')}${icon('check')}</button>
       ${mode === 'link' && S.showFingerprint ? html`
         <p class="small muted">${about}</p>
-        <p class="small muted">${S.urlReady && S.urlLength > MAX_MESSAGE ? LONG_TIP : SHARE_TIP}</p>
+        ${room ? nothing : html`<p class="small muted">${S.urlReady && S.urlLength > MAX_MESSAGE ? LONG_TIP : SHARE_TIP}</p>`}
         ${S.privatePage ? accessTools(S.privatePage.access) : signaturesOnly(heldSignatures())}
       ` : nothing}
     </div>
+    ${room ? roomStatus(room) : nothing}
     ${manualLink('batch', url)}
     ${S.rejectedProofs ? html`<div class="errors" role="alert">Excluded signatures that don't match this transaction or its current owners.</div>` : nothing}
     ${viewer ? progressNotes(mode) : nothing}
@@ -4676,7 +4791,7 @@ function route() {
   if (file && filePages.has(file)) return void openBatch(filePages.get(file)!)
   activeFile = undefined
   if (S.mode === 'batch') {
-    opened++; stop()
+    opened++; stop(); leaveRoom()
     S.privatePage = undefined; S.pending = null; S.batch = null; S.rows = []; S.showCode = false
     S.encoded = ''; S.alternates = []; S.pasted = ''; S.copied = S.manualCopy = ''; S.allowLookup = false
   }

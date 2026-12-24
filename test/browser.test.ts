@@ -389,6 +389,71 @@ test.skipIf(!enabled)('a missing draft Safe and a failed preflight both prevent 
   await leave(p)
 }, 45_000)
 
+test.skipIf(!enabled || !process.env.ROOMS_PORT)('signing room: one stable link, independent signers, failed upload and fresh executor', async () => {
+  const html = (await (await fetch(app)).text()).replace('<head>', '<head><meta name="safe-sync-rooms" content="1">')
+  const requests: string[] = []
+  let fail = true, substitute = false
+  const host = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
+    const path = new URL(req.url).pathname
+    if (!path.startsWith('/api/rooms/')) return new Response(html, { headers: { 'content-type': 'text/html' } })
+    requests.push(path)
+    if (fail && path.endsWith('/sign')) return new Response('', { status: 503 })
+    const response = await fetch('http://127.0.0.1:' + process.env.ROOMS_PORT + path, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: await req.text(),
+    })
+    const body = await response.json()
+    if (substitute && path.endsWith('/open')) body.salt = 'A'.repeat(43)
+    return Response.json(body, { status: response.status })
+  } })
+  try {
+    sb.service.requests.length = 0
+    const proposer = await chrome.page(), owner = await chrome.page(), executor = await chrome.page()
+    // All three isolated browser contexts represent visible tabs on separate machines.
+    for (const p of [proposer, owner, executor]) await p.cdp('Emulation.setFocusEmulationEnabled', { enabled: true })
+    await proposer.go('http://127.0.0.1:' + host.port + '/')
+    await proposer.click('Continue with 3 Safes')
+    await proposer.click('Review 3 Safes')
+    await proposer.confirmRpc('Simulate')
+    await proposer.until(proposer.button('Create room'), 'explicit room creation')
+    await checkNoOverflow(proposer)
+    expect(requests).toEqual([])
+    await proposer.click('Create room')
+    await proposer.click('Copy room link')
+    const link = await proposer.copied()
+    expect(link).toMatch(/\/#r\/[A-Za-z0-9_-]{22}$/)
+    await owner.go(link)
+    await counts(owner, ['0/2', '0/2', '0/3'])
+    await connect(owner, A0)
+    await owner.click('Sign 3')
+    await owner.confirmRpc('Sign')
+    await owner.until("document.body.innerText.includes('3 unsent')", 'failed uploads')
+    await checkNoOverflow(owner)
+    fail = false
+    await owner.click('Retry upload')
+    await owner.until("document.querySelector('.room-status')?.innerText.includes('Synced')", 'retried')
+    await proposer.js("window.dispatchEvent(new Event('focus'))")
+    await counts(proposer, ['1/2', '1/2', '1/3'])
+    await connect(proposer, A1)
+    await proposer.click('Sign 3')
+    await proposer.confirmRpc('Sign')
+    await proposer.until("document.body.innerText.includes('You signed 3 of 3') && document.querySelector('.room-status')?.innerText.includes('Synced')", 'all signatures uploaded')
+    await owner.js("window.dispatchEvent(new Event('focus'))")
+    await counts(owner, ['2/2', '2/2', '2/3'])
+    await executor.go(link)
+    await counts(executor, ['2/2', '2/2', '2/3'])
+    await executor.click('Copy room link')
+    expect(await executor.copied()).toBe(link)
+    expect(await here(owner)).toBe(link)
+    expect(await here(proposer)).toBe(link)
+    substitute = true
+    await executor.go(link)
+    await executor.until("document.body.innerText.includes('Room does not match this link')", 'room commitment check')
+    expect(await executor.js("return !!document.querySelector('.checklist')")).toBe(false)
+    expect(sb.service.requests).toEqual([])
+    await Promise.all([proposer, owner, executor].map(leave))
+  } finally { host.stop(true) }
+}, 90000)
+
 test.skipIf(!enabled)('signatures by link: composed without the service, signed in two browsers, merged in either order, executed by a third', async () => {
   // The proposer chose Private via URL before Review (the draft has it), so preparing asks the service nothing.
   const proposer = await chrome.page()
