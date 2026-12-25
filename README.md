@@ -33,10 +33,11 @@ the Safe service queue, so coordinate nonces with the other owners. Anyone with 
 it unless you require a separate code. Anyone with enough signatures can execute each transaction
 independently when its nonce is current.
 
-On hosts with **signing rooms**, choose **Private via URL → Review → Create room**. Share the
-same short link once. Each new wallet signature syncs automatically. Cloudflare can read the batch,
-owner lists and signatures. Anyone with the original link can retrieve later signatures and execute
-at quorum. Rooms expire after seven days. **Save file** keeps a self-contained copy.
+To collect signatures automatically, choose **Private via URL → Review → Create room**.
+Share one short link for all signers. The browser encrypts the batch and signatures before
+sending them to the relay. Everyone with the link can read the batch and execute at quorum.
+Rooms expire after seven days. **Save file** exports an ordinary, unencrypted copy.
+To use your own build, paste a room link into **Safe address** on localhost.
 
 ## Develop
 
@@ -50,5 +51,5 @@ Run `bun install` first. The sandbox and integration tests require Anvil.
 Vercel serves the committed `dist/` from `main`. Rebuild and commit the output when the app or
 [agent guide](docs/agents.md) changes.
 
-For the optional room host, see [Worker setup and tests](worker/README.md). Static hosts keep the
-existing link workflow and make no room requests.
+See [Worker setup and tests](worker/README.md) for the optional relay. Only room creation
+and participation contact it.
